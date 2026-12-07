@@ -45,10 +45,14 @@ pub fn set_passphrase(conn: &Connection, home: &Path, password: &str, secrets: &
     }
     let salt = random_bytes::<16>()?;
     let key = derive(password, &salt)?;
-    db::kv_set(conn, "vault_salt", &STANDARD.encode(salt))?;
-    db::kv_set(conn, "vault_verifier", &verifier(&key))?;
+    // The file lands before the verifier. A failed write must not make the next
+    // launch skip secrets.json and then save an empty vault.
     write_encrypted(home, &key, secrets)?;
-    let _ = std::fs::remove_file(home.join("secrets.json"));
+    let tx = conn.unchecked_transaction().map_err(|error| err(error.to_string()))?;
+    db::kv_set(&tx, "vault_salt", &STANDARD.encode(salt))?;
+    db::kv_set(&tx, "vault_verifier", &verifier(&key))?;
+    tx.commit().map_err(|error| err(error.to_string()))?;
+    remove_plaintext(home)?;
     Ok(key)
 }
 
@@ -67,7 +71,7 @@ pub fn unlock(conn: &Connection, home: &Path, password: &str) -> Result<(Vec<u8>
 pub fn persist(home: &Path, conn: &Connection, key: Option<&[u8; 32]>, secrets: &HashMap<String, String>) -> Result<()> {
     if let Some(key) = key {
         write_encrypted(home, key, secrets)?;
-        let _ = std::fs::remove_file(home.join("secrets.json"));
+        remove_plaintext(home)?;
     } else if db::kv_get(conn, "vault_verifier")?.is_none() {
         std::fs::write(home.join("secrets.json"), serde_json::to_string_pretty(secrets)?)?;
     } else {
@@ -83,19 +87,48 @@ fn write_encrypted(home: &Path, key: &[u8; 32], secrets: &HashMap<String, String
     let ct = cipher.encrypt(Nonce::from_slice(&n), plain.as_bytes()).map_err(|e| err(e.to_string()))?;
     let mut blob = n.to_vec();
     blob.extend(ct);
-    std::fs::write(home.join("secrets.vault"), blob)?;
+    replace_file(&home.join("secrets.vault"), &blob)
+}
+
+fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("vault.tmp");
+    std::fs::write(&tmp, bytes).map_err(|error| err(format!("could not write the vault: {error}")))?;
+    if std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    // Windows rename will not replace an existing file. Move the old vault
+    // aside first so a failed write still leaves one complete copy.
+    let bak = path.with_extension("vault.bak");
+    let _ = std::fs::remove_file(&bak);
+    if path.exists() && std::fs::rename(path, &bak).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err("could not write the vault"));
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::rename(&bak, path);
+        return Err(err("could not write the vault"));
+    }
+    let _ = std::fs::remove_file(&bak);
     Ok(())
+}
+
+fn remove_plaintext(home: &Path) -> Result<()> {
+    match std::fs::remove_file(home.join("secrets.json")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(err(format!("could not remove secrets.json: {error}"))),
+    }
 }
 
 fn read_encrypted(home: &Path, key: &[u8; 32]) -> Result<HashMap<String, String>> {
     let path = home.join("secrets.vault");
     let blob = match std::fs::read(&path) {
         Ok(blob) => blob,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(err("vault file is missing")),
         Err(error) => return Err(err(format!("could not read the vault: {error}"))),
     };
     if blob.is_empty() {
-        return Ok(HashMap::new());
+        return Err(err("vault file is missing"));
     }
     if blob.len() < 13 {
         return Err(err("vault file is truncated"));
@@ -105,4 +138,30 @@ fn read_encrypted(home: &Path, key: &[u8; 32]) -> Result<HashMap<String, String>
     let plain = cipher.decrypt(Nonce::from_slice(n), ct).map_err(|_| err("could not decrypt the vault"))?;
     let text = String::from_utf8(plain).map_err(|e| err(e.to_string()))?;
     serde_json::from_str(&text).map_err(|e| err(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passphrase_writes_the_vault_before_the_verifier() {
+        let home = std::env::temp_dir().join(format!("ronic-vault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let conn = db::open(&home.join("state.db")).unwrap();
+        db::migrate(&conn).unwrap();
+        let mut secrets = HashMap::new();
+        secrets.insert("k".into(), "v".into());
+        set_passphrase(&conn, &home, "correct horse", &secrets).unwrap();
+        assert!(home.join("secrets.vault").is_file());
+        assert!(!home.join("secrets.vault.tmp").exists());
+        assert!(!home.join("secrets.json").exists());
+        let (_key, loaded) = unlock(&conn, &home, "correct horse").unwrap();
+        assert_eq!(loaded.get("k").map(String::as_str), Some("v"));
+        std::fs::remove_file(home.join("secrets.vault")).unwrap();
+        let missing = unlock(&conn, &home, "correct horse").unwrap_err();
+        assert!(missing.to_string().contains("vault file is missing"), "{missing}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

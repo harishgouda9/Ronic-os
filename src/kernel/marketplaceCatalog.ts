@@ -23,6 +23,8 @@ export type AuthMethodType =
   | "multi_field"  // Structured credentials (Shopify, Supabase, Datadog, Razorpay, SMTP/Email, etc.)
   | "local_daemon" // Local service / daemon check (Docker Desktop)
   | "local_path"   // Local directory selection (Filesystem MCP)
+  | "web_direct"   // Legacy record from the removed one-click connect; never proves a connection
+  | "one_click_direct" // Legacy alias; never proves a connection
   | "none";        // Public / zero-auth built-in utility
 
 export interface AuthFieldConfig {
@@ -40,7 +42,15 @@ export interface AuthConfig {
   method: AuthMethodType;
   providerName?: string;
   oauthUrl?: string;
+  tokenUrl?: string; // token exchange endpoint for one-click OAuth
+  // A public OAuth client the publisher ships (Google "Desktop app" clients
+  // are public with PKCE + loopback and need no secret). When absent, one-click
+  // falls back to a once-saved client id the user pastes.
+  clientId?: string;
+  clientSecret?: string;
   scopes?: string[];
+  /** Extra authorize-URL parameters a provider requires (e.g. Atlassian audience). */
+  authParams?: Record<string, string>;
   fields?: AuthFieldConfig[];
   keyLabel?: string;
   keyPlaceholder?: string;
@@ -69,6 +79,8 @@ export interface McpAuthRecord {
   credentialMask?: string;  // e.g. "sk-...78a9"
   config?: Record<string, string>; // Multi-field values
   advanced?: AdvancedAuthConfig; // Optional advanced authentication parameters
+  /** Provider-declared expiry (ms since epoch). Expired records stop counting as connected. */
+  expiresAt?: number;
   /** True only after a provider or local check succeeded. A typed form alone is not enough. */
   verified?: boolean;
 }
@@ -116,6 +128,9 @@ export interface MarketplaceCatalogItem {
   };
 }
 
+const GOOGLE_SIGN_IN_HELP =
+  "Press Sign in with Google. Your browser opens Google’s account page. The first time, paste a Desktop app OAuth Client ID under Advanced Authentication. It is remembered on this computer.";
+
 export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
   // ----------------------------------------------------
   // INCLUDED TAB ITEMS
@@ -134,6 +149,8 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "Notion Workspace",
           oauthUrl: "https://api.notion.com/v1/oauth/authorize",
+          tokenUrl: "https://api.notion.com/v1/oauth/token",
+          authParams: {owner: "user"},
           keyLabel: "Notion Internal Integration Secret (secret_...)",
           keyPlaceholder: "secret_xxxxxxxxxxxxxxxxxxxxxxxxxxxx",
           keyUrl: "https://www.notion.so/my-integrations",
@@ -169,6 +186,8 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "Linear",
           oauthUrl: "https://linear.app/oauth/authorize",
+          scopes: ["read", "write"],
+          tokenUrl: "https://api.linear.app/oauth/token",
           keyLabel: "Linear Personal API Key (lin_api_...)",
           keyPlaceholder: "lin_api_xxxxxxxxxxxxxxxxxxxxxx",
           keyUrl: "https://linear.app/settings/api",
@@ -198,7 +217,7 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
     tabSource: "included",
     category: "Code & Reverse Engineering",
     description:
-      "Sentry's remote MCP server for production stacktraces, issues, and release health. Enter your Sentry user auth token to authorize error queries.",
+      "Sentry's remote MCP server for production stacktraces, issues, and release health. Sign in approves the Sentry account page and connects this app. A pasted auth token still works.",
     requiresAuth: true,
     authConfig: {
           method: "multi_field",
@@ -245,7 +264,7 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
     tabSource: "included",
     category: "Code & Reverse Engineering",
     description:
-      "Supabase MCP server for Postgres schema inspection, migrations, and edge functions. Enter your Supabase project API key or service role key.",
+      "Supabase MCP server for Postgres schema inspection, migrations, and edge functions. Sign in approves the Supabase account page and connects this app. A project key can still be pasted.",
     requiresAuth: true,
     authConfig: {
           method: "multi_field",
@@ -310,7 +329,7 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
       slashCommand: "/composio",
       requiresTools: [],
       platforms: ["windows", "macos", "linux"],
-      body: "---\nname: composio\ndescription: Notes how this bot should use Composio once the server is connected\nslash_command: /composio\nrequires_tools: []\nplatforms: [windows, macos, linux]\n---\n\n# Composio\n\nThis file is saved on the selected bot. Connecting the Composio MCP server stores its address and key on this computer. Chat does not call that remote server yet.\n",
+      body: "---\nname: composio\ndescription: Notes how this bot should use Composio once the server is connected\nslash_command: /composio\nrequires_tools: []\nplatforms: [windows, macos, linux]\n---\n\n# Composio\n\nThis file is saved on the selected bot. Connecting stores the key in the vault and enables https://connect.composio.dev/mcp. A consumer key (ck_) is sent as x-consumer-api-key.\n",
     },
   },
   {
@@ -360,6 +379,7 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "GitHub",
           oauthUrl: "https://github.com/login/oauth/authorize",
+          tokenUrl: "https://github.com/login/oauth/access_token",
           scopes: [
                 "repo",
                 "read:user",
@@ -400,6 +420,8 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "Slack Workspace",
           oauthUrl: "https://slack.com/oauth/v2/authorize",
+          scopes: ["chat:write", "channels:read", "channels:history", "users:read"],
+          tokenUrl: "https://slack.com/api/oauth.v2.access",
           keyLabel: "Slack Bot/User Token (xoxb-... or xoxp-...)",
           keyPlaceholder: "xoxb-xxxxxxxxxxxx-xxxxxxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxx",
           keyUrl: "https://api.slack.com/apps",
@@ -891,7 +913,9 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
     authConfig: {
           method: "oauth",
           providerName: "Canva",
-          oauthUrl: "https://www.canva.com/api/oauth",
+          oauthUrl: "https://www.canva.com/api/oauth/authorize",
+          tokenUrl: "https://api.canva.com/rest/v1/oauth/token",
+          scopes: ["profile:read", "design:meta:read", "design:content:read", "asset:read"],
           keyLabel: "Canva Developer Token / Secret",
           keyUrl: "https://www.canva.com/developers",
           helpText: "Connect with Canva OAuth or provide a developer API key."
@@ -926,22 +950,22 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "Google Workspace",
           oauthUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+          tokenUrl: "https://oauth2.googleapis.com/token",
           scopes: [
                 "https://www.googleapis.com/auth/documents"
           ],
-          helpText: "Authorize Antigravity to create, read, and edit Google Docs directly on your Google account.",
-          keyLabel: "Or use Google Service Account JSON / Access Token"
+          helpText: GOOGLE_SIGN_IN_HELP,
+          keyLabel: "OAuth access token (ya29…)"
     },
     authorOrRepo: "google-official",
     verified: true,
     requiresKey: true,
-    keyLabel: "Google Service Account JSON or API Key",
-    keyUrl: "https://console.cloud.google.com/apis/credentials",
+    keyLabel: "Google OAuth token or service-account JSON",
     mcpConfig: {
       transport: "sse",
       command: "",
       args: [],
-      url: "https://mcp.google.com/docs/mcp",
+      url: "https://docsmcp.googleapis.com/mcp/v1",
       tools: [
         { name: "create_doc", description: "Create a new Google Document with formatted headers and text", inputSchema: { type: "object" } },
         { name: "read_doc", description: "Read full Google Doc content with comments and revisions", inputSchema: { type: "object" } },
@@ -962,22 +986,22 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "Google Workspace",
           oauthUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+          tokenUrl: "https://oauth2.googleapis.com/token",
           scopes: [
                 "https://www.googleapis.com/auth/spreadsheets"
           ],
-          helpText: "Authorize Antigravity to query, read, and write Google Sheets data and models.",
-          keyLabel: "Or use Google Service Account JSON / Access Token"
+          helpText: GOOGLE_SIGN_IN_HELP,
+          keyLabel: "OAuth access token (ya29…)"
     },
     authorOrRepo: "google-official",
     verified: true,
     requiresKey: true,
-    keyLabel: "Google Service Account JSON or API Key",
-    keyUrl: "https://console.cloud.google.com/apis/credentials",
+    keyLabel: "Google OAuth token or service-account JSON",
     mcpConfig: {
       transport: "sse",
       command: "",
       args: [],
-      url: "https://mcp.google.com/sheets/mcp",
+      url: "https://sheetsmcp.googleapis.com/mcp/v1",
       tools: [
         { name: "read_sheet_range", description: "Read cell range data as structured tabular JSON", inputSchema: { type: "object" } },
         { name: "append_sheet_row", description: "Append rows with automated formulas to active spreadsheet", inputSchema: { type: "object" } },
@@ -998,22 +1022,22 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "Google Workspace",
           oauthUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+          tokenUrl: "https://oauth2.googleapis.com/token",
           scopes: [
                 "https://www.googleapis.com/auth/presentations"
           ],
-          helpText: "Authorize Antigravity to create and format Google Slides decks.",
-          keyLabel: "Or use Google Service Account JSON / Access Token"
+          helpText: GOOGLE_SIGN_IN_HELP,
+          keyLabel: "OAuth access token (ya29…)"
     },
     authorOrRepo: "google-official",
     verified: true,
     requiresKey: true,
-    keyLabel: "Google Service Account JSON or API Key",
-    keyUrl: "https://console.cloud.google.com/apis/credentials",
+    keyLabel: "Google OAuth token or service-account JSON",
     mcpConfig: {
       transport: "sse",
       command: "",
       args: [],
-      url: "https://mcp.google.com/slides/mcp",
+      url: "https://slidesmcp.googleapis.com/mcp/v1",
       tools: [
         { name: "create_deck", description: "Generate slide deck with custom typography and layouts", inputSchema: { type: "object" } },
         { name: "add_slide", description: "Add new content slide with bullet points and diagrams", inputSchema: { type: "object" } },
@@ -1034,22 +1058,22 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "Google Workspace",
           oauthUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+          tokenUrl: "https://oauth2.googleapis.com/token",
           scopes: [
                 "https://www.googleapis.com/auth/calendar"
           ],
-          helpText: "Authorize Antigravity to schedule meetings, inspect calendar events, and check free/busy times.",
-          keyLabel: "Or use Google Service Account JSON / Access Token"
+          helpText: GOOGLE_SIGN_IN_HELP,
+          keyLabel: "OAuth access token (ya29…)"
     },
     authorOrRepo: "google-official",
     verified: true,
     requiresKey: true,
-    keyLabel: "Google Service Account JSON or API Key",
-    keyUrl: "https://console.cloud.google.com/apis/credentials",
+    keyLabel: "Google OAuth token or service-account JSON",
     mcpConfig: {
       transport: "sse",
       command: "",
       args: [],
-      url: "https://mcp.google.com/calendar/mcp",
+      url: "https://calendarmcp.googleapis.com/mcp/v1",
       tools: [
         { name: "list_events", description: "List calendar events within date and time range", inputSchema: { type: "object" } },
         { name: "create_event", description: "Create meeting event with attendees and Google Meet link", inputSchema: { type: "object" } },
@@ -1070,23 +1094,23 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "Google Workspace",
           oauthUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+          tokenUrl: "https://oauth2.googleapis.com/token",
           scopes: [
                 "https://www.googleapis.com/auth/gmail.send",
                 "https://www.googleapis.com/auth/gmail.readonly"
           ],
-          helpText: "Authorize Antigravity to read incoming email threads and draft responses via Gmail.",
-          keyLabel: "Or use Google App Password / OAuth Token"
+          helpText: GOOGLE_SIGN_IN_HELP,
+          keyLabel: "OAuth access token (ya29…)"
     },
     authorOrRepo: "google-official",
     verified: true,
     requiresKey: true,
-    keyLabel: "Google Service Account JSON or API Key",
-    keyUrl: "https://console.cloud.google.com/apis/credentials",
+    keyLabel: "Google OAuth token or service-account JSON",
     mcpConfig: {
       transport: "sse",
       command: "",
       args: [],
-      url: "https://mcp.google.com/gmail/mcp",
+      url: "https://gmailmcp.googleapis.com/mcp/v1",
       tools: [
         { name: "search_threads", description: "Search Gmail messages using standard query filters", inputSchema: { type: "object" } },
         { name: "send_draft", description: "Draft or send an email to designated recipients", inputSchema: { type: "object" } },
@@ -1107,10 +1131,8 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "Microsoft 365",
           oauthUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-          scopes: [
-                "Mail.ReadWrite",
-                "Mail.Send"
-          ],
+          tokenUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+          scopes: ["offline_access", "User.Read", "Mail.ReadWrite", "Mail.Send"],
           keyLabel: "Microsoft App Password / OAuth Token",
           helpText: "Sign in with your Microsoft 365 or Outlook account."
     },
@@ -1144,9 +1166,8 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "Microsoft 365",
           oauthUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-          scopes: [
-                "Files.ReadWrite"
-          ],
+          tokenUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+          scopes: ["offline_access", "User.Read", "Files.ReadWrite"],
           keyLabel: "Microsoft App Password / OAuth Token",
           helpText: "Sign in with your Microsoft account to access OneDrive files."
     },
@@ -1242,10 +1263,12 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "X (Twitter)",
           oauthUrl: "https://twitter.com/i/oauth2/authorize",
+          scopes: ["tweet.read", "users.read", "offline.access"],
+          tokenUrl: "https://api.x.com/2/oauth2/token",
           keyLabel: "X API Bearer Token",
           keyPlaceholder: "AAAAAAAAAAAAAAAAAAAAA...",
           keyUrl: "https://developer.x.com/en/portal/dashboard",
-          helpText: "Connect with X OAuth or enter your developer Bearer Token."
+          helpText: "Create an X app, set the type to Native App, and add the callback http://127.0.0.1:53682/callback. Paste the OAuth 2.0 Client ID and press Sign in. A login on x.com by itself does not connect this app."
     },
     authorOrRepo: "x-official",
     verified: true,
@@ -1256,7 +1279,7 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
       transport: "sse",
       command: "",
       args: [],
-      url: "https://mcp.x.com/mcp",
+      url: "https://api.x.com/mcp",
       tools: [
         { name: "search_recent_tweets", description: "Search recent tweets matching query keywords", inputSchema: { type: "object" } },
         { name: "post_tweet", description: "Publish new tweet or reply to a thread", inputSchema: { type: "object" } },
@@ -1399,6 +1422,9 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
           method: "oauth",
           providerName: "Atlassian (Jira & Confluence)",
           oauthUrl: "https://auth.atlassian.com/authorize",
+          tokenUrl: "https://auth.atlassian.com/oauth/token",
+          scopes: ["read:me", "read:jira-work", "read:confluence-content.all", "offline_access"],
+          authParams: {audience: "api.atlassian.com", prompt: "consent"},
           keyLabel: "Atlassian API Token",
           keyPlaceholder: "ATATT3xFfGF0xxxxxxxxxxxxxxxx",
           keyUrl: "https://id.atlassian.com/manage-profile/security/api-tokens",
@@ -1520,10 +1546,10 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
     requiresAuth: true,
     authConfig: {
           method: "api_key",
-          keyLabel: "Market Data Provider Key (Polygon / AlphaVantage)",
+          keyLabel: "Polygon API key",
           keyPlaceholder: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
           keyUrl: "https://polygon.io/dashboard/api-keys",
-          helpText: "Real-time stock, forex, and crypto order book data feeds."
+          helpText: "Checked against Polygon market status. An Alpha Vantage key is not accepted here."
     },
     authorOrRepo: "finance-tools/mcp",
     verified: true,
@@ -2168,10 +2194,10 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
     keyLabel: "Exa API Key",
     keyUrl: "https://dashboard.exa.ai/api-keys",
     mcpConfig: {
-      transport: "stdio",
-      command: "npx",
-      args: ["-y", "exa-mcp-server"],
-      url: "",
+      transport: "sse",
+      command: "",
+      args: [],
+      url: "https://mcp.exa.ai/mcp",
       tools: [
         { name: "neural_search", description: "Perform semantic search across billions of high quality web pages", inputSchema: { type: "object" } },
       ],
@@ -2238,10 +2264,958 @@ export const MARKETPLACE_CATALOG: MarketplaceCatalogItem[] = [
       ],
     },
   },
+  {
+    id: "mcp-deepwiki",
+    slug: "deepwiki-mcp",
+    name: "DeepWiki",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Research",
+    recommended: true,
+    description: "Public DeepWiki MCP. Asks questions about a public GitHub repository and returns the answer with sources. No key.",
+    requiresAuth: false,
+    authConfig: { method: "none", helpText: "No key. The agent calls https://mcp.deepwiki.com/mcp." },
+    authorOrRepo: "CognitionAI/deepwiki",
+    verified: true,
+    mcpConfig: {
+      transport: "sse",
+      command: "",
+      args: [],
+      url: "https://mcp.deepwiki.com/mcp",
+      tools: [
+        { name: "ask_question", description: "Ask a question about a public GitHub repository", inputSchema: { type: "object" } },
+      ],
+    },
+  },
+  {
+    id: "mcp-context7",
+    slug: "context7-mcp",
+    name: "Context7",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Code",
+    recommended: true,
+    description: "Current documentation and code examples for libraries, from the public Context7 MCP. No key.",
+    requiresAuth: false,
+    authConfig: { method: "none", helpText: "No key. The agent calls https://mcp.context7.com/mcp." },
+    authorOrRepo: "upstash/context7",
+    verified: true,
+    mcpConfig: {
+      transport: "sse",
+      command: "",
+      args: [],
+      url: "https://mcp.context7.com/mcp",
+      tools: [
+        { name: "resolve-library-id", description: "Find the Context7 id for a library", inputSchema: { type: "object" } },
+        { name: "get-library-docs", description: "Fetch current docs for a library", inputSchema: { type: "object" } },
+      ],
+    },
+  },
+  {
+    id: "mcp-huggingface",
+    slug: "huggingface-mcp",
+    name: "Hugging Face",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Research",
+    recommended: true,
+    description: "Public Hugging Face MCP for models, datasets, and papers. No key for public repos.",
+    requiresAuth: false,
+    authConfig: { method: "none", helpText: "No key. The agent calls https://huggingface.co/mcp." },
+    authorOrRepo: "huggingface/hf-mcp-server",
+    verified: true,
+    mcpConfig: {
+      transport: "sse",
+      command: "",
+      args: [],
+      url: "https://huggingface.co/mcp",
+      tools: [
+        { name: "model_search", description: "Search Hugging Face models", inputSchema: { type: "object" } },
+      ],
+    },
+  },
+  {
+    id: "mcp-stripe",
+    slug: "stripe-mcp",
+    name: "Stripe",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Finance",
+    recommended: true,
+    description: "Stripe MCP at mcp.stripe.com. The secret key is checked against the balance endpoint, then stored in the vault.",
+    requiresAuth: true,
+    authConfig: {
+      method: "api_key",
+      keyLabel: "Stripe secret key (sk_...)",
+      keyPlaceholder: "sk_live_xxxxxxxxxxxxxxxx",
+      keyUrl: "https://dashboard.stripe.com/apikeys",
+      helpText: "Paste a secret key. It is checked with Stripe before it is saved.",
+    },
+    authorOrRepo: "stripe/agent-toolkit",
+    verified: true,
+    requiresKey: true,
+    keyLabel: "Stripe secret key (sk_...)",
+    keyUrl: "https://dashboard.stripe.com/apikeys",
+    mcpConfig: {
+      transport: "sse",
+      command: "",
+      args: [],
+      url: "https://mcp.stripe.com",
+      tools: [
+        { name: "list_customers", description: "List Stripe customers", inputSchema: { type: "object" } },
+      ],
+    },
+  },
+  {
+    id: "mcp-tavily",
+    slug: "tavily-mcp",
+    name: "Tavily",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Research",
+    recommended: true,
+    description: "Tavily web search MCP. The key is checked with a live session on mcp.tavily.com before it is saved.",
+    requiresAuth: true,
+    authConfig: {
+      method: "api_key",
+      keyLabel: "Tavily API key (tvly-...)",
+      keyPlaceholder: "tvly-xxxxxxxxxxxxxxxx",
+      keyUrl: "https://app.tavily.com",
+      helpText: "Paste a Tavily key. A rejected key is not saved.",
+    },
+    authorOrRepo: "tavily-ai/tavily-mcp",
+    verified: true,
+    requiresKey: true,
+    keyLabel: "Tavily API key",
+    keyUrl: "https://app.tavily.com",
+    mcpConfig: {
+      transport: "sse",
+      command: "",
+      args: [],
+      url: "https://mcp.tavily.com/mcp",
+      tools: [
+        { name: "tavily_search", description: "Search the web and return sources", inputSchema: { type: "object" } },
+      ],
+    },
+  },
+  {
+    id: "mcp-gitlab",
+    slug: "gitlab-mcp",
+    name: "GitLab",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Code",
+    recommended: true,
+    description: "GitLab's remote MCP for projects, merge requests, and pipelines. Sign in approves the GitLab account page and connects this app. A login on gitlab.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "GitLab",
+      helpText: "Press Sign in. GitLab's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "gitlab-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://gitlab.com/api/v4/mcp" },
+  },
+  {
+    id: "mcp-neon",
+    slug: "neon-mcp",
+    name: "Neon",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Data",
+    recommended: true,
+    description: "Neon's remote MCP for Postgres projects, branches, and SQL. Sign in approves the Neon account page and connects this app. A login on neon.tech does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "Neon",
+      helpText: "Press Sign in. Neon's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "neon-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.neon.tech/mcp" },
+  },
+  {
+    id: "mcp-cloudflare",
+    slug: "cloudflare-mcp",
+    name: "Cloudflare",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Code",
+    recommended: true,
+    description: "Cloudflare's Workers bindings MCP for KV, D1, and R2. Sign in approves the Cloudflare account page and connects this app. A login on dash.cloudflare.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "Cloudflare",
+      helpText: "Press Sign in. Cloudflare's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "cloudflare-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://bindings.mcp.cloudflare.com/mcp" },
+  },
+  {
+    id: "mcp-prisma",
+    slug: "prisma-mcp",
+    name: "Prisma",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Data",
+    recommended: true,
+    description: "Prisma's remote MCP for Postgres schema and data. Sign in approves the Prisma account page and connects this app. A login on prisma.io does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "Prisma",
+      helpText: "Press Sign in. Prisma's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "prisma-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.prisma.io/mcp" },
+  },
+  {
+    id: "mcp-railway",
+    slug: "railway-mcp",
+    name: "Railway",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Code",
+    recommended: true,
+    description: "Railway's remote MCP for services, deployments, and logs. Sign in approves the Railway account page and connects this app. A login on railway.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "Railway",
+      helpText: "Press Sign in. Railway's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "railway-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.railway.com" },
+  },
+  {
+    id: "mcp-grafana",
+    slug: "grafana-mcp",
+    name: "Grafana",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Code",
+    recommended: true,
+    description: "Grafana's remote MCP for dashboards, alerts, and queries. Sign in approves the Grafana account page and connects this app. A login on grafana.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "Grafana",
+      helpText: "Press Sign in. Grafana's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "grafana-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.grafana.com/mcp" },
+  },
+  {
+    id: "mcp-postman",
+    slug: "postman-mcp",
+    name: "Postman",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Code",
+    recommended: true,
+    description: "Postman's remote MCP for collections and API requests. Sign in approves the Postman account page and connects this app. A login on postman.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "Postman",
+      helpText: "Press Sign in. Postman's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "postman-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.postman.com/mcp" },
+  },
+  {
+    id: "mcp-monday",
+    slug: "monday-mcp",
+    name: "monday.com",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Productivity",
+    recommended: true,
+    description: "monday.com's remote MCP for boards, items, and updates. Sign in approves the monday.com account page and connects this app. A login on monday.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "monday.com",
+      helpText: "Press Sign in. The monday.com account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "monday-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.monday.com/mcp" },
+  },
+  {
+    id: "mcp-clickup",
+    slug: "clickup-mcp",
+    name: "ClickUp",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Productivity",
+    recommended: true,
+    description: "ClickUp's remote MCP for tasks, docs, and workspace updates. Sign in approves the ClickUp account page and connects this app. A login on clickup.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "ClickUp",
+      helpText: "Press Sign in. ClickUp's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "clickup-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.clickup.com/mcp" },
+  },
+  {
+    id: "mcp-airtable",
+    slug: "airtable-mcp",
+    name: "Airtable",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Data",
+    recommended: true,
+    description: "Airtable's remote MCP for bases, records, and schema. Sign in approves the Airtable account page and connects this app. A login on airtable.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "Airtable",
+      helpText: "Press Sign in. Airtable's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "airtable-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.airtable.com/mcp" },
+  },
+  {
+    id: "mcp-zapier",
+    slug: "zapier-mcp",
+    name: "Zapier",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Supercharge & Bots",
+    recommended: true,
+    description: "Zapier's remote MCP for actions across the apps on a Zapier account. Sign in approves the Zapier account page and connects this app. A login on zapier.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "Zapier",
+      helpText: "Press Sign in. Zapier's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "zapier-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.zapier.com/api/mcp/mcp" },
+  },
+  {
+    id: "mcp-intercom",
+    slug: "intercom-mcp",
+    name: "Intercom",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Communication",
+    recommended: true,
+    description: "Intercom's remote MCP for conversations and contacts. Sign in approves the Intercom account page and connects this app. A login on intercom.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "Intercom",
+      helpText: "Press Sign in. Intercom's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "intercom-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.intercom.com/mcp" },
+  },
+  {
+    id: "mcp-webflow",
+    slug: "webflow-mcp",
+    name: "Webflow",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Design",
+    recommended: true,
+    description: "Webflow's remote MCP for sites and CMS content. Sign in approves the Webflow account page and connects this app. A login on webflow.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "Webflow",
+      helpText: "Press Sign in. Webflow's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "webflow-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.webflow.com/mcp" },
+  },
+  {
+    id: "mcp-paypal",
+    slug: "paypal-mcp",
+    name: "PayPal",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Finance",
+    recommended: true,
+    description: "PayPal's remote MCP for payments on the signed-in account. Sign in approves the PayPal account page and connects this app. A login on paypal.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "PayPal",
+      helpText: "Press Sign in. PayPal's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "paypal-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.paypal.com/mcp" },
+  },
+  {
+    id: "mcp-amplitude",
+    slug: "amplitude-mcp",
+    name: "Amplitude",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Sales & Marketing",
+    recommended: true,
+    description: "Amplitude's remote MCP for product analytics. Sign in approves the Amplitude account page and connects this app. A login on amplitude.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "Amplitude",
+      helpText: "Press Sign in. Amplitude's account page approves this app. A login on the website does not connect it.",
+    },
+    authorOrRepo: "amplitude-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.amplitude.com/mcp" },
+  },
+  {
+    id: "mcp-n8n-docs",
+    slug: "n8n-docs-mcp",
+    name: "n8n Docs",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Code",
+    recommended: true,
+    description: "n8n's public documentation MCP. It answers questions about n8n. It does not connect a private n8n instance, and a login on n8n.io does not connect your workflows.",
+    requiresAuth: false,
+    authConfig: { method: "none", helpText: "No key. The agent calls the public n8n docs server." },
+    authorOrRepo: "n8n-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://docs.n8n.io/~gitbook/mcp" },
+  },
+  {
+    id: "mcp-hostinger",
+    slug: "hostinger-mcp",
+    name: "Hostinger",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Code",
+    recommended: true,
+    description: "Hostinger's remote MCP for hosting, domains, DNS, and VPS. Sign in approves the Hostinger account page and connects this app. A login on hostinger.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Hostinger", helpText: "Press Sign in. Hostinger's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "hostinger-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.hostinger.com" },
+  },
+  {
+    id: "mcp-lovable",
+    slug: "lovable-mcp",
+    name: "Lovable",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Code",
+    recommended: true,
+    description: "Lovable's remote MCP for the signed-in account. Sign in approves the Lovable account page and connects this app. A login on lovable.dev does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Lovable", helpText: "Press Sign in. Lovable's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "lovable-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.lovable.dev" },
+  },
+  {
+    id: "mcp-opus-clip",
+    slug: "opus-clip-mcp",
+    name: "Opus Clip",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Design",
+    recommended: true,
+    description: "Opus Clip's remote MCP for short-form video. Sign in approves the Opus Clip account page and connects this app. A login on opus.pro does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Opus Clip", helpText: "Press Sign in. Opus Clip's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "opus-clip-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.opus.pro/mcp" },
+  },
+  {
+    id: "mcp-hubspot",
+    slug: "hubspot-mcp",
+    name: "HubSpot",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Sales & Marketing",
+    recommended: true,
+    description: "HubSpot's remote MCP for CRM records. HubSpot does not register this app by itself. Create an MCP Auth App, register http://127.0.0.1:53682/callback, and paste that app's Client ID and Client Secret. A login on hubspot.com does not connect it.",
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: "HubSpot",
+      keyUrl: "https://developers.hubspot.com/docs/apps/developer-platform/build-apps/integrate-with-hubspot-mcp-server",
+      helpText: "Create an MCP Auth App in HubSpot, register the loopback callback, then paste the Client ID and Client Secret. A website login does not connect it.",
+    },
+    authorOrRepo: "hubspot-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.hubspot.com" },
+  },
+  {
+    id: "mcp-semrush",
+    slug: "semrush-mcp",
+    name: "Semrush",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Sales & Marketing",
+    recommended: true,
+    description: "Semrush's remote MCP for SEO and keyword data. Sign in approves the Semrush account page and connects this app. A login on semrush.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Semrush", helpText: "Press Sign in. Semrush's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "semrush-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.semrush.com/v2/mcp" },
+  },
+  {
+    id: "mcp-buffer",
+    slug: "buffer-mcp",
+    name: "Buffer",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Sales & Marketing",
+    recommended: true,
+    description: "Buffer's remote MCP for scheduled social posts. Sign in approves the Buffer account page and connects this app. A login on buffer.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Buffer", helpText: "Press Sign in. Buffer's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "buffer-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.buffer.com/mcp" },
+  },
+  {
+    id: "mcp-mailchimp",
+    slug: "mailchimp-mcp",
+    name: "Mailchimp",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Communication",
+    recommended: true,
+    description: "Mailchimp's remote MCP for campaigns and audiences. Sign in approves the Mailchimp account page and connects this app. A login on mailchimp.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Mailchimp", helpText: "Press Sign in. Mailchimp's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "mailchimp-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.mailchimp.com/mcp" },
+  },
+  {
+    id: "mcp-customer-io",
+    slug: "customer-io-mcp",
+    name: "Customer.io",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Sales & Marketing",
+    recommended: true,
+    description: "Customer.io's remote MCP for messages and segments. Sign in approves the Customer.io account page and connects this app. A login on customer.io does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Customer.io", helpText: "Press Sign in. Customer.io's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "customer-io-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.customer.io/mcp" },
+  },
+  {
+    id: "mcp-make",
+    slug: "make-mcp",
+    name: "Make",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Supercharge & Bots",
+    recommended: true,
+    description: "Make's remote MCP for scenarios on the signed-in account. Sign in approves the Make account page and connects this app. A login on make.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Make", helpText: "Press Sign in. Make's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "make-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.make.com/v2" },
+  },
+  {
+    id: "mcp-meta-ads",
+    slug: "meta-ads-mcp",
+    name: "Meta Ads",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Sales & Marketing",
+    recommended: true,
+    description: "Meta's remote MCP for ad accounts. Sign in approves the Meta account page and connects this app. A login on facebook.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Meta Ads", helpText: "Press Sign in. Meta's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "meta-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.facebook.com/ads" },
+  },
+  {
+    id: "mcp-miro",
+    slug: "miro-mcp",
+    name: "Miro",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Design",
+    recommended: true,
+    description: "Miro's remote MCP for boards. Sign in approves the Miro account page and connects this app. A login on miro.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Miro", helpText: "Press Sign in. Miro's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "miro-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.miro.com" },
+  },
+  {
+    id: "mcp-gamma",
+    slug: "gamma-mcp",
+    name: "Gamma",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Design",
+    recommended: true,
+    description: "Gamma's remote MCP for presentations. Sign in approves the Gamma account page and connects this app. A login on gamma.app does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Gamma", helpText: "Press Sign in. Gamma's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "gamma-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.gamma.app/mcp" },
+  },
+  {
+    id: "mcp-attio",
+    slug: "attio-mcp",
+    name: "Attio",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Sales & Marketing",
+    recommended: true,
+    description: "Attio's remote MCP for CRM records. Sign in approves the Attio account page and connects this app. A login on attio.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Attio", helpText: "Press Sign in. Attio's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "attio-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.attio.com/mcp" },
+  },
+  {
+    id: "mcp-close",
+    slug: "close-mcp",
+    name: "Close",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Sales & Marketing",
+    recommended: true,
+    description: "Close's remote MCP for sales leads and calls. Sign in approves the Close account page and connects this app. A login on close.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Close", helpText: "Press Sign in. Close's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "close-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.close.com/mcp" },
+  },
+  {
+    id: "mcp-square",
+    slug: "square-mcp",
+    name: "Square",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Finance",
+    recommended: true,
+    description: "Square's remote MCP for payments on the signed-in account. Sign in approves the Square account page and connects this app. A login on squareup.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Square", helpText: "Press Sign in. Square's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "square-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.squareup.com/mcp" },
+  },
+  {
+    id: "mcp-dropbox",
+    slug: "dropbox-mcp",
+    name: "Dropbox",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Productivity",
+    recommended: true,
+    description: "Dropbox's remote MCP for files. Sign in approves the Dropbox account page and connects this app. A login on dropbox.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Dropbox", helpText: "Press Sign in. Dropbox's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "dropbox-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.dropbox.com/mcp" },
+  },
+  {
+    id: "mcp-calendly",
+    slug: "calendly-mcp",
+    name: "Calendly",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Productivity",
+    recommended: true,
+    description: "Calendly's remote MCP for scheduled events. Sign in approves the Calendly account page and connects this app. A login on calendly.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Calendly", helpText: "Press Sign in. Calendly's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "calendly-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.calendly.com" },
+  },
+  {
+    id: "mcp-fireflies",
+    slug: "fireflies-mcp",
+    name: "Fireflies",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Productivity",
+    recommended: true,
+    description: "Fireflies' remote MCP for meeting transcripts. Sign in approves the Fireflies account page and connects this app. A login on fireflies.ai does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Fireflies", helpText: "Press Sign in. Fireflies' account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "fireflies-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://api.fireflies.ai/mcp" },
+  },
+  {
+    id: "mcp-resend",
+    slug: "resend-mcp",
+    name: "Resend",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Communication",
+    recommended: true,
+    description: "Resend's remote MCP for transactional email. Sign in approves the Resend account page and connects this app. A login on resend.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Resend", helpText: "Press Sign in. Resend's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "resend-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.resend.com/mcp" },
+  },
+  {
+    id: "mcp-jotform",
+    slug: "jotform-mcp",
+    name: "Jotform",
+    kind: "mcp",
+    tabSource: "included",
+    category: "Productivity",
+    recommended: true,
+    description: "Jotform's remote MCP for forms and submissions. Sign in approves the Jotform account page and connects this app. A login on jotform.com does not connect it.",
+    requiresAuth: true,
+    authConfig: { method: "oauth", providerName: "Jotform", helpText: "Press Sign in. Jotform's account page approves this app. A login on the website does not connect it." },
+    authorOrRepo: "jotform-official",
+    verified: true,
+    mcpConfig: { transport: "sse", command: "", args: [], url: "https://mcp.jotform.com" },
+  },
 ];
 
 const AUTH_VAULT_KEY = "ronic_mcp_auth_vault";
 const LEGACY_AUTH_STORAGE_KEY = "ronic_mcp_authenticated_ids";
+const OAUTH_CLIENT_KEY = "ronic_mcp_oauth_clients";
+
+/** A client id the user pasted once for this item, remembered on this device. */
+export function readOAuthClientId(itemId: string): string {
+  try {
+    const raw = localStorage.getItem(OAUTH_CLIENT_KEY);
+    if (!raw) return "";
+    const map = JSON.parse(raw) as Record<string, string>;
+    return String(map[itemId] || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function saveOAuthClientId(itemId: string, value: string): void {
+  const clean = value.trim();
+  if (!clean) return;
+  try {
+    const raw = localStorage.getItem(OAUTH_CLIENT_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    map[itemId] = clean;
+    localStorage.setItem(OAUTH_CLIENT_KEY, JSON.stringify(map));
+  } catch {
+    /* private mode */
+  }
+}
+
+/**
+ * The OAuth client id for one-click sign-in: a catalog-provided public client,
+ * then a build-time env client, then a value the user saved once on this device.
+ * Empty means the card asks for the id one time before the button works.
+ */
+export function resolveOAuthClientId(item: MarketplaceCatalogItem, envClientId = ""): string {
+  return String(item.authConfig?.clientId || "").trim() || envClientId.trim() || readOAuthClientId(item.id);
+}
+
+/** The connect form used to prefill Supabase's port. Providers reject that callback. */
+export function oauthCallbackOverride(value: string): string | undefined {
+  const trimmed = value.trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "http://localhost:54321/callback" || lower === "http://127.0.0.1:54321/callback") {
+    return undefined;
+  }
+  return trimmed;
+}
+
+/** Remote MCP host that can publish its own OAuth client. Local commands cannot. */
+export function remoteMcpUrl(item: MarketplaceCatalogItem): string {
+  const url = (item.mcpConfig?.url || "").trim();
+  return url.startsWith("https://") ? url : "";
+}
+
+/**
+ * The host can open its own authorize page. Google and X still need a pasted client id.
+ * A website login is not this page.
+ */
+export function remoteAuthorizeReady(item: MarketplaceCatalogItem): boolean {
+  return Boolean(remoteMcpUrl(item)) && !oauthNeedsClientId(item);
+}
+
+/** A page where a person can create a key. The OAuth Playground stays on "No request" until someone runs it by hand, and a bare Google authorize URL errors without a client. */
+export function manualSignInUrl(item: MarketplaceCatalogItem): string {
+  const candidates = [item.authConfig?.keyUrl, item.keyUrl, item.websiteUrl];
+  for (const raw of candidates) {
+    const url = (raw || "").trim();
+    if (!url || isDeveloperOAuthConsole(url)) continue;
+    return url;
+  }
+  return "";
+}
+
+function isDeveloperOAuthConsole(url: string): boolean {
+  const lower = url.toLowerCase();
+  return lower.includes("oauthplayground") || lower.includes("accounts.google.com/o/oauth2");
+}
+
+/** Loopback the desktop OAuth listener accepts. Register this exact URL on the provider app. */
+export const OAUTH_LOOPBACK = "http://127.0.0.1:53682/callback";
+
+/**
+ * True when the provider will not register a client for us.
+ * X publishes OAuth metadata and no registration endpoint. Google's catalog
+ * hosts are not public MCP OAuth servers. HubSpot publishes sign-in metadata
+ * and requires an MCP Auth App the user creates. Every other https MCP host
+ * may register a client during discovery.
+ */
+export function oauthNeedsClientId(item: MarketplaceCatalogItem): boolean {
+  // The user typed this host. Discovery decides whether it can register a client.
+  if (item.id.startsWith("mcp-custom-")) return false;
+  if (item.id === "mcp-gmail" || item.id.startsWith("mcp-google") || item.slug.includes("google")) return true;
+  if (item.id === "mcp-x" || item.slug === "x-mcp") return true;
+  if (item.id === "mcp-hubspot") return true;
+  return false;
+}
+
+/** The sign-in failed before a browser login because the provider wants a pre-registered client. */
+export function oauthErrorNeedsClientId(message: string): boolean {
+  return /oauth client id|one-click sign-in|does not publish a sign-in/i.test(message);
+}
+
+/** Null when one-click sign-in can start. A string is the reason shown on the card. */
+export function oneClickOAuthReady(item: MarketplaceCatalogItem, clientId: string): string | null {
+  const id = clientId.trim();
+  const mcp = remoteMcpUrl(item);
+  const authorize = (item.authConfig?.oauthUrl || "").trim();
+  const token = (item.authConfig?.tokenUrl || "").trim();
+  if (!id && (oauthNeedsClientId(item) || !mcp)) {
+    return `Paste the OAuth Client ID once. Register ${OAUTH_LOOPBACK} as the callback on that app, then press Sign in. A login on the website does not connect it.`;
+  }
+  if ((!authorize || !token) && !mcp) {
+    return `${item.name} has no OAuth endpoints in the catalog. Paste a token instead.`;
+  }
+  return null;
+}
+
+/** Same character rules as the desktop slug, so a custom id stays stable. */
+function connectorSlug(raw: string): string {
+  let slug = "";
+  for (const ch of raw.trim().replace(/^\/+/, "")) {
+    slug += /[A-Za-z0-9_-]/.test(ch) ? ch.toLowerCase() : "-";
+  }
+  return slug.replace(/^-+|-+$/g, "").slice(0, 80);
+}
+
+function connectorUrlKey(raw: string): string {
+  const url = new URL(raw);
+  const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
+  return `${url.origin}${path}${url.search}`.toLowerCase();
+}
+
+/** Https MCP address with no embedded password. A website login page is not accepted here. */
+function httpsConnectorUrl(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username || url.password || !url.hostname) return null;
+  url.hash = "";
+  return url.href;
+}
+
+function makeCustomConnector(id: string, name: string, url: string): MarketplaceCatalogItem {
+  return {
+    id,
+    slug: `${id.slice("mcp-custom-".length)}-mcp`,
+    name,
+    kind: "mcp",
+    tabSource: "store",
+    category: "Custom",
+    description:
+      "A connector you added. Sign in approves the account page and connects this app. A login on the website does not connect it.",
+    authorOrRepo: "you",
+    verified: false,
+    requiresAuth: true,
+    authConfig: {
+      method: "oauth",
+      providerName: name,
+      helpText: "Press Sign in. The account page approves this app. A login on the website does not connect it. If the host does not publish sign-in, paste a token.",
+    },
+    mcpConfig: { transport: "sse", command: "", args: [], url },
+  };
+}
+
+function catalogConnectorTaken(slug: string, url: string): MarketplaceCatalogItem | undefined {
+  const key = connectorUrlKey(url);
+  return MARKETPLACE_CATALOG.find((row) => {
+    if (row.kind !== "mcp") return false;
+    const idSlug = row.id.startsWith("mcp-") ? row.id.slice(4) : row.id;
+    const listed = connectorSlug(row.slug);
+    if (slug === connectorSlug(row.name) || slug === idSlug || slug === listed || slug === listed.replace(/-mcp$/, "")) return true;
+    const listedUrl = row.mcpConfig?.url || "";
+    return listedUrl.startsWith("https://") && connectorUrlKey(listedUrl) === key;
+  });
+}
+
+/**
+ * An app the user adds from the marketplace. It is not a catalog row.
+ * The same name keeps the same id. A name or address already in the catalog is refused.
+ */
+export function customConnectorItem(name: string, rawUrl: string): { item: MarketplaceCatalogItem } | { error: string } {
+  const trimmed = name.trim();
+  const slug = connectorSlug(trimmed);
+  if (!slug) return { error: "Name the app." };
+  const url = httpsConnectorUrl(rawUrl);
+  if (!url) return { error: "Use an https address for the MCP server. A website login page is not a connector." };
+  const taken = catalogConnectorTaken(slug, url);
+  if (taken) return { error: `${taken.name} is already in the marketplace. Use that card.` };
+  return { item: makeCustomConnector(`mcp-custom-${slug}`, trimmed, url) };
+}
+
+/** Saved custom connectors only. Other MCP rows stay off the marketplace screen. */
+export function customConnectorsFromServers(
+  servers: readonly { id: string; name: string; url: string }[],
+): MarketplaceCatalogItem[] {
+  const seen = new Set<string>();
+  const items: MarketplaceCatalogItem[] = [];
+  for (const server of servers) {
+    if (!server.id.startsWith("mcp-custom-") || seen.has(server.id)) continue;
+    if (MARKETPLACE_CATALOG.some((row) => row.id === server.id)) continue;
+    const url = httpsConnectorUrl(server.url);
+    if (!url) continue;
+    seen.add(server.id);
+    const slug = server.id.slice("mcp-custom-".length);
+    items.push(makeCustomConnector(server.id, server.name.trim() || slug, url));
+  }
+  return items;
+}
 
 const PLACEHOLDER_TEXT = new Set([
   "connected account",
@@ -2255,6 +3229,12 @@ const PLACEHOLDER_TEXT = new Set([
   "service_account",
   "••••••••",
   "oaut...cmvg",
+  "web_direct",
+  "web direct",
+  "live web session",
+  "direct / web",
+  "web-direct-connected",
+  "direct_connected",
 ]);
 
 /** Labels the UI used to write when nobody had signed in. They are not credentials. */
@@ -2270,13 +3250,22 @@ export function isPlaceholderCredential(value?: string): boolean {
 function authRecordProvesConnection(record?: McpAuthRecord): boolean {
   if (!record) return false;
   const method = record.authMethod;
+  // Pressing Connect is not a provider session. Legacy web_direct records
+  // never proved an account, so they are pruned instead of shown as connected.
+  if (method === "web_direct" || method === "one_click_direct") return false;
   if (method === "local_daemon" || method === "local_path") {
     return record.verified === true && !isPlaceholderCredential(record.accountIdentity);
   }
   if (method !== "oauth" && method !== "api_key" && method !== "multi_field") return false;
+  if (record.verified !== true) return false;
+  if (record.expiresAt && Date.now() >= record.expiresAt) return false;
   if (isPlaceholderCredential(record.accountIdentity)) return false;
   if (method === "multi_field") {
-    return Object.values(record.config ?? {}).some((value) => !isPlaceholderCredential(value));
+    const fields = Object.values(record.config ?? {}).some((value) => !isPlaceholderCredential(value));
+    if (fields) return true;
+    // Sign-in stores the OAuth bundle as the credential. The key-page fields stay empty.
+    const mask = (record.credentialMask || "").trim();
+    return mask.length > 0 && mask !== "fields-checked" && !isPlaceholderCredential(mask);
   }
   return !isPlaceholderCredential(record.credentialMask);
 }
@@ -2469,6 +3458,7 @@ export async function installMarketplaceItem(
     config?: Record<string, string>;
     advanced?: AdvancedAuthConfig;
     verified?: boolean;
+    expiresAt?: number;
   } | string
 ): Promise<string> {
   const targetProfile = profileId || "";
@@ -2476,15 +3466,21 @@ export async function installMarketplaceItem(
   const identity = typeof authPayload === "object" ? authPayload.identity : "";
   const config = typeof authPayload === "object" ? authPayload.config : undefined;
   const advanced = typeof authPayload === "object" ? authPayload.advanced : undefined;
+  const expiresAt = typeof authPayload === "object" ? authPayload.expiresAt : undefined;
 
   if (item.kind === "mcp") {
+    const rootPath = (config?.rootPath || "").trim();
+    const endpointOverride = (advanced?.endpointUrl || "").trim();
+    // A private HTTP endpoint replaces the catalog transport. Keeping stdio/npx
+    // with an http URL leaves the server unlaunchable.
+    const remoteEndpoint = /^https?:\/\//i.test(endpointOverride);
     const draft = {
       id: item.id,
       name: item.name,
-      transport: item.mcpConfig?.transport || "stdio",
-      command: item.mcpConfig?.command || "",
-      args: item.mcpConfig?.args || [],
-      url: advanced?.endpointUrl || item.mcpConfig?.url || "",
+      transport: remoteEndpoint ? "sse" : item.mcpConfig?.transport || "stdio",
+      command: remoteEndpoint ? "" : item.mcpConfig?.command || "",
+      args: remoteEndpoint ? [] : (item.mcpConfig?.args || []).map((arg) => (arg === "." && rootPath ? rootPath : arg)),
+      url: remoteEndpoint ? endpointOverride : item.mcpConfig?.url || "",
       tools: item.mcpConfig?.tools || [],
       secret: secretKey || (config ? JSON.stringify({ ...config, ...(advanced || {}) }) : advanced ? JSON.stringify(advanced) : ""),
     };
@@ -2498,6 +3494,9 @@ export async function installMarketplaceItem(
 
     const authMethod = item.authConfig?.method || (item.requiresAuth || item.requiresKey ? "api_key" : "none");
     const needsProof = authMethod === "oauth" || authMethod === "api_key" || authMethod === "multi_field" || authMethod === "local_daemon" || authMethod === "local_path";
+    if (authMethod === "none") {
+      return `Saved "${item.name}". No credential is required.`;
+    }
     if (needsProof) {
       const verified = typeof authPayload === "object" && authPayload?.verified === true;
       const identityText = (identity || "").trim();
@@ -2523,6 +3522,7 @@ export async function installMarketplaceItem(
         credentialMask: mask,
         config,
         advanced,
+        expiresAt,
         verified: true,
       });
     }
@@ -2559,6 +3559,13 @@ export async function installMarketplaceItem(
   }
 
   if (item.kind === "skill") {
+    const verified = typeof authPayload === "object" && authPayload?.verified === true;
+    // The marketplace card is the skill. The key has to land on the MCP server agents call.
+    if (item.id === "composio-skill" && verified) {
+      const mcp = MARKETPLACE_CATALOG.find((row) => row.id === "mcp-composio");
+      if (!mcp) throw new Error("Composio MCP is missing from the catalog.");
+      await installMarketplaceItem(mcp, targetProfile, run, authPayload);
+    }
     const body =
       item.skillConfig?.body ||
       `---\nname: ${item.slug}\ndescription: ${item.description}\nslash_command: /${item.slug}\nrequires_tools: []\nplatforms: [windows, macos, linux]\n---\n\n# ${item.name}\n\n${item.description}\n`;
@@ -2578,7 +3585,6 @@ export async function installMarketplaceItem(
       const skillId = `sk-${targetProfile}-${item.slug}`;
       await run("toggle_skill", { id: skillId, profileId: targetProfile, enabled: true });
     }
-    const verified = typeof authPayload === "object" && authPayload?.verified === true;
     if (verified && secretKey && identity && !isPlaceholderCredential(identity) && !isPlaceholderCredential(secretKey)) {
       saveMcpAuthRecord({
         id: item.id,

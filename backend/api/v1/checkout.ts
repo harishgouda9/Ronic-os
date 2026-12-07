@@ -2,18 +2,13 @@
 // founder_pass / pro_monthly / pro_yearly. The caller's Supabase JWT becomes
 // metadata on the payment so the webhook can fulfill it without guessing.
 
-import { bad, json } from "../_lib/http";
-import { rpc, selectOne, serviceConfigured, userIdFromToken } from "../_lib/supabase";
+import { CHECKOUT_PRODUCTS, razorpayOneTime, razorpayReceipt } from "../_lib/billingRails.js";
+import { bad, json } from "../_lib/http.js";
+import { selectOne, serviceConfigured, userIdFromToken } from "../_lib/supabase.js";
 
 type Body = { product?: string; rail?: string };
 
-const PRODUCTS: Record<string, { usd_cents: number; inr_paise: number; name: string }> = {
-  founder_pass: { usd_cents: 14900, inr_paise: 1199900, name: "Ronic OS Founder Pass (Lifetime)" },
-  pro_monthly: { usd_cents: 1400, inr_paise: 99900, name: "Ronic OS Pro (Monthly)" },
-  pro_yearly: { usd_cents: 12000, inr_paise: 999000, name: "Ronic OS Pro (Yearly)" },
-};
-
-export default async function handler(request: Request): Promise<Response> {
+export async function POST(request: Request): Promise<Response> {
   if (request.method !== "POST") return bad("POST only", 405);
   if (!serviceConfigured()) return bad("supabase service role not configured", 503);
 
@@ -24,11 +19,17 @@ export default async function handler(request: Request): Promise<Response> {
   const body = (await request.json().catch(() => ({}))) as Body;
   const product = body.product ?? "";
   const rail = body.rail === "razorpay" ? "razorpay" : "stripe";
-  const item = PRODUCTS[product];
+  const item = CHECKOUT_PRODUCTS[product];
   if (!item) return bad("unknown product");
 
   if (product === "founder_pass") {
-    // Sold-out passes must stop at the checkout, not at the webhook.
+    // A failed read must not block a first purchase. Refuse only a row that already has a badge.
+    const profile = await selectOne<{ founder_badge_number: number | null }>(
+      "profiles",
+      `id=eq.${encodeURIComponent(userId)}&select=founder_badge_number`,
+    );
+    if (profile && profile.founder_badge_number != null) return bad("You already have a Founder Pass.", 409);
+    // Sold-out passes must stop at the checkout, not at the webhook. The RPC is the atomic cap.
     const pool = await selectOne<{ claimed_count: number; max_supply: number }>(
       "founder_pass_pool",
       "select=claimed_count,max_supply",
@@ -36,7 +37,11 @@ export default async function handler(request: Request): Promise<Response> {
     if (pool && pool.claimed_count >= pool.max_supply) return bad("All 500 Founder Passes are claimed.", 410);
   }
 
-  const origin = process.env.APP_ORIGIN ?? "https://ronic.os";
+  if (rail === "razorpay" && !razorpayOneTime(product)) {
+    return bad("Pro is a card subscription. UPI checks out the Founder Pass only.", 400);
+  }
+
+  const origin = (process.env.APP_ORIGIN || "https://www.ronicos.com").replace(/\/$/, "");
 
   if (rail === "stripe") {
     const key = process.env.STRIPE_SECRET_KEY ?? "";
@@ -44,8 +49,8 @@ export default async function handler(request: Request): Promise<Response> {
 
     const form = new URLSearchParams({
       mode: product === "founder_pass" ? "payment" : "subscription",
-      success_url: `${origin}/founders?paid=1`,
-      cancel_url: `${origin}/founders?canceled=1`,
+      success_url: `${origin}/?paid=1`,
+      cancel_url: `${origin}/?canceled=1`,
       "line_items[0][quantity]": "1",
       "metadata[user_id]": userId,
       "metadata[product]": product,
@@ -94,7 +99,7 @@ export default async function handler(request: Request): Promise<Response> {
     body: JSON.stringify({
       amount: item.inr_paise,
       currency: "INR",
-      receipt: `ronic:${userId}:${product}`,
+      receipt: razorpayReceipt(userId, product),
       notes: { user_id: userId, product },
     }),
   });

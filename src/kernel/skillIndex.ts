@@ -1,17 +1,22 @@
 import type { McpServer, PluginPackage, ProfileFlag, RegistryTool, Skill } from "../types";
 
 export const BUILTIN_TOOLS: RegistryTool[] = [
-  ["list_memory", "List workspace memories as short structured markdown cards."],
-  ["search_memory", "Search memory titles and body text. Each hit is a short structured markdown card."],
+  ["list_memory", "List workspace and bot memories as short structured markdown cards."],
+  ["search_memory", "Hybrid keyword + semantic search over active memory titles, body text, and graph links."],
+  ["read_memory", "Read the full unclipped text and 1-hop graph links of one memory by id or title."],
   ["save_memory", "Save or update a memory. The same title updates that note and keeps its vault, file, scope, and graph links. The save rewrites a structured markdown sheet. Edit with this tool, not by rewriting the file."],
+  ["forget_memory", "Invalidate and remove an outdated or incorrect memory by id or title from active recall."],
   ["curate_memory", "Add, replace, or remove one short always-on fact. A write over the cap is refused."],
   ["update_memory_graph", "Add, change, or remove one graph link without rewriting the note."],
+  ["read_memory_graph", "Inspect outgoing and incoming knowledge-graph links and excerpts for an entity or memory title."],
   ["list_skills", "List the skill index for this profile."],
   ["list_providers", "List providers and their status."],
   ["list_threads", "List chat tasks."],
   ["load_skill", "Load one SKILL.md playbook for this turn."],
   ["load_skill_file", "Load one supporting reference or script as text."],
   ["skill_manage", "Propose a new or updated SKILL.md. A person approves the write."],
+  ["set_task", "Update this bot's live status label and job note in Ronic OS."],
+  ["send_message", "Send a short live progress update (mode='update') while working on a multi-step or background task, or your final reply (mode='final')."],
 ].map(([name, description]) => ({ name, description, source: "builtin", available: true, reason: "" }));
 
 export function hostPlatform(): string {
@@ -67,11 +72,41 @@ export function pluginAgentOn(plugins: PluginPackage[], pluginId: string, profil
   return plugins.some((plugin) => plugin.id === pluginId && plugin.trust === "trusted" && enabledFor(plugin.agentEnables, profileId));
 }
 
+// A catalog skill with no row is on, matching the desktop index. Every other origin stays off until a row says on.
+function skillFlagOn(skill: Skill, profileId: string) {
+  const flag = skill.enables.find((item) => item.profileId === profileId);
+  if (flag) return flag.enabled;
+  return skill.origin === "catalog";
+}
+
 export function inIndex(skill: Skill, plugins: PluginPackage[], profileId: string) {
-  if (skill.hiddenReason) return false;
-  if (!enabledFor(skill.enables, profileId)) return false;
+  if (!profileId || skill.hiddenReason) return false;
+  if (!skillFlagOn(skill, profileId)) return false;
   if (skill.origin === "plugin" && !pluginAgentOn(plugins, skill.pluginId, profileId)) return false;
   return true;
+}
+
+export type SkillEquipStep =
+  | { command: "toggle_plugin_agent"; id: string; profileId: string; enabled: true }
+  | { command: "toggle_skill"; id: string; profileId: string; enabled: boolean };
+
+// Turning a bundled skill on also turns its plugin on. The skill stays out of the index until both are on.
+export function skillEquipChange(skill: Skill, plugins: PluginPackage[], profileId: string, enabled: boolean): { steps: SkillEquipStep[] } | { reason: string } {
+  if (!profileId) return { reason: "Create a bot before turning a skill on." };
+  if (!enabled) return { steps: [{ command: "toggle_skill", id: skill.id, profileId, enabled: false }] };
+  if (skill.hiddenReason) return { reason: skill.hiddenReason };
+  const steps: SkillEquipStep[] = [];
+  if (skill.origin === "plugin") {
+    const plugin = plugins.find((item) => item.id === skill.pluginId);
+    if (!plugin) return { reason: "The plugin that ships this skill is not installed." };
+    if (!pluginAgentOn(plugins, plugin.id, profileId)) {
+      if (plugin.trust !== "trusted") return { reason: `Trust ${plugin.name} before equipping this skill.` };
+      if (!plugin.hasAgent) return { reason: `${plugin.name} has no agent part, so this skill stays off.` };
+      steps.push({ command: "toggle_plugin_agent", id: plugin.id, profileId, enabled: true });
+    }
+  }
+  if (!skillFlagOn(skill, profileId)) steps.push({ command: "toggle_skill", id: skill.id, profileId, enabled: true });
+  return { steps };
 }
 
 export function rebuildRegistry(plugins: PluginPackage[], servers: McpServer[], profileId = ""): RegistryTool[] {

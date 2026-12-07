@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mesh-approve-connector"
+description = "Enables the mesh_approve_connector command without any pre-configured scope."
+commands.allow = ["mesh_approve_connector"]
+
+[[permission]]
+identifier = "deny-mesh-approve-connector"
+description = "Denies the mesh_approve_connector command without any pre-configured scope."
+commands.deny = ["mesh_approve_connector"]

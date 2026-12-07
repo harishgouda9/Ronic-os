@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mesh-oauth-pending"
+description = "Enables the mesh_oauth_pending command without any pre-configured scope."
+commands.allow = ["mesh_oauth_pending"]
+
+[[permission]]
+identifier = "deny-mesh-oauth-pending"
+description = "Denies the mesh_oauth_pending command without any pre-configured scope."
+commands.deny = ["mesh_oauth_pending"]

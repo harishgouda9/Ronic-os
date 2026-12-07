@@ -2,7 +2,7 @@
 //!
 //! The browser profile is ~/.ronicos/bots/<id>/browser.
 //! The shell cwd is ~/.ronicos/bots/<id>/workspace.
-//! One webview is shown. The others stay hidden and keep their own pages.
+//! One webview is shown. A hidden one is sent to about:blank so it cannot keep playing.
 
 use crate::db::kv_set;
 use crate::error::{err, Result};
@@ -222,7 +222,7 @@ fn prepare(app: &AppHandle, home: &Path, id: &str, url: &str, present: Present) 
     if trimmed.is_empty() {
         let _guard = screen_lock();
         if let Some(view) = app.get_webview(&label) {
-            let _ = view.hide();
+            unload_view(&view);
         }
         clear_shown_if(&id, true);
         return Ok(BotScreenStatus { showing: false, refused: false, url: String::new() });
@@ -231,10 +231,19 @@ fn prepare(app: &AppHandle, home: &Path, id: &str, url: &str, present: Present) 
     if parsed.scheme() == "http" && !local_port_open(&parsed) {
         let _guard = screen_lock();
         if let Some(view) = app.get_webview(&label) {
-            let _ = view.hide();
+            unload_view(&view);
         }
         clear_shown_if(&id, true);
         return Ok(BotScreenStatus { showing: false, refused: true, url: parsed.to_string() });
+    }
+    // The mini computer already has this page. A second webview would play it again.
+    if crate::computer_subsystem::chrome_has_page(&id, parsed.as_str()) {
+        let _guard = screen_lock();
+        if let Some(view) = app.get_webview(&label) {
+            unload_view(&view);
+        }
+        clear_shown_if(&id, true);
+        return Ok(BotScreenStatus { showing: false, refused: false, url: parsed.to_string() });
     }
     let _guard = screen_lock();
     let window = app.get_window("main").ok_or_else(|| err("main window is not open"))?;
@@ -278,7 +287,7 @@ fn create_view(app: &AppHandle, window: &tauri::Window<tauri::Wry>, home: &Path,
     let builder = WebviewBuilder::new(label, WebviewUrl::External(target.clone()))
         .data_directory(dir)
         .background_color(Color(255, 255, 255, 255))
-        .on_navigation(|next| page_url(next.as_str()).is_ok())
+        .on_navigation(|next| next.as_str() == "about:blank" || page_url(next.as_str()).is_ok())
         .on_page_load(move |_view, payload| {
             if payload.event() == PageLoadEvent::Finished {
                 note_page(&notify, &watch_id, payload.url().as_str());
@@ -289,9 +298,18 @@ fn create_view(app: &AppHandle, window: &tauri::Window<tauri::Wry>, home: &Path,
         })
         .on_new_window(move |next, _features| {
             if page_url(next.as_str()).is_ok() {
-                if let Some(view) = popup.get_webview(&popup_label) {
-                    let _ = view.navigate(next);
-                }
+                let app = popup.clone();
+                let label = popup_label.clone();
+                let target = next.clone();
+                // Deny has to land before any navigate, or WebView2 opens a second window that keeps playing.
+                thread::spawn(move || {
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        if let Some(view) = handle.get_webview(&label) {
+                            let _ = view.navigate(target);
+                        }
+                    });
+                });
             }
             NewWindowResponse::Deny
         });
@@ -327,12 +345,17 @@ fn view_for(app: &AppHandle, id: &str) -> Result<tauri::Webview> {
     app.get_webview(&label_for(id)).ok_or_else(|| err("This computer is off until a page is open."))
 }
 
+fn unload_view(view: &tauri::Webview<tauri::Wry>) {
+    crate::computer_subsystem::hush_webview(view, true);
+    let _ = view.hide();
+}
+
 fn hide_labels(app: &AppHandle, keep: &str) {
     let Some(window) = app.get_window("main") else { return };
     for view in window.webviews() {
-        let label = view.label();
+        let label = view.label().to_string();
         if label.starts_with("botscreen_") && label != keep {
-            let _ = view.hide();
+            unload_view(&view);
         }
     }
 }

@@ -66,7 +66,7 @@ export function ScheduledJobs({ open, canRun, onClose, onRun, nudge = 0 }: { ope
         <button type="button" className="screen-x" aria-label="Close scheduled jobs" onClick={onClose}><X size={16} /></button>
       </div>
       <div className="pane-b stack">
-        <p className="muted">These run while Ronic OS is open. Closing the app pauses them.</p>
+        <p className="muted">These run while Ronic OS is open. A missed time runs once when you reopen the app. Closing the app pauses the clock.</p>
         {!canRun ? <p className="muted">A job uses this bot's model. Pick one on the bot if a run has none.</p> : null}
         <div className="stack">
           <span>On this chat</span>

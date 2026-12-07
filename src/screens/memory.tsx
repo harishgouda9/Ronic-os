@@ -78,6 +78,14 @@ interface SearchHit {
   title: string;
   content: string;
   score: number;
+  relations?: { relation: string; target: string }[];
+}
+
+interface SearchNeighbor {
+  source: string;
+  relation: string;
+  target: string;
+  excerpt: string;
 }
 
 const META_STORAGE_KEY = "ronic.mem0.meta_v2";
@@ -193,6 +201,7 @@ export function Memory() {
   const [journal, setJournal] = useState<JournalRow[]>([]);
   const [journalState, setJournalState] = useState<"loading" | "ready" | "missing">("loading");
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
+  const [searchNeighbors, setSearchNeighbors] = useState<SearchNeighbor[]>([]);
   const [searchNote, setSearchNote] = useState("");
   const [metaMap, setMetaMap] = useState(loadStoredMeta);
 
@@ -279,9 +288,11 @@ export function Memory() {
   // Tab 2: Graph Explorer State
   const [selectedGraphNode, setSelectedGraphNode] = useState<string | null>(null);
   const [newEdgeTarget, setNewEdgeTarget] = useState<string>("");
+  const [newEdgeRelation, setNewEdgeRelation] = useState<string>("RELATES");
 
   // Tab 3: Smart Extractor State
   const [rawTextToExtract, setRawTextToExtract] = useState<string>("");
+  const [extractWithModel, setExtractWithModel] = useState<boolean>(true);
 
   // Tab 5: Search State
   const [playgroundQuery, setPlaygroundQuery] = useState<string>("");
@@ -363,14 +374,17 @@ export function Memory() {
     const query = playgroundQuery.trim();
     if (!query) {
       setSearchHits([]);
+      setSearchNeighbors([]);
       setSearchNote("");
       return;
     }
     const timer = window.setTimeout(() => {
       void run("memory_vault", { action: "search", query }).then((res) => {
         const rows = listFromPayload(res?.payload, "hits");
+        const neighborRows = listFromPayload(res?.payload, "neighbors") ?? [];
         if (!res || !rows) {
           setSearchHits([]);
+          setSearchNeighbors([]);
           setSearchNote(res?.toast || "Vault search did not run. Restart the desktop app so this command is loaded.");
           return;
         }
@@ -380,14 +394,33 @@ export function Memory() {
           if (typeof item.id !== "string" || DEMO_MEMORY_IDS.has(item.id)) return [];
           const score = Number(item.score);
           if (!Number.isFinite(score) || score < minScoreThreshold) return [];
+          const relations = Array.isArray(item.relations)
+            ? item.relations.filter(
+                (edge): edge is { relation: string; target: string } =>
+                  Boolean(edge && typeof edge.relation === "string" && typeof edge.target === "string"),
+              )
+            : [];
           return [{
             id: item.id,
             title: typeof item.title === "string" ? item.title : item.id,
             content: typeof item.content === "string" ? item.content : "",
             score,
+            relations,
+          }];
+        });
+        const neighbors = neighborRows.flatMap((row) => {
+          if (!row || typeof row !== "object") return [];
+          const item = row as Partial<SearchNeighbor>;
+          if (typeof item.source !== "string" || typeof item.target !== "string") return [];
+          return [{
+            source: item.source,
+            relation: typeof item.relation === "string" ? item.relation : "RELATES",
+            target: item.target,
+            excerpt: typeof item.excerpt === "string" ? item.excerpt : "",
           }];
         });
         setSearchHits(hits);
+        setSearchNeighbors(neighbors);
         setSearchNote(hits.length === 0 ? "No saved note reached that score." : res.toast || "");
       });
     }, 300);
@@ -511,11 +544,12 @@ export function Memory() {
     await loadJournal();
   };
 
-  async function linkSelectedNote(target: string) {
+  async function linkSelectedNote(target: string, relation = newEdgeRelation) {
     if (!selectedMemory) return;
     const name = target.replace(/[\[\]]/g, "").trim();
     if (!name) return;
-    const res = await run("memory_vault", { action: "link", memoryId: selectedMemory.id, target: name, relation: "RELATES" });
+    const rel = relation.trim() || "RELATES";
+    const res = await run("memory_vault", { action: "link", memoryId: selectedMemory.id, target: name, relation: rel });
     setStatusBanner(res?.toast || `Linked ${name} on "${selectedMemory.title}".`);
     await loadJournal();
   }
@@ -535,25 +569,22 @@ export function Memory() {
     await loadJournal();
   }
 
-  // Smart Fact & Graph Extractor
+  // Smart Fact & Graph Extractor (local-first + optional active model)
   const handleSmartExtractFromText = async () => {
-    if (!rawTextToExtract.trim()) return;
-    const sentences = rawTextToExtract
-      .split(/(?<=[.?!])\s+/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 12);
-    let saved = 0;
-    for (const sentence of sentences) {
-      const isBot = /@(\w[\w-]*)/.exec(sentence);
-      const targetScope = isBot ? `@${isBot[1]}` : globalScope;
-      const title = sentence.slice(0, 44) + (sentence.length > 44 ? "..." : "");
-      const targetBotProfile = snap.profiles.find((p) => p.handle === targetScope || p.id === targetScope);
-      const scopedBotId = targetScope === "Workspace default" ? null : targetBotProfile?.id || null;
-      const res = await saveNote(null, title, sentence, "smart_extract", "", scopedBotId);
-      if (res) saved += 1;
-    }
+    const raw = rawTextToExtract.trim();
+    if (!raw) return;
+    const targetBotId =
+      globalScope === "Workspace default"
+        ? "Workspace default"
+        : snap.profiles.find((p) => p.handle === globalScope || p.id === globalScope)?.id || globalScope;
+    const res = await run("memory_vault", {
+      action: "extract",
+      content: raw,
+      target: targetBotId,
+      query: extractWithModel ? "model" : "local",
+    });
     setVaultTab("organize");
-    setStatusBanner(saved > 0 ? `Saved ${saved} note(s) from that text into the local vault.` : "Those sentences were not saved. Restart the desktop app if save did not run.");
+    setStatusBanner(res?.toast || "Extraction did not run. Restart the desktop app if needed.");
     await loadJournal();
   };
 
@@ -763,9 +794,13 @@ export function Memory() {
                   <div className="flex items-center gap-1">
                     <button
                       onClick={() => {
+                        const resolvedScope =
+                          globalScope === "Workspace default"
+                            ? "global"
+                            : snap.profiles.find((p) => p.handle === globalScope || p.id === globalScope)?.id || globalScope;
                         setActiveEngine(eng.id);
                         void run("set_memory_route", {
-                          scope: globalScope === "Workspace default" ? "global" : globalScope,
+                          scope: resolvedScope,
                           engineId: eng.id,
                         });
                         setStatusBanner(`⚡ Switched active memory route to ${eng.name}.`);
@@ -1230,13 +1265,27 @@ export function Memory() {
                 <input
                   value={newEdgeTarget}
                   onChange={(e) => setNewEdgeTarget(e.target.value)}
-                  placeholder="Name to link"
+                  placeholder="Target entity or note title"
                   className="w-full px-2.5 py-1.5 border border-[#E5E5E5] rounded font-mono text-xs outline-none focus:border-slate-400"
                 />
+                <input
+                  value={newEdgeRelation}
+                  onChange={(e) => setNewEdgeRelation(e.target.value)}
+                  list="ronic-edge-rels"
+                  placeholder="Relation (e.g. RELATES, USES, DEPENDS_ON)"
+                  className="w-full px-2.5 py-1.5 border border-[#E5E5E5] rounded font-mono text-xs outline-none focus:border-slate-400"
+                />
+                <datalist id="ronic-edge-rels">
+                  <option value="RELATES" />
+                  <option value="USES" />
+                  <option value="DEPENDS_ON" />
+                  <option value="PREFERS" />
+                  <option value="REPLACES" />
+                </datalist>
                 <button
                   onClick={() => {
                     if (!newEdgeTarget.trim() || !selectedMemory) return;
-                    void linkSelectedNote(newEdgeTarget);
+                    void linkSelectedNote(newEdgeTarget, newEdgeRelation);
                     setSelectedGraphNode(selectedMemory.title);
                     setNewEdgeTarget("");
                   }}
@@ -1261,25 +1310,38 @@ export function Memory() {
                 <Sparkles size={14} className="text-amber-500" /> Mem0 Smart Fact & Entity Extractor (<code>memory.add</code>)
               </div>
               <p className="text-[#64748B] mt-0.5">
-                Paste text. Each sentence longer than a few words is saved as its own note in the local vault.
+                Paste notes, bullets, or chat transcripts. Extracts durable atomic facts, infers clean titles and [[wikilinks]], and deduplicates against existing memories.
               </p>
             </div>
             <textarea
               rows={5}
               value={rawTextToExtract}
               onChange={(e) => setRawTextToExtract(e.target.value)}
+              placeholder="Paste bullet lists, rules, architecture decisions, or markdown sections..."
               className="w-full p-3 font-mono text-xs border border-[#E5E5E5] rounded-[6px] outline-none focus:border-slate-400 bg-white leading-relaxed"
             />
-            <button
-              onClick={handleSmartExtractFromText}
-              className="px-4 py-2 text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-white border border-zinc-700/50 shadow-xs rounded-[6px] transition flex items-center gap-1.5 shadow-xs"
-              style={{ color: "#ffffff" }}
-            >
-              <Sparkles size={14} className="text-white" stroke="#ffffff" />
-              <span className="text-white" style={{ color: "#ffffff" }}>
-                Save each sentence as a note
-              </span>
-            </button>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="flex items-center gap-2 text-xs text-[#334155] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={extractWithModel}
+                  onChange={(e) => setExtractWithModel(e.target.checked)}
+                  className="accent-slate-700"
+                />
+                <span>Use active configured model when available (falls back to local extractor)</span>
+              </label>
+              <button
+                disabled={busy || !rawTextToExtract.trim()}
+                onClick={handleSmartExtractFromText}
+                className="px-4 py-2 text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-white border border-zinc-700/50 shadow-xs rounded-[6px] transition flex items-center gap-1.5 shadow-xs disabled:opacity-50"
+                style={{ color: "#ffffff" }}
+              >
+                <Sparkles size={14} className="text-white" stroke="#ffffff" />
+                <span className="text-white" style={{ color: "#ffffff" }}>
+                  Extract & save atomic memories
+                </span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -1347,20 +1409,21 @@ export function Memory() {
                   onChange={(e) => setIncludeGraphHop(e.target.checked)}
                   className="accent-slate-600"
                 />
-                <span>Show wikilinks</span>
+                <span>1-hop graph context</span>
               </label>
             </div>
 
             <div className="space-y-2">
               {playgroundQuery.trim().length === 0 ? (
                 <div className="p-6 text-center text-xs text-[#64748B] border border-dashed border-[#E5E5E5] rounded-[6px]">
-                  Type a few words. Scores use the same local embedding that chat uses to recall notes.
+                  Type a few words. Scores combine title, graph links, lexical match, and local subword embeddings.
                 </div>
               ) : searchNote ? (
                 <p className="text-[11px] text-[#64748B]">{searchNote}</p>
               ) : null}
               {searchHits.map((hit) => {
                 const linkedEdges = graphEdges.filter((edge) => edge.memoryId === hit.id);
+                const hitRels = hit.relations ?? [];
                 return (
                   <div
                     key={hit.id}
@@ -1369,13 +1432,20 @@ export function Memory() {
                     <div className="space-y-1">
                       <div className="font-bold text-[#0F172A]">{hit.title}</div>
                       <div className="text-[#64748B] text-xs">{hit.content}</div>
-                      {includeGraphHop && linkedEdges.length > 0 && (
+                      {includeGraphHop && (hitRels.length > 0 || linkedEdges.length > 0) && (
                         <div className="flex flex-wrap gap-1 pt-1">
-                          {linkedEdges.map((edge) => (
-                            <span key={edge.id} className="text-[10px] font-mono bg-white px-1.5 py-0.5 border border-[#CBD5E1] rounded text-[#334155]">
-                              [[{edge.target}]]
+                          {hitRels.map((rel, idx) => (
+                            <span key={`rel-${idx}-${rel.target}`} className="text-[10px] font-mono bg-white px-1.5 py-0.5 border border-[#CBD5E1] rounded text-[#334155]">
+                              —[{rel.relation}]→ {rel.target}
                             </span>
                           ))}
+                          {linkedEdges
+                            .filter((edge) => !edge.stored)
+                            .map((edge) => (
+                              <span key={edge.id} className="text-[10px] font-mono bg-white px-1.5 py-0.5 border border-[#CBD5E1] rounded text-[#334155]">
+                                [[{edge.target}]]
+                              </span>
+                            ))}
                         </div>
                       )}
                     </div>
@@ -1385,6 +1455,19 @@ export function Memory() {
                   </div>
                 );
               })}
+              {includeGraphHop && searchNeighbors.length > 0 && (
+                <div className="p-3 bg-white border border-[#E5E5E5] rounded-[6px] space-y-1.5">
+                  <div className="text-[11px] font-bold text-[#64748B]">1-hop graph neighbors recalled with matches:</div>
+                  <div className="space-y-1">
+                    {searchNeighbors.map((edge, idx) => (
+                      <div key={`nb-${idx}`} className="text-[11px] font-mono text-[#334155]">
+                        ({edge.source}) —[{edge.relation}]→ {edge.target}
+                        {edge.excerpt ? <span className="font-sans text-[#64748B]">: {edge.excerpt}</span> : null}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}

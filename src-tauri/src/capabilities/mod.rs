@@ -20,7 +20,7 @@ use std::time::Duration;
 static RECONCILE_AFTER: AtomicU64 = AtomicU64::new(0);
 
 pub use prompt::{in_index, system_for};
-pub use skill_use::{mcp_turn, playbook, required_tools};
+pub use skill_use::{mcp_turn, playbook, required_tools, video_has_subject, video_request};
 
 pub struct CapabilityView {
     pub skills: Vec<Skill>,
@@ -111,9 +111,16 @@ pub struct McpDraft {
     pub secret: String,
 }
 
+pub fn mcp_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 120
+        && !id.contains("..")
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
 pub fn mcp_id(draft: &McpDraft) -> String {
     let given = draft.id.trim();
-    if !given.is_empty() {
+    if mcp_id_ok(given) {
         return given.to_string();
     }
     format!("mcp-{}", skill_doc::sanitize_slug(&draft.name))
@@ -392,8 +399,9 @@ pub fn remove_plugin(conn: &Connection, home: &Path, id: &str) -> Result<String>
         return Ok("Project plugin stays on disk. Switches are off until you trust it again.".into());
     }
     let dir = PathBuf::from(&row.source_path);
-    if dir.starts_with(home.join("plugins")) {
-        let _ = fs::remove_dir_all(&dir);
+    let plugins_root = home.join("plugins");
+    if let Some(tree) = skill_doc::installed_tree(&plugins_root, &dir) {
+        let _ = fs::remove_dir_all(tree);
     }
     conn.execute("DELETE FROM plugin_agent_enables WHERE plugin_id = ?1", params![id])?;
     conn.execute("DELETE FROM skills WHERE plugin_id = ?1", params![id])?;
@@ -409,6 +417,9 @@ pub fn save_mcp(conn: &Connection, home: &Path, draft: McpDraft) -> Result<()> {
     let transport = if draft.transport == "sse" { "sse" } else { "stdio" };
     let existing = if draft.id.trim().is_empty() { None } else { mcp_row(conn, draft.id.trim())? };
     let id = existing.as_ref().map(|row| row.id.clone()).unwrap_or_else(|| mcp_id(&draft));
+    if !mcp_id_ok(&id) {
+        return Err(err("mcp id is not a file name"));
+    }
     let trust = existing.as_ref().map(|row| row.trust.clone()).unwrap_or_else(|| "untrusted".into());
     let path = home.join("mcp").join(format!("{id}.json"));
     let body = json!({
@@ -471,8 +482,9 @@ pub fn trust_mcp(conn: &Connection, id: &str) -> Result<()> {
 }
 
 pub fn remove_mcp(conn: &Connection, home: &Path, id: &str) -> Result<()> {
-    let path = home.join("mcp").join(format!("{id}.json"));
-    let _ = fs::remove_file(path);
+    if mcp_id_ok(id) {
+        let _ = fs::remove_file(home.join("mcp").join(format!("{id}.json")));
+    }
     conn.execute("DELETE FROM mcp_enables WHERE server_id = ?1", params![id])?;
     let changed = conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
     if changed == 0 {
@@ -515,15 +527,15 @@ fn catalog_rows() -> &'static [CatalogMcp] {
         CatalogMcp { id: "mcp-granola", slug: "granola-mcp", name: "Granola", transport: "sse", command: "", args: &[], url: "https://mcp.granola.ai/mcp" },
         CatalogMcp { id: "mcp-apollo", slug: "apollo-mcp", name: "Apollo.io", transport: "sse", command: "", args: &[], url: "https://mcp.apollo.io/mcp" },
         CatalogMcp { id: "mcp-canva", slug: "canva-mcp", name: "Canva", transport: "sse", command: "", args: &[], url: "https://mcp.canva.com/mcp" },
-        CatalogMcp { id: "mcp-google-docs", slug: "google-docs-mcp", name: "Google Docs", transport: "sse", command: "", args: &[], url: "https://mcp.google.com/docs/mcp" },
-        CatalogMcp { id: "mcp-google-sheets", slug: "google-sheets-mcp", name: "Google Sheets", transport: "sse", command: "", args: &[], url: "https://mcp.google.com/sheets/mcp" },
-        CatalogMcp { id: "mcp-google-slides", slug: "google-slides-mcp", name: "Google Slides", transport: "sse", command: "", args: &[], url: "https://mcp.google.com/slides/mcp" },
-        CatalogMcp { id: "mcp-google-calendar", slug: "google-calendar-mcp", name: "Google Calendar", transport: "sse", command: "", args: &[], url: "https://mcp.google.com/calendar/mcp" },
-        CatalogMcp { id: "mcp-gmail", slug: "gmail-mcp", name: "Gmail", transport: "sse", command: "", args: &[], url: "https://mcp.google.com/gmail/mcp" },
+        CatalogMcp { id: "mcp-google-docs", slug: "google-docs-mcp", name: "Google Docs", transport: "sse", command: "", args: &[], url: "https://docsmcp.googleapis.com/mcp/v1" },
+        CatalogMcp { id: "mcp-google-sheets", slug: "google-sheets-mcp", name: "Google Sheets", transport: "sse", command: "", args: &[], url: "https://sheetsmcp.googleapis.com/mcp/v1" },
+        CatalogMcp { id: "mcp-google-slides", slug: "google-slides-mcp", name: "Google Slides", transport: "sse", command: "", args: &[], url: "https://slidesmcp.googleapis.com/mcp/v1" },
+        CatalogMcp { id: "mcp-google-calendar", slug: "google-calendar-mcp", name: "Google Calendar", transport: "sse", command: "", args: &[], url: "https://calendarmcp.googleapis.com/mcp/v1" },
+        CatalogMcp { id: "mcp-gmail", slug: "gmail-mcp", name: "Gmail", transport: "sse", command: "", args: &[], url: "https://gmailmcp.googleapis.com/mcp/v1" },
         CatalogMcp { id: "mcp-outlook", slug: "outlook-mcp", name: "Outlook", transport: "sse", command: "", args: &[], url: "https://mcp.microsoft.com/outlook/mcp" },
         CatalogMcp { id: "mcp-onedrive", slug: "onedrive-mcp", name: "OneDrive", transport: "sse", command: "", args: &[], url: "https://mcp.microsoft.com/onedrive/mcp" },
         CatalogMcp { id: "mcp-email", slug: "email-mcp", name: "Email", transport: "stdio", command: "npx", args: &["-y", "email-mcp-server"], url: "" },
-        CatalogMcp { id: "mcp-x", slug: "x-mcp", name: "X", transport: "sse", command: "", args: &[], url: "https://mcp.x.com/mcp" },
+        CatalogMcp { id: "mcp-x", slug: "x-mcp", name: "X", transport: "sse", command: "", args: &[], url: "https://api.x.com/mcp" },
         CatalogMcp { id: "mcp-mobbin", slug: "mobbin-mcp", name: "Mobbin", transport: "sse", command: "", args: &[], url: "https://mcp.mobbin.com/mcp" },
         CatalogMcp { id: "mcp-1password", slug: "1password-mcp", name: "1Password", transport: "stdio", command: "npx", args: &["-y", "@1password/mcp-server"], url: "" },
         CatalogMcp { id: "mcp-atlassian", slug: "atlassian-mcp", name: "Atlassian", transport: "sse", command: "", args: &[], url: "https://mcp.atlassian.com/mcp" },
@@ -546,9 +558,50 @@ fn catalog_rows() -> &'static [CatalogMcp] {
         CatalogMcp { id: "mcp-mongodb", slug: "mongodb-mcp", name: "MongoDB MCP", transport: "stdio", command: "npx", args: &["-y", "mongodb-mcp-server"], url: "" },
         CatalogMcp { id: "mcp-qdrant", slug: "qdrant-mcp", name: "Qdrant Vector DB", transport: "stdio", command: "npx", args: &["-y", "mcp-server-qdrant"], url: "" },
         CatalogMcp { id: "mcp-pinecone", slug: "pinecone-mcp", name: "Pinecone MCP", transport: "stdio", command: "npx", args: &["-y", "@pinecone-database/mcp"], url: "" },
-        CatalogMcp { id: "mcp-exa", slug: "exa-mcp", name: "Exa Search MCP", transport: "stdio", command: "npx", args: &["-y", "exa-mcp-server"], url: "" },
+        CatalogMcp { id: "mcp-exa", slug: "exa-mcp", name: "Exa Search MCP", transport: "sse", command: "", args: &[], url: "https://mcp.exa.ai/mcp" },
         CatalogMcp { id: "mcp-perplexity", slug: "perplexity-mcp", name: "Perplexity MCP", transport: "stdio", command: "npx", args: &["-y", "perplexity-mcp-server"], url: "" },
         CatalogMcp { id: "mcp-docker", slug: "docker-mcp", name: "Docker MCP", transport: "stdio", command: "docker", args: &["run", "-i", "--rm", "mcp/docker"], url: "" },
+        CatalogMcp { id: "mcp-deepwiki", slug: "deepwiki-mcp", name: "DeepWiki", transport: "sse", command: "", args: &[], url: "https://mcp.deepwiki.com/mcp" },
+        CatalogMcp { id: "mcp-context7", slug: "context7-mcp", name: "Context7", transport: "sse", command: "", args: &[], url: "https://mcp.context7.com/mcp" },
+        CatalogMcp { id: "mcp-huggingface", slug: "huggingface-mcp", name: "Hugging Face", transport: "sse", command: "", args: &[], url: "https://huggingface.co/mcp" },
+        CatalogMcp { id: "mcp-stripe", slug: "stripe-mcp", name: "Stripe", transport: "sse", command: "", args: &[], url: "https://mcp.stripe.com" },
+        CatalogMcp { id: "mcp-tavily", slug: "tavily-mcp", name: "Tavily", transport: "sse", command: "", args: &[], url: "https://mcp.tavily.com/mcp" },
+        CatalogMcp { id: "mcp-gitlab", slug: "gitlab-mcp", name: "GitLab", transport: "sse", command: "", args: &[], url: "https://gitlab.com/api/v4/mcp" },
+        CatalogMcp { id: "mcp-neon", slug: "neon-mcp", name: "Neon", transport: "sse", command: "", args: &[], url: "https://mcp.neon.tech/mcp" },
+        CatalogMcp { id: "mcp-cloudflare", slug: "cloudflare-mcp", name: "Cloudflare", transport: "sse", command: "", args: &[], url: "https://bindings.mcp.cloudflare.com/mcp" },
+        CatalogMcp { id: "mcp-prisma", slug: "prisma-mcp", name: "Prisma", transport: "sse", command: "", args: &[], url: "https://mcp.prisma.io/mcp" },
+        CatalogMcp { id: "mcp-railway", slug: "railway-mcp", name: "Railway", transport: "sse", command: "", args: &[], url: "https://mcp.railway.com" },
+        CatalogMcp { id: "mcp-grafana", slug: "grafana-mcp", name: "Grafana", transport: "sse", command: "", args: &[], url: "https://mcp.grafana.com/mcp" },
+        CatalogMcp { id: "mcp-postman", slug: "postman-mcp", name: "Postman", transport: "sse", command: "", args: &[], url: "https://mcp.postman.com/mcp" },
+        CatalogMcp { id: "mcp-monday", slug: "monday-mcp", name: "monday.com", transport: "sse", command: "", args: &[], url: "https://mcp.monday.com/mcp" },
+        CatalogMcp { id: "mcp-clickup", slug: "clickup-mcp", name: "ClickUp", transport: "sse", command: "", args: &[], url: "https://mcp.clickup.com/mcp" },
+        CatalogMcp { id: "mcp-airtable", slug: "airtable-mcp", name: "Airtable", transport: "sse", command: "", args: &[], url: "https://mcp.airtable.com/mcp" },
+        CatalogMcp { id: "mcp-zapier", slug: "zapier-mcp", name: "Zapier", transport: "sse", command: "", args: &[], url: "https://mcp.zapier.com/api/mcp/mcp" },
+        CatalogMcp { id: "mcp-intercom", slug: "intercom-mcp", name: "Intercom", transport: "sse", command: "", args: &[], url: "https://mcp.intercom.com/mcp" },
+        CatalogMcp { id: "mcp-webflow", slug: "webflow-mcp", name: "Webflow", transport: "sse", command: "", args: &[], url: "https://mcp.webflow.com/mcp" },
+        CatalogMcp { id: "mcp-paypal", slug: "paypal-mcp", name: "PayPal", transport: "sse", command: "", args: &[], url: "https://mcp.paypal.com/mcp" },
+        CatalogMcp { id: "mcp-amplitude", slug: "amplitude-mcp", name: "Amplitude", transport: "sse", command: "", args: &[], url: "https://mcp.amplitude.com/mcp" },
+        CatalogMcp { id: "mcp-n8n-docs", slug: "n8n-docs-mcp", name: "n8n Docs", transport: "sse", command: "", args: &[], url: "https://docs.n8n.io/~gitbook/mcp" },
+        CatalogMcp { id: "mcp-hostinger", slug: "hostinger-mcp", name: "Hostinger", transport: "sse", command: "", args: &[], url: "https://mcp.hostinger.com" },
+        CatalogMcp { id: "mcp-lovable", slug: "lovable-mcp", name: "Lovable", transport: "sse", command: "", args: &[], url: "https://mcp.lovable.dev" },
+        CatalogMcp { id: "mcp-opus-clip", slug: "opus-clip-mcp", name: "Opus Clip", transport: "sse", command: "", args: &[], url: "https://mcp.opus.pro/mcp" },
+        CatalogMcp { id: "mcp-hubspot", slug: "hubspot-mcp", name: "HubSpot", transport: "sse", command: "", args: &[], url: "https://mcp.hubspot.com" },
+        CatalogMcp { id: "mcp-semrush", slug: "semrush-mcp", name: "Semrush", transport: "sse", command: "", args: &[], url: "https://mcp.semrush.com/v2/mcp" },
+        CatalogMcp { id: "mcp-buffer", slug: "buffer-mcp", name: "Buffer", transport: "sse", command: "", args: &[], url: "https://mcp.buffer.com/mcp" },
+        CatalogMcp { id: "mcp-mailchimp", slug: "mailchimp-mcp", name: "Mailchimp", transport: "sse", command: "", args: &[], url: "https://mcp.mailchimp.com/mcp" },
+        CatalogMcp { id: "mcp-customer-io", slug: "customer-io-mcp", name: "Customer.io", transport: "sse", command: "", args: &[], url: "https://mcp.customer.io/mcp" },
+        CatalogMcp { id: "mcp-make", slug: "make-mcp", name: "Make", transport: "sse", command: "", args: &[], url: "https://mcp.make.com/v2" },
+        CatalogMcp { id: "mcp-meta-ads", slug: "meta-ads-mcp", name: "Meta Ads", transport: "sse", command: "", args: &[], url: "https://mcp.facebook.com/ads" },
+        CatalogMcp { id: "mcp-miro", slug: "miro-mcp", name: "Miro", transport: "sse", command: "", args: &[], url: "https://mcp.miro.com" },
+        CatalogMcp { id: "mcp-gamma", slug: "gamma-mcp", name: "Gamma", transport: "sse", command: "", args: &[], url: "https://mcp.gamma.app/mcp" },
+        CatalogMcp { id: "mcp-attio", slug: "attio-mcp", name: "Attio", transport: "sse", command: "", args: &[], url: "https://mcp.attio.com/mcp" },
+        CatalogMcp { id: "mcp-close", slug: "close-mcp", name: "Close", transport: "sse", command: "", args: &[], url: "https://mcp.close.com/mcp" },
+        CatalogMcp { id: "mcp-square", slug: "square-mcp", name: "Square", transport: "sse", command: "", args: &[], url: "https://mcp.squareup.com/mcp" },
+        CatalogMcp { id: "mcp-dropbox", slug: "dropbox-mcp", name: "Dropbox", transport: "sse", command: "", args: &[], url: "https://mcp.dropbox.com/mcp" },
+        CatalogMcp { id: "mcp-calendly", slug: "calendly-mcp", name: "Calendly", transport: "sse", command: "", args: &[], url: "https://mcp.calendly.com" },
+        CatalogMcp { id: "mcp-fireflies", slug: "fireflies-mcp", name: "Fireflies", transport: "sse", command: "", args: &[], url: "https://api.fireflies.ai/mcp" },
+        CatalogMcp { id: "mcp-resend", slug: "resend-mcp", name: "Resend", transport: "sse", command: "", args: &[], url: "https://mcp.resend.com/mcp" },
+        CatalogMcp { id: "mcp-jotform", slug: "jotform-mcp", name: "Jotform", transport: "sse", command: "", args: &[], url: "https://mcp.jotform.com" },
     ]
 }
 
@@ -789,8 +842,14 @@ pub fn install_plugin_from_source(
     }
     let profile = resolve_profile(conn, profile_id);
 
+    let remote = skill_doc::remote_plugin(source);
+    let file_manifest = skill_doc::manifest_url(source);
     let slug = if let Some(custom) = slug_opt.map(str::trim).filter(|s| !s.is_empty()) {
         skill_doc::sanitize_slug(custom)
+    } else if let Some(remote) = &remote {
+        if remote.slug.is_empty() { "plugin".into() } else { remote.slug.clone() }
+    } else if file_manifest {
+        skill_doc::manifest_slug(source)
     } else if let Some(last_seg) = source.trim_end_matches('/').split('/').last() {
         skill_doc::sanitize_slug(last_seg.trim_end_matches(".git"))
     } else {
@@ -801,32 +860,49 @@ pub fn install_plugin_from_source(
     }
 
     let plugin_dir = home.join("plugins").join(&slug);
-
-    if source.starts_with("http://") || source.starts_with("https://") || source.starts_with("git@") {
+    let manifest_dir = if let Some(remote) = remote {
         if plugin_dir.exists() {
             let _ = fs::remove_dir_all(&plugin_dir);
         }
         fs::create_dir_all(home.join("plugins"))?;
-        let (code, output) = run_capture("git", &["clone", "--depth", "1", source, &plugin_dir.display().to_string()], None, Duration::from_secs(120))?;
+        let (code, output) = run_capture("git", &["clone", "--depth", "1", &remote.clone_url, &plugin_dir.display().to_string()], None, Duration::from_secs(120))?;
         if code != 0 {
             return Err(err(format!("git clone failed: {}", output.lines().last().unwrap_or("no output"))));
         }
+        skill_doc::plugin_manifest_dir(&plugin_dir, &remote.subdir)
+    } else if file_manifest {
+        if plugin_dir.exists() {
+            let _ = fs::remove_dir_all(&plugin_dir);
+        }
+        fs::create_dir_all(&plugin_dir)?;
+        fetch_plugin_manifest(&plugin_dir, source)?;
+        plugin_dir
     } else {
         let src_path = Path::new(source);
         if !src_path.exists() {
             return Err(err(format!("Source path '{source}' does not exist")));
         }
         if src_path != plugin_dir {
-            copy_dir_all(src_path, &plugin_dir)?;
+            if plugin_dir.exists() {
+                let _ = fs::remove_dir_all(&plugin_dir);
+            }
+            if src_path.is_file() {
+                fs::create_dir_all(&plugin_dir)?;
+                let name = if src_path.extension().and_then(|ext| ext.to_str()).unwrap_or("").eq_ignore_ascii_case("json") { "plugin.json" } else { "plugin.yaml" };
+                fs::copy(src_path, plugin_dir.join(name))?;
+            } else {
+                copy_dir_all(src_path, &plugin_dir)?;
+            }
         }
-    }
+        skill_doc::plugin_manifest_dir(&plugin_dir, "")
+    };
 
-    let yaml_file = plugin_dir.join("plugin.yaml");
-    if !yaml_file.exists() {
-        let stub_yaml = format!("name: {slug}\nslug: {slug}\nversion: 1.0.0\nhas_agent: true\nhas_desktop: true\n");
-        let _ = fs::write(&yaml_file, stub_yaml);
+    if skill_doc::manifest_path(&manifest_dir).is_none() {
+        // A folder with no manifest is not a screen. The old stub claimed a desktop part and the rail stayed empty.
+        let stub_yaml = format!("name: {slug}\nslug: {slug}\nversion: 1.0.0\nhas_agent: true\nhas_desktop: false\n");
+        let _ = fs::write(manifest_dir.join("plugin.yaml"), stub_yaml);
     }
-    let imported = import_plugin(conn, home, &plugin_dir, "folder")?;
+    let imported = import_plugin(conn, home, &manifest_dir, "folder")?;
     let Some(plugin_id) = imported else {
         return Err(err(format!("Could not load plugin from {slug}")));
     };
@@ -842,6 +918,21 @@ pub fn install_plugin_from_source(
     }
 
     Ok(format!("Plugin '{slug}' was successfully downloaded, trusted, and enabled for bot profile '{profile}'."))
+}
+
+fn fetch_plugin_manifest(dir: &Path, url: &str) -> Result<()> {
+    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|error| err(error.to_string()))?;
+    let response = client.get(url).send().map_err(|error| err(format!("Failed to download plugin manifest from {url}: {error}")))?;
+    if !response.status().is_success() {
+        return Err(err(format!("HTTP error {} downloading plugin manifest from {url}", response.status())));
+    }
+    let text = response.text().map_err(|error| err(format!("Failed to read plugin manifest: {error}")))?;
+    if text.len() > 200_000 {
+        return Err(err("That plugin manifest is too large."));
+    }
+    let name = if url.split('?').next().unwrap_or(url).to_ascii_lowercase().ends_with(".json") { "plugin.json" } else { "plugin.yaml" };
+    fs::write(dir.join(name), text)?;
+    Ok(())
 }
 
 pub struct McpConnectTarget {
@@ -1096,7 +1187,7 @@ fn migrate_legacy(conn: &Connection, home: &Path) -> Result<()> {
                         tools: Vec::new(),
                         hooks: Vec::new(),
                         skills: Vec::new(),
-                        desktop: vec![DesktopBit { kind: "pane".into(), label: slug.clone(), target: String::new() }],
+                        desktop: vec![DesktopBit { kind: "pane".into(), label: slug.clone(), target: String::new(), icon: String::new() }],
                     },
                 )?;
                 conn.execute("UPDATE plugins SET desktop_enabled = 0 WHERE id = ?1", params![format!("plug-{slug}")])?;
@@ -1152,7 +1243,7 @@ fn sync_plugins(conn: &Connection, home: &Path, project_root: &str) -> Result<()
     let mut stmt = conn.prepare("SELECT id, source_path FROM plugins")?;
     let stale: Vec<(String, String)> = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
     for (id, path) in stale {
-        if !found.contains(&id) && !Path::new(&path).join("plugin.yaml").exists() {
+        if !found.contains(&id) && skill_doc::manifest_path(Path::new(&path)).is_none() {
             conn.execute("DELETE FROM plugin_agent_enables WHERE plugin_id = ?1", params![id])?;
             conn.execute("DELETE FROM plugins WHERE id = ?1", params![id])?;
         }
@@ -1161,10 +1252,9 @@ fn sync_plugins(conn: &Connection, home: &Path, project_root: &str) -> Result<()
 }
 
 fn import_plugin(conn: &Connection, home: &Path, dir: &Path, source: &str) -> Result<Option<String>> {
-    let file = dir.join("plugin.yaml");
-    if !file.exists() {
+    let Some(file) = skill_doc::manifest_path(dir) else {
         return Ok(None);
-    }
+    };
     let raw = fs::read_to_string(&file).unwrap_or_default();
     let fallback = dir.file_name().and_then(|name| name.to_str()).unwrap_or("plugin");
     let parsed = skill_doc::parse_plugin(&raw, fallback);
@@ -1859,13 +1949,19 @@ mod tests {
             .unwrap()
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
-        for name in ["find-skills", "grill-me", "agent-browser", "improve-codebase-architecture", "computer-use", "code-review", "vercel-react-best-practices", "remotion-to-hyperframes", "hyperframes-cli", "composio", "ponytail", "ponytail-review", "ponytail-audit", "ponytail-debt", "ponytail-gain", "ponytail-help"] {
+        for name in ["find-skills", "grill-me", "agent-browser", "improve-codebase-architecture", "computer-use", "code-review", "vercel-react-best-practices", "hyperframes", "hyperframes-core", "hyperframes-animation", "hyperframes-audio", "hyperframes-creative", "hyperframes-keyframes", "hyperframes-registry", "hyperframes-studio", "media-use", "style-sampling", "reverse-any-video", "slideshow", "figma", "remotion-to-hyperframes", "hyperframes-cli", "composio", "ponytail", "ponytail-review", "ponytail-audit", "ponytail-debt", "ponytail-gain", "ponytail-help", "reverse-api-engineer"] {
             assert!(slugs.iter().any(|slug| slug == &format!("prebuilt-skills:{name}")), "{slugs:?}");
+        }
+        for name in ["cudaq-guide", "nemo-retriever", "nemo-retriever-mcp", "nemotron-policy-generator"] {
+            assert!(!slugs.iter().any(|slug| slug == &format!("prebuilt-skills:{name}")), "{slugs:?}");
         }
         let trust: String = conn.query_row("SELECT trust FROM plugins WHERE id = ?1", params![prebuilt::PLUGIN_ID], |row| row.get(0)).unwrap();
         assert_eq!(trust, "trusted");
         let source: String = conn.query_row("SELECT source FROM plugins WHERE id = ?1", params![prebuilt::PLUGIN_ID], |row| row.get(0)).unwrap();
         assert_eq!(source, "builtin");
+        let pin = fs::read_to_string(home.join("plugins").join("prebuilt-skills").join("plugin.json")).unwrap();
+        assert!(pin.contains("\"name\": \"hyperframes\""), "{pin}");
+        assert!(pin.contains("\"version\": \"0.9.80\""), "{pin}");
         let description: String = conn.query_row("SELECT description FROM skills WHERE slug = 'prebuilt-skills:computer-use'", [], |row| row.get(0)).unwrap();
         assert!(description.starts_with("Drives the GUI"), "{description}");
         let current = view(&conn, &home, &profile).unwrap();
@@ -1873,6 +1969,15 @@ mod tests {
         assert!(react.files.iter().any(|file| file.path == "rules/async-parallel.md"));
         let cli = current.skills.iter().find(|skill| skill.slug == "prebuilt-skills:hyperframes-cli").unwrap();
         assert!(cli.files.iter().any(|file| file.path == "references/preview-render.md"));
+        let hf = current.skills.iter().find(|skill| skill.slug == "prebuilt-skills:hyperframes").unwrap();
+        assert!(hf.files.iter().any(|file| file.path == "scripts/plugin-cli.mjs"));
+        assert!(hf.files.iter().any(|file| file.path == "references/plugin-installation.md"));
+        let media = current.skills.iter().find(|skill| skill.slug == "prebuilt-skills:media-use").unwrap();
+        assert!(media.files.iter().any(|file| file.path == "scripts/resolve.mjs"));
+        assert!(media.files.iter().any(|file| file.path == "audio/scripts/audio.mjs"));
+        let rae = current.skills.iter().find(|skill| skill.slug == "prebuilt-skills:reverse-api-engineer").unwrap();
+        assert!(rae.files.iter().any(|file| file.path == "references/setup.md"));
+        assert!(rae.description.contains("typed, runnable client"));
         let standing = system_for(&conn, &home, &profile, "Soul A", "hello", "none").unwrap();
         assert!(standing.contains("/find-skills"), "{standing}");
         assert!(!standing.contains("npx skills find"), "{standing}");
@@ -1886,6 +1991,25 @@ mod tests {
         assert_eq!(enabled, 0);
         let removed = remove_plugin(&conn, &home, prebuilt::PLUGIN_ID);
         assert!(removed.is_err(), "{removed:?}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn hyperframes_playbook_loads_for_a_video_job_and_computer_off_blocks() {
+        let (home, conn, profile) = setup();
+        reconcile(&conn, &home, "").unwrap();
+        let video = system_for(&conn, &home, &profile, "Soul A", "make a 10 second video about the product", "none").unwrap();
+        let lower = video.to_ascii_lowercase();
+        assert!(lower.contains("hyperframes"), "{video}");
+        assert!(lower.contains("lint"), "{video}");
+        assert!(video.contains("VIDEO DELIVERY"), "{video}");
+        assert!(video.contains("workspace_file action=deliver"), "{video}");
+        let brief = system_for(&conn, &home, &profile, "Soul A", "make a video with hyperframes", "none").unwrap();
+        assert!(brief.contains("VIDEO BRIEF"), "{brief}");
+        assert!(!brief.contains("VIDEO DELIVERY"), "{brief}");
+        conn.execute("UPDATE bot_profiles SET allow_computer_use=0 WHERE id=?1", params![profile]).unwrap();
+        let blocked = system_for(&conn, &home, &profile, "Soul A", "make a 10 second video about the product", "none").unwrap();
+        assert!(blocked.contains("Computer use is off"), "{blocked}");
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -1918,6 +2042,8 @@ mod tests {
     fn mcp_connect_catalog_matches_the_marketplace_screen() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/kernel/marketplaceCatalog.ts");
         let text = fs::read_to_string(&path).unwrap();
+        let (_, catalog) = text.split_once("export const MARKETPLACE_CATALOG:").unwrap();
+        let (text, _) = catalog.split_once("\n];").unwrap();
         let mut parsed = Vec::new();
         let mut search = 0;
         while let Some(rel) = text[search..].find("kind: \"mcp\",") {

@@ -5,10 +5,10 @@
 //! - Discord: Gateway WebSocket (IDENTIFY → event stream)
 //! - Slack: Socket Mode WebSocket (apps.connections.open → event stream)
 //! - WhatsApp: a real linked-device QR. The phone scans it from WhatsApp →
-//!   Linked devices → Link a device. A Cloud API token still uses Graph.
-//! - Signal, WeChat, and iMessage: a same-Wi-Fi confirm page encoded in a QR.
-//!   The phone opens the page and confirms. This does not log into those apps.
-//! Telegram, Discord, and Slack use their bot tokens.
+//!   Linked devices → Link a device. A Cloud API token does not open a chat.
+//!   Replies go back through that linked device.
+//! Telegram, Discord, and Slack use their bot tokens. Connected is set only
+//! after Telegram getMe, Discord READY or RESUMED, Slack hello, or a WhatsApp link.
 //!
 //! Credentials are validated against the live platform API before a connection
 //! is marked "connected". The frontend polls `gateway_connection_status` for
@@ -100,26 +100,12 @@ pub struct GatewayManager {
     pub app_handle: Mutex<Option<tauri::AppHandle>>,
     /// Allowlisted owner id captured when a channel connects.
     owners: Mutex<HashMap<String, String>>,
-    /// One-time QR confirm codes. The phone page must present the matching code.
-    pending_pairs: Mutex<HashMap<String, PendingPair>>,
-    /// LAN listener that serves the confirm page. Started on the first QR.
-    pair_listener: Mutex<Option<PairListener>>,
     /// Bumps when a WhatsApp link session is replaced, so a stale QR is ignored.
     whatsapp_generation: AtomicU64,
     /// Live WhatsApp linked-device session. Dropping it stops the client.
     whatsapp_session: Mutex<Option<whatsapp_link::Session>>,
     /// One restore per process, so a saved token does not start two listeners.
     restore_started: AtomicBool,
-}
-
-struct PendingPair {
-    code: String,
-    expires_ms: u64,
-}
-
-struct PairListener {
-    host: String,
-    port: u16,
 }
 
 impl GatewayManager {
@@ -132,8 +118,6 @@ impl GatewayManager {
             inbox: Mutex::new(Vec::new()),
             app_handle: Mutex::new(None),
             owners: Mutex::new(HashMap::new()),
-            pending_pairs: Mutex::new(HashMap::new()),
-            pair_listener: Mutex::new(None),
             whatsapp_generation: AtomicU64::new(0),
             whatsapp_session: Mutex::new(None),
             restore_started: AtomicBool::new(false),
@@ -194,10 +178,6 @@ impl GatewayManager {
         self.app_handle.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn lock_pairs(&self) -> std::sync::MutexGuard<'_, HashMap<String, PendingPair>> {
-        self.pending_pairs.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn set_state(&self, channel_id: &str, state: GatewayState, error: Option<String>) {
         let mut conns = self.lock_connections();
         let entry = conns.entry(channel_id.to_string()).or_insert_with(|| blank_connection(channel_id));
@@ -215,10 +195,9 @@ impl GatewayManager {
 
     fn set_qr(&self, channel_id: &str, png_base64: Option<String>, uri: Option<String>) {
         let mut conns = self.lock_connections();
-        if let Some(entry) = conns.get_mut(channel_id) {
-            entry.qr_png_base64 = png_base64;
-            entry.qr_uri = uri;
-        }
+        let entry = conns.entry(channel_id.to_string()).or_insert_with(|| blank_connection(channel_id));
+        entry.qr_png_base64 = png_base64;
+        entry.qr_uri = uri;
     }
 
     fn mark_connected(&self, channel_id: &str) {
@@ -236,9 +215,9 @@ impl GatewayManager {
         info
     }
 
-    fn arm_pairing(&self, channel_id: &str, code: &str, expires_ms: u64) {
-        let mut pairs = self.lock_pairs();
-        pairs.insert(channel_id.to_string(), PendingPair { code: code.to_string(), expires_ms });
+    /// A confirm page never connects a channel. WhatsApp links from the phone.
+    pub fn complete_pairing(&self, channel_id: &str, _code: &str) -> Result<(), String> {
+        Err(scan_pairing_refused(channel_id))
     }
 
     fn store_token(&self, channel_id: &str, token: &str) {
@@ -298,11 +277,20 @@ impl GatewayManager {
         }
     }
 
+    /// Stop the poller that holds the previous flag, then install a fresh one.
+    /// Clearing the same AtomicBool let the old long-poll keep running.
     fn clear_cancel(&self, channel_id: &str) {
-        let flags = self.lock_cancel_flags();
+        let mut flags = self.lock_cancel_flags();
         if let Some(flag) = flags.get(channel_id) {
-            flag.store(false, Ordering::Relaxed);
+            flag.store(true, Ordering::Relaxed);
         }
+        flags.insert(channel_id.to_string(), Arc::new(AtomicBool::new(false)));
+    }
+
+    fn owns_poll(&self, channel_id: &str, cancel: &Arc<AtomicBool>) -> bool {
+        self.lock_cancel_flags()
+            .get(channel_id)
+            .is_some_and(|flag| Arc::ptr_eq(flag, cancel))
     }
 
     fn emit_status(&self, channel_id: &str) {
@@ -344,6 +332,14 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn scan_pairing_refused(channel_id: &str) -> String {
+    if channel_id == "whatsapp" {
+        "WhatsApp links from the phone: WhatsApp, then Linked devices, then Link a device.".into()
+    } else {
+        "A confirm page does not connect a channel. Connect Telegram, Discord, or Slack with a bot token, or scan WhatsApp from Linked devices.".into()
+    }
 }
 
 /// Sanitize a reqwest error to remove any URL that might contain a bot token.
@@ -574,10 +570,7 @@ pub async fn gateway_connect(
     }
 }
 
-/// Build a scannable pairing QR for a channel without requiring a bot token.
-/// The code is an http page on this computer's LAN address. The phone opens
-/// it and confirms. `force` replaces a code on a channel that is already paired.
-/// A channel connected with an API token is left alone.
+/// WhatsApp returns a linked-device QR. Any other channel connects with a bot token.
 #[tauri::command]
 pub async fn gateway_pairing_qr(
     channel_id: String,
@@ -695,7 +688,7 @@ pub async fn gateway_restore_saved(
                 let listener = mgr.clone();
                 let secret = token.clone();
                 tokio::spawn(async move {
-                    let _ = connect_whatsapp_cloud(listener, "whatsapp".into(), secret).await;
+                    let _ = connect_whatsapp(listener, "whatsapp".into(), secret, String::new()).await;
                 });
                 started.push(channel_id);
             }
@@ -766,6 +759,9 @@ pub async fn gateway_send_message(
     };
     if !is_connected {
         return Err(format!("Channel '{channel_id}' is not connected"));
+    }
+    if channel_id == "whatsapp" {
+        return whatsapp_link::send_text(mgr, &chat_id, &text).await;
     }
 
     let token = mgr.get_token(&channel_id).ok_or("No token stored for this channel — reconnect first")?;
@@ -878,6 +874,11 @@ async fn connect_telegram(
     Ok(info)
 }
 
+pub(crate) fn plain_person_name(name: &str) -> String {
+    let cleaned: String = name.chars().filter(|ch| !matches!(ch, '@' | '(' | ')' | ' ')).collect();
+    if cleaned.is_empty() { "Unknown".into() } else { cleaned }
+}
+
 fn telegram_identity(from: Option<&serde_json::Value>) -> (String, String) {
     let sender_id = from
         .and_then(|item| item.get("id"))
@@ -892,10 +893,13 @@ fn telegram_identity(from: Option<&serde_json::Value>) -> (String, String) {
         .and_then(|item| item.get("username"))
         .and_then(|value| value.as_str())
         .unwrap_or("");
-    let display = if sender_username.is_empty() {
-        sender_name.to_string()
+    let name = plain_person_name(sender_name);
+    let username_ok = sender_username.len() >= 4
+        && sender_username.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    let display = if username_ok {
+        format!("{name} (@{sender_username})")
     } else {
-        format!("{sender_name} (@{sender_username})")
+        name
     };
     (sender_id, display)
 }
@@ -932,6 +936,9 @@ async fn telegram_poll_loop(
                 continue;
             }
         };
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
 
         let body: serde_json::Value = match resp.json().await {
             Ok(v) => v,
@@ -940,9 +947,15 @@ async fn telegram_poll_loop(
                 continue;
             }
         };
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
 
         if !body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            // Token revoked or API error — disconnect
+            // A replaced poller must not mark the new connection as failed.
+            if !mgr.owns_poll(&channel_id, &cancel) {
+                break;
+            }
             let desc = body.get("description").and_then(|v| v.as_str()).unwrap_or("API error");
             mgr.set_state(&channel_id, GatewayState::Error, Some(format!("Telegram: {desc}")));
             mgr.sync_msg_counter(&channel_id);
@@ -954,14 +967,19 @@ async fn telegram_poll_loop(
         let mut new_messages = 0u64;
 
         for update in updates {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let update_id = update.get("update_id").and_then(|v| v.as_i64()).unwrap_or(0);
             if update_id >= offset {
                 offset = update_id + 1;
             }
 
-            // Extract message
+            // Extract message. Captions ride on photos; empty updates stay acked.
             if let Some(message) = update.get("message").or_else(|| update.get("edited_message")) {
-                let text = message.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let text = message.get("text").and_then(|v| v.as_str())
+                    .or_else(|| message.get("caption").and_then(|v| v.as_str()))
+                    .unwrap_or("");
                 if text.is_empty() {
                     continue;
                 }
@@ -1080,6 +1098,9 @@ async fn telegram_send_plain(token: &str, chat_id: &str, text: &str) -> Result<S
 pub async fn deliver_plain_text(mgr: &GatewayManager, channel_id: &str, chat_id: &str, text: &str) -> Result<String, String> {
     if !mgr.is_connected(channel_id) {
         return Err(format!("Channel '{channel_id}' is not connected"));
+    }
+    if channel_id == "whatsapp" {
+        return whatsapp_link::send_text(mgr, chat_id, text).await;
     }
     let token = mgr.get_token(channel_id).ok_or("No token stored for this channel — reconnect first")?;
     match channel_id {
@@ -1241,12 +1262,22 @@ async fn connect_discord(
         .header("Authorization", format!("Bot {token}"))
         .send()
         .await
-        .map_err(|e| format!("Failed to get Discord gateway URL: {}", sanitize_reqwest_error(&e)))?;
+        .map_err(|e| {
+            let msg = format!("Failed to get Discord gateway URL: {}", sanitize_reqwest_error(&e));
+            mgr.set_state(&channel_id, GatewayState::Error, Some(msg.clone()));
+            mgr.emit_status(&channel_id);
+            msg
+        })?;
 
-    let gw_body: serde_json::Value = gw_resp.json().await.map_err(|e| format!("Invalid gateway response: {}", sanitize_reqwest_error(&e)))?;
+    let gw_body: serde_json::Value = gw_resp.json().await.map_err(|e| {
+        let msg = format!("Invalid gateway response: {}", sanitize_reqwest_error(&e));
+        mgr.set_state(&channel_id, GatewayState::Error, Some(msg.clone()));
+        mgr.emit_status(&channel_id);
+        msg
+    })?;
     let gateway_url = gw_body.get("url").and_then(|v| v.as_str()).unwrap_or("wss://gateway.discord.gg");
 
-    mgr.mark_connected(&channel_id);
+    // The token is valid. Connected waits for the gateway READY event.
     mgr.store_token(&channel_id, &token);
     mgr.emit_status(&channel_id);
 
@@ -1261,20 +1292,7 @@ async fn connect_discord(
         discord_gateway_loop(mgr_clone, ch_id, ws_token, ws_url, cancel).await;
     });
 
-    let info = mgr.lock_connections().get(&channel_id).cloned().unwrap_or(GatewayConnectionInfo {
-        channel_id,
-        state: GatewayState::Connected,
-        platform_user: Some(format!("{bot_username}#{bot_discriminator}")),
-        platform_user_id: Some(bot_id.to_string()),
-        error: None,
-        connected_at_ms: Some(now_ms()),
-        messages_received: 0,
-        messages_sent: 0,
-        qr_png_base64: None,
-        qr_uri: None,
-        owner_id: String::new(),
-    });
-    Ok(info)
+    Ok(mgr.export_public(&channel_id))
 }
 
 /// Discord Gateway WebSocket event loop.
@@ -1292,27 +1310,40 @@ async fn discord_gateway_loop(
     let mut reconnect_url = gateway_url.clone();
     let mut session_id: Option<String> = None;
     let mut sequence: Option<i64> = None;
+    let mut should_resume = false;
+    let mut failures = 0u32;
 
-    // Outer reconnect loop — handles Discord Reconnect (op 7) and Invalid Session (op 9)
+    // Outer reconnect loop. Opcode 7 asks for a new socket. It is not a logout.
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || !mgr.owns_poll(&channel_id, &cancel) {
             break;
         }
 
         let ws_stream = match tokio_tungstenite::connect_async(&reconnect_url).await {
             Ok((stream, _)) => stream,
             Err(e) => {
-                mgr.set_state(&channel_id, GatewayState::Error, Some(format!("Discord WebSocket connect failed: {e}")));
-                mgr.emit_status(&channel_id);
-                return;
+                failures += 1;
+                let msg = format!("Discord WebSocket connect failed: {e}");
+                if failures >= 5 {
+                    if mgr.owns_poll(&channel_id, &cancel) && !cancel.load(Ordering::Relaxed) {
+                        mgr.set_state(&channel_id, GatewayState::Error, Some(msg));
+                        mgr.emit_status(&channel_id);
+                    }
+                    return;
+                }
+                if mgr.owns_poll(&channel_id, &cancel) {
+                    mgr.set_state(&channel_id, GatewayState::Connecting, Some(msg));
+                    mgr.emit_status(&channel_id);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
             }
         };
 
         let (mut write, mut read) = ws_stream.split();
         let mut heartbeat_interval_ms: u64 = 41250;
-        let mut identified = false;
-        let mut should_resume = false;
         let mut new_messages = 0u64;
+        let mut progress = false;
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -1400,15 +1431,28 @@ async fn discord_gateway_loop(
                 0 => {
                     let event_type = payload.get("t").and_then(|v| v.as_str()).unwrap_or("");
                     match event_type {
-                        "READY" => {
-                            session_id = payload
-                                .get("d")
-                                .and_then(|d| d.get("session_id"))
-                                .and_then(|v| v.as_str())
-                                .map(String::from);
-                            identified = true;
-                            mgr.mark_connected(&channel_id);
-                            mgr.emit_status(&channel_id);
+                        "READY" | "RESUMED" => {
+                            if event_type == "READY" {
+                                session_id = payload
+                                    .get("d")
+                                    .and_then(|d| d.get("session_id"))
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from);
+                                if let Some(url) = payload
+                                    .get("d")
+                                    .and_then(|d| d.get("resume_gateway_url"))
+                                    .and_then(|v| v.as_str())
+                                    .filter(|url| !url.is_empty())
+                                {
+                                    reconnect_url = format!("{url}/?v=10&encoding=json");
+                                }
+                            }
+                            progress = true;
+                            failures = 0;
+                            if mgr.owns_poll(&channel_id, &cancel) {
+                                mgr.mark_connected(&channel_id);
+                                mgr.emit_status(&channel_id);
+                            }
                         }
                         "MESSAGE_CREATE" => {
                             if let Some(d) = payload.get("d") {
@@ -1455,24 +1499,24 @@ async fn discord_gateway_loop(
                         _ => {}
                     }
                 }
-                // Reconnect requested by Discord
+                // Reconnect requested by Discord. Stay on this channel and open a new socket.
                 7 => {
-                    break; // Break inner loop → outer loop reconnects
+                    should_resume = session_id.is_some();
+                    progress = should_resume;
+                    break;
                 }
                 // Invalid session
                 9 => {
                     let can_resume = payload.get("d").and_then(|v| v.as_bool()).unwrap_or(false);
                     if can_resume && session_id.is_some() {
                         should_resume = true;
-                        // Break inner loop → outer loop reconnects and sends Resume
-                        break;
-                    } else {
-                        // Can't resume — full re-identify needed
-                        session_id = None;
-                        sequence = None;
-                        should_resume = false;
+                        progress = true;
                         break;
                     }
+                    session_id = None;
+                    sequence = None;
+                    should_resume = false;
+                    break;
                 }
                 _ => {}
             }
@@ -1484,23 +1528,29 @@ async fn discord_gateway_loop(
             mgr.emit_status(&channel_id);
         }
 
-        if !should_resume && identified {
-            // Clean disconnect (op 7 or cancel) — mark disconnected
-            mgr.set_state(&channel_id, GatewayState::Disconnected, None);
+        if cancel.load(Ordering::Relaxed) || !mgr.owns_poll(&channel_id, &cancel) {
+            break;
+        }
+        if !progress {
+            failures += 1;
+        }
+        if failures >= 5 {
+            if mgr.owns_poll(&channel_id, &cancel) && !cancel.load(Ordering::Relaxed) {
+                mgr.set_state(
+                    &channel_id,
+                    GatewayState::Error,
+                    Some("Discord gateway did not become ready. Check the bot token and the message content intent.".into()),
+                );
+                mgr.emit_status(&channel_id);
+            }
+            return;
+        }
+        if mgr.owns_poll(&channel_id, &cancel) {
+            mgr.set_state(&channel_id, GatewayState::Connecting, None);
             mgr.emit_status(&channel_id);
-            break;
         }
-
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-
-        // Brief pause before reconnect
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-
-    mgr.set_state(&channel_id, GatewayState::Disconnected, None);
-    mgr.emit_status(&channel_id);
 }
 
 /// Send a message via Discord REST API.
@@ -1599,177 +1649,231 @@ async fn connect_slack(
         Some(bot_user_id.to_string()),
     );
 
-    if app_token.is_empty() {
-        // Without the app-level token we can't use Socket Mode — mark as connected
-        // but note that real-time events are unavailable
-        mgr.set_state(&channel_id, GatewayState::Connected, Some(
-            "Connected (REST only). For real-time events, provide 'xoxb-token/xapp-token'.".into()
-        ));
-        mgr.store_token(&channel_id, &bot_token);
+    if app_token.trim().is_empty() {
+        let msg = "A bot token alone does not open a live Slack listener. Add the app token as xoxb-.../xapp-...".to_string();
+        mgr.set_state(&channel_id, GatewayState::Error, Some(msg.clone()));
         mgr.emit_status(&channel_id);
-    } else {
-        mgr.set_state(&channel_id, GatewayState::Connecting, None);
-        mgr.emit_status(&channel_id);
+        return Err(msg);
+    }
 
-        // Get Socket Mode WebSocket URL
-        let ws_resp = client
-            .post("https://slack.com/api/apps.connections.open")
-            .header("Authorization", format!("Bearer {app_token}"))
-            .send()
-            .await
-            .map_err(|e| format!("Failed to open Slack Socket Mode connection: {}", sanitize_reqwest_error(&e)))?;
+    mgr.set_state(&channel_id, GatewayState::Connecting, None);
+    mgr.store_token(&channel_id, &bot_token);
+    mgr.emit_status(&channel_id);
 
-        let ws_body: serde_json::Value = ws_resp.json().await.map_err(|e| format!("Invalid Socket Mode response: {}", sanitize_reqwest_error(&e)))?;
-
-        if !ws_body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let err = ws_body.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
-            let msg = format!("Slack Socket Mode failed: {}", sanitize_error_body(err, 200));
+    let ws_url = match slack_socket_url(&app_token).await {
+        Ok(url) => url,
+        Err(msg) => {
             mgr.set_state(&channel_id, GatewayState::Error, Some(msg.clone()));
             mgr.emit_status(&channel_id);
             return Err(msg);
         }
+    };
 
-        let ws_url = ws_body.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-
-        mgr.mark_connected(&channel_id);
-        mgr.store_token(&channel_id, &bot_token);
-        mgr.emit_status(&channel_id);
-
-        // Start Socket Mode listener
-        let cancel = mgr.cancel_flag(&channel_id);
-        let mgr_clone = mgr.clone();
-        let ch_id = channel_id.clone();
-
-        tokio::spawn(async move {
-            slack_socket_mode_loop(mgr_clone, ch_id, ws_url, cancel).await;
-        });
-    }
-
-    let info = mgr.lock_connections().get(&channel_id).cloned().unwrap_or(GatewayConnectionInfo {
-        channel_id,
-        state: GatewayState::Connected,
-        platform_user: Some(format!("{bot_user} ({team})")),
-        platform_user_id: Some(bot_user_id.to_string()),
-        error: None,
-        connected_at_ms: Some(now_ms()),
-        messages_received: 0,
-        messages_sent: 0,
-        qr_png_base64: None,
-        qr_uri: None,
-        owner_id: String::new(),
+    let cancel = mgr.cancel_flag(&channel_id);
+    let mgr_clone = mgr.clone();
+    let ch_id = channel_id.clone();
+    let app = app_token.clone();
+    tokio::spawn(async move {
+        slack_socket_mode_loop(mgr_clone, ch_id, app, ws_url, cancel).await;
     });
-    Ok(info)
+
+    Ok(mgr.export_public(&channel_id))
 }
 
-/// Slack Socket Mode WebSocket event loop.
+/// Socket Mode URLs are one-shot. A reconnect calls this again.
+async fn slack_socket_url(app_token: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .post("https://slack.com/api/apps.connections.open")
+        .header("Authorization", format!("Bearer {app_token}"))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to open Slack Socket Mode: {}", sanitize_reqwest_error(&e)))?;
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid Socket Mode response: {}", sanitize_reqwest_error(&e)))?;
+    if !body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let err = body.get("error").and_then(|v| v.as_str()).unwrap_or("unknown_error");
+        return Err(format!("Slack Socket Mode failed: {}", sanitize_error_body(err, 200)));
+    }
+    match body.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|url| !url.is_empty()) {
+        Some(url) => Ok(url.to_string()),
+        None => Err("Slack Socket Mode returned no URL.".into()),
+    }
+}
+
+/// True when this listener should stop. Five misses become a real error.
+fn slack_give_up(
+    mgr: &GatewayManager,
+    channel_id: &str,
+    cancel: &Arc<AtomicBool>,
+    failures: &mut u32,
+    msg: String,
+) -> bool {
+    *failures += 1;
+    if *failures >= 5 {
+        if mgr.owns_poll(channel_id, cancel) && !cancel.load(Ordering::Relaxed) {
+            mgr.set_state(channel_id, GatewayState::Error, Some(msg));
+            mgr.emit_status(channel_id);
+        }
+        return true;
+    }
+    if mgr.owns_poll(channel_id, cancel) {
+        mgr.set_state(channel_id, GatewayState::Connecting, Some(msg));
+        mgr.emit_status(channel_id);
+    }
+    false
+}
+
+/// Slack Socket Mode WebSocket event loop. A disconnect opens a new URL.
 async fn slack_socket_mode_loop(
     mgr: Arc<GatewayManager>,
     channel_id: String,
-    ws_url: String,
+    app_token: String,
+    mut ws_url: String,
     cancel: Arc<AtomicBool>,
 ) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
     let counter = mgr.msg_counter(&channel_id);
-
-    let ws_stream = match tokio_tungstenite::connect_async(&ws_url).await {
-        Ok((stream, _)) => stream,
-        Err(e) => {
-            mgr.set_state(&channel_id, GatewayState::Error, Some(format!("Slack WebSocket connect failed: {e}")));
-            mgr.emit_status(&channel_id);
-            return;
-        }
-    };
-
-    let (mut write, mut read) = ws_stream.split();
-    let mut new_messages = 0u64;
+    let mut failures = 0u32;
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = write.send(Message::Close(None)).await;
+        if cancel.load(Ordering::Relaxed) || !mgr.owns_poll(&channel_id, &cancel) {
             break;
         }
 
-        let msg = match tokio::time::timeout(Duration::from_secs(30), read.next()).await {
-            Ok(Some(Ok(m))) => m,
-            Ok(Some(Err(_))) => break,
-            Ok(None) => break,
-            Err(_) => continue, // Ping timeout — Slack handles keepalive
-        };
-
-        let text = match msg {
-            Message::Text(t) => t,
-            Message::Close(_) => break,
-            _ => continue,
-        };
-
-        let envelope: serde_json::Value = match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let envelope_type = envelope.get("type").and_then(|v| v.as_str()).unwrap_or("");
-
-        match envelope_type {
-            "hello" => {
-                mgr.mark_connected(&channel_id);
-                mgr.emit_status(&channel_id);
-            }
-            "events_api" => {
-                // Acknowledge the envelope immediately (before processing)
-                if let Some(eid) = envelope.get("envelope_id").and_then(|v| v.as_str()) {
-                    let ack = serde_json::json!({"envelope_id": eid});
-                    let _ = write.send(Message::Text(ack.to_string())).await;
+        let ws_stream = match tokio_tungstenite::connect_async(&ws_url).await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                let msg = format!("Slack WebSocket connect failed: {e}");
+                if slack_give_up(&mgr, &channel_id, &cancel, &mut failures, msg) {
+                    return;
                 }
-
-                // Extract the event
-                if let Some(event) = envelope.get("payload").and_then(|p| p.get("event")) {
-                    let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if event_type == "message" {
-                        let subtype = event.get("subtype").and_then(|v| v.as_str());
-                        if subtype.is_some() {
-                            continue; // Skip bot messages, edits, etc.
-                        }
-
-                        let text_content = event.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                        if text_content.is_empty() {
-                            continue;
-                        }
-
-                        let sender_id = event.get("user").and_then(|v| v.as_str()).unwrap_or("");
-                        let channel = event.get("channel").and_then(|v| v.as_str()).unwrap_or("");
-                        let ts = event.get("ts").and_then(|v| v.as_str()).unwrap_or("");
-
-                        let incoming = IncomingGatewayMessage {
-                            channel_id: channel_id.clone(),
-                            sender_id: sender_id.to_string(),
-                            sender_display: sender_id.to_string(),
-                            text: text_content.to_string(),
-                            chat_id: channel.to_string(),
-                            timestamp_ms: now_ms(),
-                            platform_message_id: Some(ts.to_string()),
-                        };
-
-                        counter.fetch_add(1, Ordering::Relaxed);
-                        new_messages += 1;
-                        mgr.push_inbox(incoming);
-                    }
+                if let Ok(url) = slack_socket_url(&app_token).await {
+                    ws_url = url;
                 }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
             }
-            "disconnect" => {
+        };
+
+        let (mut write, mut read) = ws_stream.split();
+        let mut new_messages = 0u64;
+        let mut saw_hello = false;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = write.send(Message::Close(None)).await;
                 break;
             }
-            _ => {}
-        }
-    }
 
-    // Batch emit once per connection cycle
-    if new_messages > 0 {
-        mgr.sync_msg_counter(&channel_id);
+            let msg = match tokio::time::timeout(Duration::from_secs(30), read.next()).await {
+                Ok(Some(Ok(m))) => m,
+                Ok(Some(Err(_))) => break,
+                Ok(None) => break,
+                Err(_) => continue,
+            };
+
+            let text = match msg {
+                Message::Text(t) => t,
+                Message::Close(_) => break,
+                _ => continue,
+            };
+
+            let envelope: serde_json::Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+
+            if let Some(eid) = envelope.get("envelope_id").and_then(|v| v.as_str()) {
+                let ack = serde_json::json!({"envelope_id": eid});
+                if write.send(Message::Text(ack.to_string())).await.is_err() {
+                    break;
+                }
+            }
+
+            let envelope_type = envelope.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match envelope_type {
+                "hello" => {
+                    saw_hello = true;
+                    failures = 0;
+                    if mgr.owns_poll(&channel_id, &cancel) {
+                        mgr.mark_connected(&channel_id);
+                        mgr.emit_status(&channel_id);
+                    }
+                }
+                "events_api" => {
+                    if let Some(event) = envelope.get("payload").and_then(|p| p.get("event")) {
+                        let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if event_type == "message" {
+                            let subtype = event.get("subtype").and_then(|v| v.as_str());
+                            if subtype.is_some() {
+                                continue;
+                            }
+                            let text_content = event.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            if text_content.is_empty() {
+                                continue;
+                            }
+                            let sender_id = event.get("user").and_then(|v| v.as_str()).unwrap_or("");
+                            let channel = event.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+                            let ts = event.get("ts").and_then(|v| v.as_str()).unwrap_or("");
+                            let incoming = IncomingGatewayMessage {
+                                channel_id: channel_id.clone(),
+                                sender_id: sender_id.to_string(),
+                                sender_display: sender_id.to_string(),
+                                text: text_content.to_string(),
+                                chat_id: channel.to_string(),
+                                timestamp_ms: now_ms(),
+                                platform_message_id: Some(ts.to_string()),
+                            };
+                            counter.fetch_add(1, Ordering::Relaxed);
+                            new_messages += 1;
+                            mgr.push_inbox(incoming);
+                        }
+                    }
+                }
+                "disconnect" => break,
+                _ => {}
+            }
+        }
+
+        if new_messages > 0 {
+            mgr.sync_msg_counter(&channel_id);
+            mgr.emit_status(&channel_id);
+        }
+
+        if cancel.load(Ordering::Relaxed) || !mgr.owns_poll(&channel_id, &cancel) {
+            break;
+        }
+        if !saw_hello && slack_give_up(
+            &mgr,
+            &channel_id,
+            &cancel,
+            &mut failures,
+            "Slack Socket Mode closed before hello.".into(),
+        ) {
+            return;
+        }
+        if saw_hello && mgr.owns_poll(&channel_id, &cancel) {
+            mgr.set_state(&channel_id, GatewayState::Connecting, None);
+            mgr.emit_status(&channel_id);
+        }
+        match slack_socket_url(&app_token).await {
+            Ok(url) => ws_url = url,
+            Err(reason) => {
+                if slack_give_up(&mgr, &channel_id, &cancel, &mut failures, reason) {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    mgr.set_state(&channel_id, GatewayState::Disconnected, None);
-    mgr.emit_status(&channel_id);
 }
 
 /// Send a message via Slack Web API.
@@ -1815,350 +1919,20 @@ async fn connect_whatsapp(
     token: String,
     _owner_id: String,
 ) -> Result<GatewayConnectionInfo, String> {
-    // An optional Cloud API token authenticates against Graph. With no token,
-    // the channel waits on a scannable pairing QR. The PNG is on the returned
-    // info — status events strip it.
+    // An empty token starts a linked-device QR. A Cloud API token is not a listener.
     if !whatsapp_token_is_pairing(&token) {
         whatsapp_link::stop(&mgr);
-        return connect_whatsapp_cloud(mgr, channel_id, token.trim().to_string()).await;
-    }
-
-    whatsapp_link::begin(&mgr, true).await
-}
-
-async fn connect_whatsapp_cloud(
-    mgr: Arc<GatewayManager>,
-    channel_id: String,
-    token: String,
-) -> Result<GatewayConnectionInfo, String> {
-    mgr.set_state(&channel_id, GatewayState::Validating, None);
-    mgr.emit_status(&channel_id);
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-
-    let resp = client
-        .get("https://graph.facebook.com/v21.0/me")
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| {
-            let msg = format!("Network error reaching WhatsApp Cloud API: {}", sanitize_reqwest_error(&e));
-            mgr.set_state(&channel_id, GatewayState::Error, Some(msg.clone()));
-            mgr.emit_status(&channel_id);
-            msg
-        })?;
-
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.map_err(|e| {
-        let msg = format!("Invalid response from WhatsApp Cloud API: {}", sanitize_reqwest_error(&e));
-        mgr.set_state(&channel_id, GatewayState::Error, Some(msg.clone()));
-        mgr.emit_status(&channel_id);
-        msg
-    })?;
-
-    if !status.is_success() {
-        let desc = body.get("error").and_then(|v| v.get("message")).and_then(|v| v.as_str()).unwrap_or("rejected");
-        let msg = format!("WhatsApp Cloud API rejected the token: {}", sanitize_error_body(desc, 200));
+        let msg = "A Cloud API token does not open a WhatsApp chat here. Leave the token empty and scan the code from WhatsApp, Linked devices, Link a device.".to_string();
         mgr.set_state(&channel_id, GatewayState::Error, Some(msg.clone()));
         mgr.emit_status(&channel_id);
         return Err(msg);
     }
 
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("WhatsApp Cloud");
-    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    mgr.set_platform_user(&channel_id, Some(format!("Cloud API · {name}")), Some(id.to_string()));
-    mgr.mark_connected(&channel_id);
-    mgr.store_token(&channel_id, &token);
-    mgr.set_qr(&channel_id, None, None);
-    mgr.emit_status(&channel_id);
-
-    let info = mgr.lock_connections().get(&channel_id).cloned().unwrap_or(GatewayConnectionInfo {
-        channel_id,
-        state: GatewayState::Connected,
-        platform_user: Some(format!("Cloud API · {name}")),
-        platform_user_id: Some(id.to_string()),
-        error: None,
-        connected_at_ms: Some(now_ms()),
-        messages_received: 0,
-        messages_sent: 0,
-        qr_png_base64: None,
-        qr_uri: None,
-        owner_id: String::new(),
-    });
-    Ok(info)
+    whatsapp_link::begin(&mgr, true).await
 }
 
-// ─────────────────────────────────────────────────────────────
-// QR pairing — same-Wi-Fi confirm page
-// ─────────────────────────────────────────────────────────────
-
-const PAIR_TTL_MS: u64 = 10 * 60 * 1000;
-
-fn channel_pairs_by_scan(channel_id: &str) -> bool {
-    // WhatsApp is a linked-device session, not this confirm page.
-    matches!(channel_id, "signal" | "wechat" | "bluebubbles")
-}
-
-fn channel_label(channel_id: &str) -> &str {
-    match channel_id {
-        "whatsapp" => "WhatsApp",
-        "signal" => "Signal",
-        "wechat" => "WeChat",
-        "bluebubbles" => "iMessage",
-        "telegram" => "Telegram",
-        other => other,
-    }
-}
-
-fn pairing_http_uri(host: &str, port: u16, channel_id: &str, code: &str) -> String {
-    format!("http://{host}:{port}/pair?channel={channel_id}&code={code}")
-}
-
-fn lan_ipv4() -> String {
-    let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") else {
-        return "127.0.0.1".into();
-    };
-    if socket.connect("8.8.8.8:80").is_err() {
-        return "127.0.0.1".into();
-    }
-    match socket.local_addr() {
-        Ok(addr) => match addr.ip() {
-            std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip.to_string(),
-            _ => "127.0.0.1".into(),
-        },
-        Err(_) => "127.0.0.1".into(),
-    }
-}
-
-fn codes_match(expected: &str, given: &str) -> bool {
-    let left = expected.as_bytes();
-    let right = given.as_bytes();
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
-fn ensure_pair_listener(mgr: &Arc<GatewayManager>) -> Result<(String, u16), String> {
-    let mut slot = mgr.pair_listener.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(listener) = slot.as_ref() {
-        return Ok((listener.host.clone(), listener.port));
-    }
-    let listener = std::net::TcpListener::bind("0.0.0.0:0")
-        .map_err(|error| format!("Pairing listener failed: {error}"))?;
-    let port = listener.local_addr().map_err(|error| format!("Pairing listener failed: {error}"))?.port();
-    let host = lan_ipv4();
-    let mgr_thread = Arc::clone(mgr);
-    std::thread::spawn(move || pair_http_loop(mgr_thread, listener));
-    *slot = Some(PairListener { host: host.clone(), port });
-    Ok((host, port))
-}
-
-fn begin_scan_pairing(mgr: &Arc<GatewayManager>, channel_id: &str, force: bool) -> Result<GatewayConnectionInfo, String> {
-    if channel_id == "whatsapp" {
-        return Err("WhatsApp links from the phone: WhatsApp, then Linked devices, then Link a device.".into());
-    }
-    if !channel_pairs_by_scan(channel_id) {
-        return Err(format!("{channel_id} connects with a bot token, not a QR code."));
-    }
-    let token_connected = mgr.is_connected(channel_id) && mgr.get_token(channel_id).is_some();
-    if token_connected || (mgr.is_connected(channel_id) && !force) {
-        let mut info = mgr.export_public(channel_id);
-        info.qr_png_base64 = None;
-        info.qr_uri = None;
-        return Ok(info);
-    }
-    let (host, port) = ensure_pair_listener(mgr)?;
-    let code = generate_pairing_id();
-    mgr.arm_pairing(channel_id, &code, now_ms().saturating_add(PAIR_TTL_MS));
-    let uri = pairing_http_uri(&host, port, channel_id, &code);
-    let png = generate_qr_png(&uri)?;
-    {
-        let mut conns = mgr.lock_connections();
-        let entry = conns.entry(channel_id.to_string()).or_insert_with(|| blank_connection(channel_id));
-        if !matches!(entry.state, GatewayState::Connected | GatewayState::Connecting | GatewayState::Validating) {
-            entry.state = GatewayState::AwaitingQrScan;
-            entry.error = None;
-        }
-        entry.qr_png_base64 = Some(png.clone());
-        entry.qr_uri = Some(uri.clone());
-    }
-    mgr.emit_status(channel_id);
-    let mut info = mgr.export_public(channel_id);
-    info.qr_png_base64 = Some(png);
-    info.qr_uri = Some(uri);
-    Ok(info)
-}
-
-impl GatewayManager {
-    /// Marks a scan channel connected when the phone opens the matching confirm page.
-    pub fn complete_pairing(&self, channel_id: &str, code: &str) -> Result<(), String> {
-        if channel_id == "whatsapp" {
-            return Err("WhatsApp links from the phone: WhatsApp, then Linked devices, then Link a device. This page is not a WhatsApp code.".into());
-        }
-        if !channel_pairs_by_scan(channel_id) {
-            return Err("This channel connects with a bot token. A QR scan cannot connect it.".into());
-        }
-        if self.get_token(channel_id).is_some() && self.is_connected(channel_id) {
-            return Err("This channel is already connected with an API token.".into());
-        }
-        let code = code.trim();
-        let pending = {
-            let pairs = self.lock_pairs();
-            pairs.get(channel_id).map(|item| (item.code.clone(), item.expires_ms))
-        };
-        let Some((expected, expires_ms)) = pending else {
-            if self.is_connected(channel_id) {
-                return Err("This channel is already connected.".into());
-            }
-            return Err("No pairing code is waiting. On the computer, open the channel and refresh the QR.".into());
-        };
-        if now_ms() >= expires_ms {
-            self.lock_pairs().remove(channel_id);
-            return Err("That pairing code expired. Refresh the QR on the computer.".into());
-        }
-        if !codes_match(&expected, code) {
-            return Err("That pairing code does not match the one on screen.".into());
-        }
-        self.lock_pairs().remove(channel_id);
-        self.set_platform_user(channel_id, Some("Paired phone".into()), None);
-        self.mark_connected(channel_id);
-        self.set_qr(channel_id, None, None);
-        if self.stored_owner(channel_id).trim().is_empty() {
-            self.remember_owner(channel_id, "paired-phone");
-        }
-        self.emit_status(channel_id);
-        Ok(())
-    }
-}
-
-fn pair_http_loop(mgr: Arc<GatewayManager>, listener: std::net::TcpListener) {
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
-        let mut buf = [0u8; 2048];
-        let Ok(n) = std::io::Read::read(&mut stream, &mut buf) else { continue };
-        if n == 0 {
-            continue;
-        }
-        let request = String::from_utf8_lossy(&buf[..n]);
-        let response = handle_pair_http(&mgr, &request);
-        let _ = std::io::Write::write_all(&mut stream, &response);
-    }
-}
-
-fn handle_pair_http(mgr: &GatewayManager, request: &str) -> Vec<u8> {
-    let Some(target) = request_target(request) else {
-        return http_html(400, "Bad Request", "This page only accepts the pairing link from the QR code.");
-    };
-    let path = target.split('?').next().unwrap_or(target);
-    let channel = query_param(target, "channel").unwrap_or_default();
-    let code = query_param(target, "code").unwrap_or_default();
-    if !channel_pairs_by_scan(&channel) || !valid_pair_code(&code) {
-        return http_html(404, "Not Found", "This pairing link is not valid. Refresh the QR on the computer.");
-    }
-    let label = channel_label(&channel);
-    if path == "/pair/confirm" {
-        return match mgr.complete_pairing(&channel, &code) {
-            Ok(()) => http_html(200, "OK", &format!(
-                "<h1>Phone paired</h1><p>This phone is paired. Ronic OS on your computer now shows {label} as connected. You can close this page.</p>"
-            )),
-            Err(error) => http_html(400, "Bad Request", &format!("<h1>Not paired</h1><p>{}</p>", html_escape(&error))),
-        };
-    }
-    if path == "/pair" {
-        let ready = {
-            let pairs = mgr.lock_pairs();
-            matches!(pairs.get(&channel), Some(pending) if now_ms() < pending.expires_ms && codes_match(&pending.code, &code))
-        };
-        if !ready {
-            if mgr.is_connected(&channel) {
-                return http_html(200, "OK", &format!("<h1>Already paired</h1><p>{label} is already connected on this computer.</p>"));
-            }
-            return http_html(400, "Bad Request", "<h1>Code expired</h1><p>Refresh the QR on the computer and scan the new code.</p>");
-        }
-        let body = format!(
-            "<h1>Pair this phone</h1><p>This connects the {label} channel in Ronic OS on the computer that showed the QR. It does not log in to WhatsApp, Signal, WeChat, or iMessage.</p><p><a href=\"/pair/confirm?channel={channel}&amp;code={code}\">Confirm pairing</a></p>"
-        );
-        return http_html(200, "OK", &body);
-    }
-    http_html(404, "Not Found", "This pairing link is not valid. Refresh the QR on the computer.")
-}
-
-fn request_target(request: &str) -> Option<&str> {
-    let line = request.lines().next()?.trim();
-    let mut parts = line.split_whitespace();
-    if parts.next()? != "GET" {
-        return None;
-    }
-    parts.next()
-}
-
-fn query_param(target: &str, key: &str) -> Option<String> {
-    let query = target.split_once('?')?.1;
-    for pair in query.split('&') {
-        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if name == key {
-            return Some(percent_decode(value));
-        }
-    }
-    None
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[index + 1]), hex_val(bytes[index + 2])) {
-                out.push((hi << 4) | lo);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn valid_pair_code(code: &str) -> bool {
-    code.len() == 32 && code.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn html_escape(value: &str) -> String {
-    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
-fn http_html(status: u16, reason: &str, body_inner: &str) -> Vec<u8> {
-    let page = format!(
-        "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Ronic OS pairing</title></head><body style=\"font-family:sans-serif;padding:24px;max-width:28rem;line-height:1.45\">{body_inner}</body></html>"
-    );
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
-        page.len()
-    );
-    let mut out = header.into_bytes();
-    out.extend_from_slice(page.as_bytes());
-    out
+fn begin_scan_pairing(_mgr: &Arc<GatewayManager>, channel_id: &str, _force: bool) -> Result<GatewayConnectionInfo, String> {
+    Err(scan_pairing_refused(channel_id))
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2209,12 +1983,6 @@ fn generate_qr_png(data: &str) -> Result<String, String> {
     Ok(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png_bytes))
 }
 
-fn generate_pairing_id() -> String {
-    let mut bytes = [0u8; 16]; // 128 bits for secure unguessable pairing IDs
-    getrandom::getrandom(&mut bytes).unwrap_or_default();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 // ─────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────
@@ -2229,6 +1997,80 @@ mod tests {
         assert!(whatsapp_token_is_pairing("pair"));
         assert!(whatsapp_token_is_pairing("  pair  "));
         assert!(!whatsapp_token_is_pairing("EAA-real-token"));
+    }
+
+    #[test]
+    fn whatsapp_reply_address_is_a_phone_or_a_chat_id() {
+        let phone = whatsapp_link::chat_jid(" +1 (555) 123-4567 ").unwrap();
+        assert_eq!(phone.to_string(), "15551234567@s.whatsapp.net");
+        let full = whatsapp_link::chat_jid("15551234567@s.whatsapp.net").unwrap();
+        assert_eq!(full.to_string(), phone.to_string());
+        let group = whatsapp_link::chat_jid("120363000000000000@g.us").unwrap();
+        assert_eq!(group.to_string(), "120363000000000000@g.us");
+        assert!(whatsapp_link::chat_jid("").is_err());
+        assert!(whatsapp_link::chat_jid("hello").is_err());
+    }
+
+    #[test]
+    fn whatsapp_task_is_a_new_message_to_yourself_or_from_someone_else() {
+        let now = 1_700_000_000;
+        assert!(whatsapp_link::whatsapp_message_is_a_task(
+            true,
+            "15551234567@s.whatsapp.net",
+            "15551234567@s.whatsapp.net",
+            "",
+            now - 20,
+            now,
+        ));
+        assert!(whatsapp_link::whatsapp_message_is_a_task(
+            true,
+            "999@lid",
+            "15551234567@s.whatsapp.net",
+            "999:11@lid",
+            now,
+            now,
+        ));
+        assert!(whatsapp_link::whatsapp_message_is_a_task(
+            false,
+            "19998887777@s.whatsapp.net",
+            "15551234567@s.whatsapp.net",
+            "",
+            now - 10,
+            now,
+        ));
+        assert!(!whatsapp_link::whatsapp_message_is_a_task(
+            true,
+            "19998887777@s.whatsapp.net",
+            "15551234567@s.whatsapp.net",
+            "999@lid",
+            now,
+            now,
+        ));
+        assert!(!whatsapp_link::whatsapp_message_is_a_task(
+            true,
+            "status@broadcast",
+            "15551234567@s.whatsapp.net",
+            "",
+            now,
+            now,
+        ));
+        assert!(!whatsapp_link::whatsapp_message_is_a_task(
+            false,
+            "19998887777@s.whatsapp.net",
+            "15551234567@s.whatsapp.net",
+            "",
+            now - 600,
+            now,
+        ));
+    }
+
+    #[tokio::test]
+    async fn whatsapp_send_without_a_link_fails() {
+        let mgr = GatewayManager::new();
+        let err = whatsapp_link::send_text(&mgr, "15551234567", "hello").await.unwrap_err();
+        assert!(err.contains("not linked"), "{err}");
+        let empty = whatsapp_link::send_text(&mgr, "15551234567", "  ").await.unwrap_err();
+        assert!(empty.contains("message"), "{empty}");
     }
 
     #[test]
@@ -2247,15 +2089,6 @@ mod tests {
         let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &png_b64).unwrap();
         // PNG magic bytes
         assert_eq!(&bytes[..4], &[0x89, 0x50, 0x4E, 0x47]);
-    }
-
-    #[test]
-    fn pairing_id_is_unique_hex() {
-        let id1 = generate_pairing_id();
-        let id2 = generate_pairing_id();
-        assert_eq!(id1.len(), 32); // 128 bits = 32 hex chars
-        assert_ne!(id1, id2);
-        assert!(id1.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]
@@ -2301,19 +2134,18 @@ mod tests {
     }
 
     #[test]
-    fn qr_confirm_connects_the_channel_once() {
+    fn a_confirm_page_does_not_connect_a_channel() {
         let mgr = GatewayManager::new();
-        let code = "ab".repeat(16);
-        mgr.arm_pairing("signal", &code, now_ms() + 60_000);
-        let page = String::from_utf8(handle_pair_http(&mgr, &format!("GET /pair?channel=signal&code={code} HTTP/1.1\r\n"))).unwrap();
-        assert!(page.contains("Confirm pairing"));
-        assert!(page.contains("does not log in"));
-        let confirmed = String::from_utf8(handle_pair_http(&mgr, &format!("GET /pair/confirm?channel=signal&code={code} HTTP/1.1\r\n"))).unwrap();
-        assert!(confirmed.contains("Phone paired"));
-        assert!(mgr.is_connected("signal"));
-        assert_eq!(mgr.stored_owner("signal"), "paired-phone");
-        let again = mgr.complete_pairing("signal", &code).unwrap_err();
-        assert!(again.contains("already connected"));
+        let signal = mgr.complete_pairing("signal", &"ab".repeat(16)).unwrap_err();
+        assert!(signal.contains("does not connect"));
+        assert!(!mgr.is_connected("signal"));
+        let telegram = mgr.complete_pairing("telegram", &"cd".repeat(16)).unwrap_err();
+        assert!(telegram.contains("does not connect"));
+        assert!(!mgr.is_connected("telegram"));
+        let scan = begin_scan_pairing(&std::sync::Arc::new(GatewayManager::new()), "wechat", true).unwrap_err();
+        assert!(scan.contains("does not connect"));
+        assert_eq!(mgr.remember_owner_if_unset("telegram", "8512444167").unwrap(), "8512444167");
+        assert_eq!(mgr.remember_owner_if_unset("telegram", "999").unwrap(), "8512444167");
     }
 
     #[test]
@@ -2329,36 +2161,8 @@ mod tests {
         let mgr = GatewayManager::new();
         let err = mgr.complete_pairing("whatsapp", &"ab".repeat(16)).unwrap_err();
         assert!(err.contains("Linked devices"));
-        let refused = begin_scan_pairing(&Arc::new(mgr), "whatsapp", true).unwrap_err();
+        let refused = begin_scan_pairing(&std::sync::Arc::new(mgr), "whatsapp", true).unwrap_err();
         assert!(refused.contains("Linked devices"));
-    }
-
-    #[test]
-    fn qr_confirm_rejects_the_wrong_code_and_telegram() {
-        let mgr = GatewayManager::new();
-        let code = "cd".repeat(16);
-        mgr.arm_pairing("signal", &code, now_ms() + 60_000);
-        let wrong = String::from_utf8(handle_pair_http(&mgr, "GET /pair/confirm?channel=signal&code=00112233445566778899aabbccddeeff HTTP/1.1\r\n")).unwrap();
-        assert!(wrong.contains("does not match"));
-        assert!(!mgr.is_connected("signal"));
-        let telegram = mgr.complete_pairing("telegram", &code).unwrap_err();
-        assert!(telegram.contains("bot token"));
-        assert!(!pairing_http_uri("192.168.1.20", 47321, "whatsapp", &code).contains("ronic://"));
-    }
-
-    #[test]
-    fn expired_qr_and_token_connection_do_not_pair() {
-        let mgr = GatewayManager::new();
-        mgr.arm_pairing("wechat", &"ef".repeat(16), 0);
-        let expired = mgr.complete_pairing("wechat", &"ef".repeat(16)).unwrap_err();
-        assert!(expired.contains("expired"));
-        mgr.mark_connected("bluebubbles");
-        mgr.store_token("bluebubbles", "cloud-token");
-        mgr.arm_pairing("bluebubbles", &"aa".repeat(16), now_ms() + 60_000);
-        let kept = mgr.complete_pairing("bluebubbles", &"aa".repeat(16)).unwrap_err();
-        assert!(kept.contains("API token"));
-        assert_eq!(mgr.remember_owner_if_unset("telegram", "8512444167").unwrap(), "8512444167");
-        assert_eq!(mgr.remember_owner_if_unset("telegram", "999").unwrap(), "8512444167");
     }
 
     #[test]
@@ -2393,6 +2197,9 @@ mod tests {
         mgr.signal_cancel("test");
         assert!(flag.load(Ordering::Relaxed));
         mgr.clear_cancel("test");
-        assert!(!flag.load(Ordering::Relaxed));
+        assert!(flag.load(Ordering::Relaxed), "the previous poller stays stopped");
+        let next = mgr.cancel_flag("test");
+        assert!(!next.load(Ordering::Relaxed));
+        assert!(!std::sync::Arc::ptr_eq(&flag, &next));
     }
 }

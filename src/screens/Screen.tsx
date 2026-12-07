@@ -7,6 +7,7 @@ import { useRonic } from "../store";
 const Onboarding = lazy(() => import("./gates").then((m) => ({ default: m.Onboarding })));
 const Vault = lazy(() => import("./gates").then((m) => ({ default: m.Vault })));
 const Chat = lazy(() => import("./chat").then((m) => ({ default: m.Chat })));
+const Team = lazy(() => import("../ui/ChiefDelegation").then((m) => ({ default: m.TeamScreen })));
 const MessagingGateway = lazy(() => import("../components/RonicMessagingGateway"));
 const Profiles = lazy(() => import("./chat").then((m) => ({ default: m.Profiles })));
 const Providers = lazy(() => import("./connect").then((m) => ({ default: m.Providers })));
@@ -54,6 +55,8 @@ function render(screen: string) {
       return <Vault />;
     case "chat":
       return <Chat />;
+    case "team":
+      return <Team />;
     case "bots":
       return <MessagingGateway />;
     case "profiles":

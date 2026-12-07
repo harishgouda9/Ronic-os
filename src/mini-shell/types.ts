@@ -4,6 +4,12 @@ export interface ShellTab {
   title: string;
 }
 
+export interface ShellDownload {
+  name: string;
+  path: string;
+  bytes: number;
+}
+
 export interface ShellState {
   app: "desktop" | "chrome" | "files" | "terminal";
   tabs: ShellTab[];
@@ -11,7 +17,10 @@ export interface ShellState {
   chromeVisible: boolean;
   content: [number, number, number, number];
   dpr?: number;
+  /** True while this computer is expanded to its own window. */
+  expanded?: boolean;
   history?: string[];
+  downloads?: ShellDownload[];
   windowOpen?: boolean;
 }
 

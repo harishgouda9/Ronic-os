@@ -8,13 +8,13 @@ use crate::capabilities::{self, in_index};
 use crate::db;
 use crate::memory::{self, MemoryInput};
 use crate::redact::redact;
-use crate::util::{ipc_push, now_ms, user_home};
+use crate::util::{ipc_push, now_ms, secret_eq, user_home};
 use crate::AppState;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -43,6 +43,8 @@ struct Shared {
     saves: (u64, u32),
 }
 
+static CONFIG_WRITE: Mutex<()> = Mutex::new(());
+
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     port: 0,
     endpoint: String::new(),
@@ -70,7 +72,10 @@ pub fn start(app: AppHandle) {
 }
 
 fn serve(app: AppHandle) {
-    let token = load_token(&app);
+    let token = match load_token(&app) {
+        Ok(token) => token,
+        Err(error) => { set_note(format!("The MCP bridge could not load its credential: {error}")); return; }
+    };
     let listener = match TcpListener::bind(("127.0.0.1", PORT)).or_else(|_| TcpListener::bind(("127.0.0.1", 0))) {
         Ok(listener) => listener,
         Err(error) => {
@@ -103,59 +108,73 @@ fn serve(app: AppHandle) {
 }
 
 fn session(app: &AppHandle, token: &str, stream: &mut TcpStream) {
-    for _ in 0..16 {
-        let Ok((head, headers, body)) = read_request(stream) else { return };
-        let mut parts = head.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let target = parts.next().unwrap_or("/");
-        if !target.starts_with("/mcp") && target != "/health" {
-            let _ = write_response(stream, 404, "application/json", b"{\"error\":\"not found\"}");
-            continue;
-        }
-        if method == "GET" || method == "DELETE" {
-            let _ = write_response(stream, 405, "application/json", b"{\"error\":\"use POST\"}");
-            continue;
-        }
-        if method == "OPTIONS" {
-            let _ = write_response(stream, 204, "text/plain", b"");
-            continue;
-        }
-        if method != "POST" {
-            let _ = write_response(stream, 405, "application/json", b"{\"error\":\"use POST\"}");
-            continue;
-        }
-        if !authorized(token, target, &headers) {
-            let _ = write_response(stream, 401, "application/json", b"{\"error\":\"unauthorized\"}");
-            continue;
-        }
-        let Some(reply) = mcp_json_rpc(app, &body) else {
-            let _ = write_response(stream, 202, "application/json", b"");
-            continue;
-        };
-        if write_response(stream, 200, "application/json", &reply).is_err() {
-            return;
-        }
-    }
+    let Some((head, headers, body)) = read_mcp_request(stream) else { return };
+    let mut parts = head.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+    let path = target.split('?').next().unwrap_or("").trim_end_matches('/');
+    let origin = stream.local_addr().map(|addr| format!("http://{addr}")).unwrap_or_default();
+    let result = if !matches!(path, "/mcp" | "/health") {
+        write_response(stream, 404, "application/json", br#"{"error":"not found"}"#)
+    } else if !mcp_origin_allowed(&headers, &origin) {
+        write_response(stream, 403, "application/json", br#"{"error":"invalid_origin"}"#)
+    } else if method == "OPTIONS" {
+        write_response(stream, 204, "text/plain", b"")
+    } else if method != "POST" {
+        write_response_extra(stream, 405, "application/json", br#"{"error":"use POST"}"#, &[("Allow".into(), "POST, OPTIONS".into())])
+    } else if !authorized(token, target, &headers) {
+        write_response_extra(stream, 401, "application/json", br#"{"error":"unauthorized"}"#, &[("WWW-Authenticate".into(), "Bearer".into())])
+    } else {
+        write_mcp_rpc(app, stream, &headers, &body)
+    };
+    let _ = result;
 }
 
-pub(crate) fn mcp_json_rpc(app: &AppHandle, body: &[u8]) -> Option<Vec<u8>> {
-    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    if parsed.is_array() {
-        let items = parsed.as_array().cloned().unwrap_or_default();
-        let mut out = Vec::new();
-        for item in items {
-            if let Some(one) = rpc(app, &item) {
-                out.push(one);
-            }
+pub(crate) fn mcp_origin_allowed(headers: &[(String, String)], origin: &str) -> bool {
+    let callbacks = std::env::var("RONIC_MCP_REDIRECT_URIS").unwrap_or_default();
+    headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("origin")).all(|(_, value)| {
+        value == origin || browser_mcp_origin(value, &callbacks)
+    })
+}
+
+fn browser_mcp_origin(value: &str, callbacks: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else { return false; };
+    let browser = url.origin();
+    if browser.ascii_serialization() != value { return false; }
+    let host = url.host_str().unwrap_or("");
+    (url.scheme() == "http" && matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
+        || (url.scheme() == "https" && url.port().is_none()
+            && (matches!(host, "www.ronicos.com" | "ronicos.com" | "chatgpt.com" | "claude.ai" | "claude.com" | "gemini.google.com" | "grok.com")
+                || callbacks.split_whitespace().filter_map(|uri| url::Url::parse(uri).ok()).any(|uri| uri.origin() == browser)))
+}
+
+pub(crate) fn write_mcp_rpc(app: &AppHandle, stream: &mut TcpStream, headers: &[(String, String)], body: &[u8]) -> std::io::Result<()> {
+    let caller = crate::peer_tasks::Caller::local();
+    let (status, reply) = mcp_response(headers, body, |name, args| tool_response(app, &caller, name, args));
+    write_response(stream, status, "application/json", &reply)
+}
+
+pub(crate) fn mcp_response(headers: &[(String, String)], body: &[u8], call: impl Fn(&str, &Value) -> Result<Value, String>) -> (u16, Vec<u8>) {
+    let version = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case("mcp-protocol-version")).map(|(_, v)| v.as_str());
+    let result = match serde_json::from_slice::<Value>(body) {
+        _ if version.is_some_and(|v| !MCP_VERSIONS.contains(&v)) =>
+            (400, Some(rpc_error(Value::Null, -32600, "Unsupported MCP-Protocol-Version"))),
+        Err(_) => (400, Some(rpc_error(Value::Null, -32700, "Parse error"))),
+        Ok(Value::Array(batch)) if !batch.is_empty() && matches!(version, None | Some("2025-03-26")) => {
+            let replies: Vec<_> = batch.iter().filter_map(|item| rpc(item, &call)).collect();
+            if replies.is_empty() { (202, None) } else { (200, Some(Value::Array(replies))) }
         }
-        if out.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_vec(&Value::Array(out)).unwrap_or_else(|_| b"[]".to_vec()))
+        Ok(message) => {
+            let reply = rpc(&message, &call);
+            let status = match &reply {
+                None => 202,
+                Some(v) if v.pointer("/error/code").and_then(Value::as_i64) == Some(-32600) => 400,
+                _ => 200,
+            };
+            (status, reply)
         }
-    } else {
-        rpc(app, &parsed).map(|one| serde_json::to_vec(&one).unwrap_or_else(|_| b"{}".to_vec()))
-    }
+    };
+    (result.0, result.1.map(|v| v.to_string().into_bytes()).unwrap_or_default())
 }
 
 pub(crate) fn context_bundle(conn: &Connection, home: &Path, origin: &str) -> String {
@@ -304,7 +323,7 @@ pub fn signed_in_hosts(home: &Path) -> Vec<String> {
 }
 
 pub(crate) fn republish(app: &AppHandle) -> Result<(Vec<String>, String), String> {
-    let token = load_token(app);
+    let token = load_token(app)?;
     let port = status().port;
     if port == 0 {
         return Err("The MCP bridge is not listening yet.".into());
@@ -312,52 +331,128 @@ pub(crate) fn republish(app: &AppHandle) -> Result<(Vec<String>, String), String
     Ok(register_clients(port, &token))
 }
 
-fn rpc(app: &AppHandle, body: &Value) -> Option<Value> {
-    let id = body.get("id").cloned().filter(|value| !value.is_null())?;
-    let method = body.get("method").and_then(|value| value.as_str()).unwrap_or("");
+const MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+fn rpc_error(id: Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+fn rpc(body: &Value, call: &impl Fn(&str, &Value) -> Result<Value, String>) -> Option<Value> {
+    let id = body.get("id");
+    let method = body.get("method").and_then(Value::as_str);
+    if body["jsonrpc"] != "2.0" || id.is_some_and(|v| !v.is_i64() && !v.is_u64() && !v.is_string()) {
+        return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
+    }
+    let Some(method) = method else {
+        if id.is_some() && (body.get("result").is_some() ^ body.get("error").is_some()) { return None; }
+        return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
+    };
+    let id = id?.clone();
     let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": protocol_of(body),
-            "capabilities": { "tools": { "listChanged": false } },
-            "serverInfo": { "name": "ronic-os", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": instructions()
-        })),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_defs() })),
+        "initialize" => {
+            let Some(version) = body.pointer("/params/protocolVersion").and_then(Value::as_str) else {
+                return Some(rpc_error(id, -32602, "initialize requires protocolVersion"));
+            };
+            json!({"protocolVersion": if MCP_VERSIONS.contains(&version) { version } else { MCP_VERSIONS[0] },
+                "capabilities":{"tools":{"listChanged":false}}, "serverInfo":{"name":"ronic-os","version":env!("CARGO_PKG_VERSION")},
+                "instructions":instructions()})
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":tool_defs()}),
         "tools/call" => {
-            let name = body.pointer("/params/name").and_then(|value| value.as_str()).unwrap_or("");
-            let args = body.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
-            if name == "ronic_execute_codemode" {
-                let script = crate::code_mode::script_arg(&args);
-                let home = bridge_home(app);
-                match crate::code_mode::execute_with(&home, &script, Some(app)) {
-                    Ok(result) => Ok(json!({ "content": [{ "type": "text", "text": result.final_return_json }], "isError": !result.ok })),
-                    Err(error) => Ok(json!({ "content": [{ "type": "text", "text": error }], "isError": true })),
-                }
-            } else if crate::dock_mcp::is_dock_tool(name) {
-                // Dock apps touch webviews and client config. They stay outside
-                // the database lock, and a missing action is an error.
-                match crate::dock_mcp::drive(Some(app), None, name, &args) {
-                    Ok(value) => {
-                        let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
-                        Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false }))
-                    }
-                    Err(error) => Ok(json!({ "content": [{ "type": "text", "text": error }], "isError": true })),
-                }
-            } else {
-                match with_db(app, |conn, home| call_tool(conn, home, name, &args)) {
-                    Some(Ok(text)) => Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false })),
-                    Some(Err(error)) => Ok(json!({ "content": [{ "type": "text", "text": error }], "isError": true })),
-                    None => Err("workspace database is not open".to_string()),
-                }
+            let Some(name) = body.pointer("/params/name").and_then(Value::as_str).filter(|n| !n.is_empty()) else {
+                return Some(rpc_error(id, -32602, "tools/call requires a tool name"));
+            };
+            if !allowed(name) {
+                return Some(rpc_error(id, -32602, "Unknown tool"));
+            }
+            let empty = json!({});
+            let args = body.pointer("/params/arguments").unwrap_or(&empty);
+            if !args.is_object() { return Some(rpc_error(id, -32602, "Tool arguments must be an object")); }
+            match call(name, args) {
+                Ok(value) => value,
+                Err(message) => return Some(rpc_error(id, -32603, &message)),
             }
         }
-        _ => Err("method not found".into()),
+        _ => return Some(rpc_error(id, -32601, "Method not found")),
     };
-    Some(match result {
-        Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
-        Err(message) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": message } }),
-    })
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+pub(crate) fn tool_response(app: &AppHandle, caller: &crate::peer_tasks::Caller, name: &str, args: &Value) -> Result<Value, String> {
+    if name == "ronic_execute_codemode" {
+        let script = crate::code_mode::script_arg(args);
+        let home = bridge_home(app);
+        match crate::code_mode::execute_for(&home, &script, Some(app), caller) {
+            Ok(result) => Ok(json!({ "content": [{ "type": "text", "text": result.final_return_json }], "isError": !result.ok })),
+            Err(error) => Ok(json!({ "content": [{ "type": "text", "text": error }], "isError": true })),
+        }
+    } else if crate::dock_mcp::is_dock_tool(name) {
+        // Dock apps touch webviews and client config. They stay outside
+        // the database lock, and a missing action is an error.
+        match crate::dock_mcp::drive(Some(app), None, name, args) {
+            Ok(value) => {
+                let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+                Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false }))
+            }
+            Err(error) => Ok(json!({ "content": [{ "type": "text", "text": error }], "isError": true })),
+        }
+    } else {
+        let state = app.try_state::<AppState>().ok_or("workspace database is not open")?;
+        Ok(workspace_tool_response(state.inner(), caller, name, args))
+    }
+}
+
+fn workspace_tool_response(state: &AppState, caller: &crate::peer_tasks::Caller, name: &str, args: &Value) -> Value {
+    let target = first_arg(args, &["target", "target_app_id"]);
+    let result = if crate::peer_tasks::TOOLS.contains(&name) {
+        crate::peer_tasks::call(state, caller, name, args).map(|result| result.to_string())
+    } else if name == "ronic_ask_peer_app" {
+        if crate::mcp_acp_automesh::local_target(target) && args.get("history").is_some()
+            && args.get("conversationId").is_none() && args.get("requestId").is_none() && args.get("replyTo").is_none()
+        {
+            let bot = crate::mcp_acp_automesh::active_profile(&crate::commands::guard(state));
+            if crate::peer_tasks::sender_allowed(state, caller, &bot) {
+                mcp_conversation(state, &bot, args)
+            } else {
+                Err("Peer calls are turned off for this connection or bot.".into())
+            }
+        } else {
+            crate::peer_tasks::legacy(state, caller, args, true).map(|result| result.to_string())
+        }
+    } else {
+        call_tool(&crate::commands::guard(state), &state.home, name, args)
+    };
+    let is_error = result.is_err();
+    let text = result.unwrap_or_else(|error| error);
+    json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
+}
+
+const MCP_MESSAGE_LIMIT: usize = 4000;
+const MCP_HISTORY_LIMIT: usize = 6;
+
+fn mcp_conversation(state: &AppState, bot: &str, args: &Value) -> Result<String, String> {
+    let task = first_arg(args, &["task", "task_prompt", "prompt"]);
+    if task.is_empty() || task.chars().count() > MCP_MESSAGE_LIMIT {
+        return Err("Send a message between 1 and 4000 characters to Ronic OS.".into());
+    }
+    let history = match args.get("history") {
+        None => &[][..],
+        Some(Value::Array(turns)) if turns.len() <= MCP_HISTORY_LIMIT => turns.as_slice(),
+        _ => return Err("Provide up to six previous messages in history.".into()),
+    };
+    let mut messages = Vec::with_capacity(history.len() + 1);
+    for turn in history {
+        let role = arg(turn, "role");
+        let content = arg(turn, "content");
+        if !matches!(role, "user" | "assistant") || content.is_empty() || content.chars().count() > MCP_MESSAGE_LIMIT {
+            return Err("History messages require a user or assistant role and 1 to 4000 characters of content.".into());
+        }
+        messages.push((role.to_string(), redact(content)));
+    }
+    messages.push(("user".into(), redact(task)));
+    let reply = crate::agent::mcp_complete(state, bot, &messages)?;
+    Ok(json!({ "target": "ronic-os", "executed": true, "reply": redact(&reply) }).to_string())
 }
 
 fn with_db<T>(app: &AppHandle, work: impl FnOnce(&Connection, &Path) -> T) -> Option<T> {
@@ -382,48 +477,82 @@ pub(crate) fn run_chat_tool(conn: &Connection, name: &str, args: &Value) -> Resu
     // No attachment context: absolute paths are not allowlisted. This entry
     // point is only reached by callers that have no user-picked files (MCP
     // bridge, code mode) — the strict gate applies.
-    call_tool_with_attachments(conn, &home, name, args, &[])
+    call_tool_with_context(conn, &home, name, args, &[], None)
 }
 
-/// Chat-turn entry point carrying this turn's user-picked attachment paths.
-/// Absolute `read_file` / `list_files` targets are allowed only when they
-/// canonical-match one of these paths (or sit inside an attached folder).
-pub(crate) fn run_chat_tool_with_attachments(conn: &Connection, name: &str, args: &Value, attachments: &[String]) -> Result<String, String> {
+/// Chat-turn entry point carrying the acting bot's profile ID and this turn's
+/// user-picked attachment paths.
+pub(crate) fn run_chat_tool_for_bot(conn: &Connection, bot_id: &str, name: &str, args: &Value, attachments: &[String]) -> Result<String, String> {
     let home = crate::util::product_home();
-    call_tool_with_attachments(conn, &home, name, args, attachments)
+    let bot = Some(bot_id).map(str::trim).filter(|id| !id.is_empty());
+    call_tool_with_context(conn, &home, name, args, attachments, bot)
 }
 
 pub(crate) fn is_local_tool(name: &str) -> bool {
-    allowed(name) && name != "ronic_execute_codemode" && !crate::dock_mcp::is_dock_tool(name)
+    allowed(name) && !matches!(name, "ronic_execute_codemode" | "ronic_ask_peer_app")
+        && !crate::dock_mcp::is_dock_tool(name) && !crate::peer_tasks::TOOLS.contains(&name)
+}
+
+pub(crate) fn run_peer_read(conn: &Connection, home: &Path, bot: &str, name: &str, args: &Value) -> Result<String, String> {
+    match name {
+        "read_file" | "list_files" => {
+            let path = first_arg(args, &["path", "file"]);
+            if path.starts_with(['/', '\\']) || path.contains(':') {
+                return Err("Peer tasks use paths relative to the workspace project.".into());
+            }
+            let resolved = project_file(conn, path)?;
+            if sensitive_path(&resolved)
+                || under_memory_root(&resolved, home)
+                || resolved.components().any(|part| {
+                    let name = part.as_os_str().to_string_lossy();
+                    blocked_name(&name) || name.eq_ignore_ascii_case(".ronicos") || name.eq_ignore_ascii_case(".omniworkspace")
+                })
+            {
+                return Err("That path is outside the files shared with peer tasks.".into());
+            }
+            call_tool_with_context(conn, home, name, &json!({"path":path}), &[], Some(bot))
+        }
+        "list_skills" | "load_skill" | "list_plugins" | "list_mcp" => {
+            call_tool_with_context(conn, home, name, args, &[], Some(bot))
+        }
+        _ => Err("That operation is unavailable in a peer task.".into()),
+    }
 }
 
 pub(crate) fn call_tool(conn: &Connection, home: &Path, name: &str, args: &Value) -> Result<String, String> {
     // No attachment context (MCP bridge, code mode worker): the strict
     // absolute-path gate applies — only the sensitive-path denylist protects
     // these callers, and there are no user-picked files to allow.
-    call_tool_with_attachments(conn, home, name, args, &[])
+    call_tool_with_context(conn, home, name, args, &[], None)
 }
 
-pub(crate) fn call_tool_with_attachments(conn: &Connection, home: &Path, name: &str, args: &Value, attachments: &[String]) -> Result<String, String> {
+fn call_tool_with_context(conn: &Connection, home: &Path, name: &str, args: &Value, attachments: &[String], caller_bot: Option<&str>) -> Result<String, String> {
     let name = name.trim();
     if crate::dock_mcp::is_dock_tool(name) {
         return Err("workspace_webapp and desktop_app run on the desktop session, outside the database lock. Call them from MCP tools/call or Code Mode ronic.apps.".into());
     }
     if !allowed(name) {
-        return Err("That tool is not on the Ronic OS bridge. Use list_skills, load_skill, load_skill_file, list_plugins, list_memory, search_memory, save_memory, curate_memory, update_memory_graph, list_files, read_file, list_mcp, list_providers, list_threads, skill_manage, workspace_manifest, ronic_search_capabilities, ronic_execute_codemode, or ronic_ask_peer_app.".into());
+        return Err("That tool is not on the Ronic OS bridge. Use list_skills, load_skill, load_skill_file, list_plugins, list_memory, search_memory, read_memory, save_memory, forget_memory, curate_memory, update_memory_graph, read_memory_graph, list_files, read_file, list_mcp, list_providers, list_threads, skill_manage, workspace_manifest, ronic_search_capabilities, ronic_execute_codemode, or ronic_ask_peer_app.".into());
     }
-    let profile = active_profile(conn);
+    let profile = caller_bot
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| active_profile(conn));
     match name {
         "workspace_manifest" => Ok(context_block(conn, home, arg(args, "text"))),
         "list_skills" => Ok(list_skills(conn, home, &profile)),
         "load_skill" => load_skill(conn, home, &profile, arg(args, "slug")),
         "load_skill_file" => load_skill_file(conn, home, &profile, arg(args, "slug"), arg(args, "path")),
         "list_plugins" => Ok(list_plugins(conn, home, &profile)),
-        "list_memory" => Ok(list_memory(conn)),
-        "search_memory" => Ok(search_memory(conn, arg(args, "query"))),
+        "list_memory" => Ok(list_memory(conn, &profile)),
+        "search_memory" => Ok(search_memory(conn, &profile, arg(args, "query"))),
+        "read_memory" => read_memory(conn, &profile, args),
         "save_memory" => save_memory(conn, &profile, arg(args, "title"), first_arg(args, &["content", "contentMarkdown"]), arg(args, "id")),
+        "forget_memory" => forget_memory(conn, &profile, args),
         "curate_memory" => curate_memory(conn, &profile, args),
         "update_memory_graph" => update_memory_graph(conn, &profile, args),
+        "read_memory_graph" => Ok(read_memory_graph(conn, &profile, first_arg(args, &["entity", "target", "title"]))),
         "list_providers" => Ok(list_providers(conn)),
         "list_threads" => Ok(list_threads(conn, &profile)),
         "list_files" => list_files(conn, arg(args, "path"), attachments),
@@ -457,7 +586,7 @@ pub(crate) fn call_tool_with_attachments(conn: &Connection, home: &Path, name: &
             crate::capabilities::install_skill_from_source(conn, home, &profile, source, slug_opt).map_err(|e| e.0)
         }
         "install_plugin" => {
-            let source = first_arg(args, &["source", "url", "repo"]);
+            let source = first_arg(args, &["source", "url", "link", "repo"]);
             let slug = arg(args, "slug");
             let slug_opt = if slug.is_empty() { None } else { Some(slug) };
             crate::capabilities::install_plugin_from_source(conn, home, &profile, source, slug_opt).map_err(|e| e.0)
@@ -484,17 +613,14 @@ pub(crate) fn call_tool_with_attachments(conn: &Connection, home: &Path, name: &
             crate::capabilities::connect_mcp_server(conn, home, &profile, name, trans_opt, cmd_opt, &args_list, url_opt, None).map(|done| done.note).map_err(|e| e.0)
         }
         "ronic_search_capabilities" => Ok(crate::code_mode::search_capabilities(conn, home, first_arg(args, &["query", "query_js"])).to_string()),
-        "ronic_ask_peer_app" => {
-            let value = crate::mcp_acp_automesh::ask_peer(conn, home, "mcp", first_arg(args, &["target", "target_app_id"]), first_arg(args, &["task", "task_prompt", "prompt"]))?;
-            Ok(value.to_string())
-        }
+        "ronic_ask_peer_app" => Err("Call this tool through an authenticated agent mesh client.".into()),
         "ronic_execute_codemode" => Err("Code Mode runs outside the database lock. Call execute_code_mode_script.".into()),
         _ => Err("That tool is not on the Ronic OS bridge.".into()),
     }
 }
 
 fn allowed(name: &str) -> bool {
-    matches!(
+    crate::peer_tasks::TOOLS.contains(&name) || matches!(
         name,
         "workspace_manifest"
             | "list_skills"
@@ -503,9 +629,12 @@ fn allowed(name: &str) -> bool {
             | "list_plugins"
             | "list_memory"
             | "search_memory"
+            | "read_memory"
             | "save_memory"
+            | "forget_memory"
             | "curate_memory"
             | "update_memory_graph"
+            | "read_memory_graph"
             | "list_providers"
             | "list_threads"
             | "list_files"
@@ -565,13 +694,14 @@ fn context_block(conn: &Connection, home: &Path, user_text: &str) -> String {
     }
     lines.push("Memory:".into());
     let memory_query: String = user_text.chars().take(80).collect();
-    lines.push(if memory_query.is_empty() { latest_memory(conn) } else { search_memory(conn, &memory_query) });
+    lines.push(if memory_query.is_empty() { latest_memory(conn, &profile) } else { search_memory(conn, &profile, &memory_query) });
     lines.push("Tasks:".into());
     lines.push(list_threads(conn, &profile));
-    lines.push("MCP servers:".into());
+    lines.push("Outbound MCP servers:".into());
     lines.push(list_mcp_text(conn, home, &profile));
-    lines.push("Project files stay inside the project folder. Use list_files and read_file. Shell, wallet, and API keys are not on this connection. A website cannot open the local MCP port. This attached block is the connection. Local CLIs use the Ronic OS MCP server.".into());
-    lines.push("This attached block is the connection. A website cannot run Ronic OS tools from the page, and it cannot open the local MCP port. Use the Ronic OS chat or the signed local MCP server for tools. Tools on that server: load_skill (slug), load_skill_file (slug, path), list_skills, list_plugins, list_memory, search_memory (query), save_memory (title, content, id?), curate_memory (target, action, content?, oldText?), update_memory_graph (title, target, relation?, remove?), list_files (path), read_file (path), list_mcp, skill_manage (slug, description, body), list_providers, list_threads, workspace_manifest, ronic_search_capabilities (query), ronic_ask_peer_app (target, task). save_memory updates a note with the same title instead of adding a copy and rewrites its structured markdown sheet. Do not edit that file. curate_memory writes a short always-on fact and refuses a write over its cap. update_memory_graph changes one link and does not rewrite the note. skill_manage waits for approval and does not write the file. ronic_ask_peer_app stores a ticket and does not launch the other app.".into());
+    lines.push("Project files stay inside the project folder. Use list_files and read_file. Shell, wallet, and API keys are not on this connection. A site sign-in supplies page context. Use an authenticated Ronic OS MCP connection for live tools. Local CLIs can use the local bridge and hosted clients can use the Dock MCP URL.".into());
+    lines.push("For agent messaging, call ronic_list_agents, then ronic_send_message with an agent ID. Poll ronic_get_task until the task reaches a terminal status. Use its conversationId on follow-ups and ronic_get_conversation to read the exchange.".into());
+    lines.push("Other tools on the Ronic OS MCP server: load_skill (slug), load_skill_file (slug, path), list_skills, list_plugins, list_memory, search_memory (query), read_memory (id or title), save_memory (title, content, id?), forget_memory (id or title), curate_memory (target, action, content?, oldText?), update_memory_graph (title, target, relation?, remove?), read_memory_graph (entity), list_files (path), read_file (path), list_mcp, skill_manage (slug, description, body), list_providers, list_threads, workspace_manifest, ronic_search_capabilities (query). save_memory updates a note with the same title instead of adding a copy and rewrites its structured markdown sheet. Do not edit that file. curate_memory writes a short always-on fact and refuses a write over its cap. update_memory_graph changes one link and does not rewrite the note. skill_manage waits for approval and does not write the file.".into());
     if let Some(body) = crate::capabilities::playbook(user_text, &skills, &view.plugins, &profile) {
         lines.push(format!("Skill playbook for this turn. Follow it:\n{}", clip(&body, 2500)));
     }
@@ -636,23 +766,41 @@ fn list_plugins(conn: &Connection, home: &Path, profile: &str) -> String {
         .join("\n")
 }
 
-fn list_memory(conn: &Connection) -> String {
-    let rows = memory_rows(conn, "SELECT id, title, content_markdown, COALESCE(scoped_bot_id, '') FROM memory_items ORDER BY updated_at DESC LIMIT 30", params![]);
+fn list_memory(conn: &Connection, profile: &str) -> String {
+    let rows = memory_rows(
+        conn,
+        "SELECT id, title, content_markdown, COALESCE(scoped_bot_id, '') FROM memory_items \
+         WHERE invalid_at IS NULL AND (scoped_bot_id IS NULL OR scoped_bot_id='' OR scoped_bot_id=?1) \
+         ORDER BY CASE WHEN scoped_bot_id=?1 THEN 0 ELSE 1 END, updated_at DESC LIMIT 30",
+        params![profile],
+    );
     if rows.is_empty() { "No memories saved yet.".into() } else { memory_cards(rows) }
 }
 
-fn search_memory(conn: &Connection, query: &str) -> String {
+fn search_memory(conn: &Connection, profile: &str, query: &str) -> String {
     let query = query.trim();
     if query.is_empty() {
-        return latest_memory(conn);
+        return latest_memory(conn, profile);
     }
-    let like = format!("%{}%", query.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-    let rows = memory_rows(conn, "SELECT id, title, content_markdown, COALESCE(scoped_bot_id, '') FROM memory_items WHERE lower(title) LIKE ?1 ESCAPE '\\' OR lower(content_markdown) LIKE ?1 ESCAPE '\\' ORDER BY updated_at DESC LIMIT 12", params![like]);
-    if rows.is_empty() { latest_memory(conn) } else { memory_cards(rows) }
+    let bot = if profile.trim().is_empty() { None } else { Some(profile.trim()) };
+    let hits = memory::search_notes_for(conn, query, bot, 12);
+    if hits.is_empty() {
+        return format!("No memory matches \"{query}\". Try broader keywords or call list_memory.");
+    }
+    hits.into_iter()
+        .map(|hit| format!("[score {:.2}] {}", hit.score, memory::card(&hit.id, &hit.title, &hit.scope, &clip(&redact(&hit.content), 220))))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
-fn latest_memory(conn: &Connection) -> String {
-    let rows = memory_rows(conn, "SELECT id, title, content_markdown, COALESCE(scoped_bot_id, '') FROM memory_items ORDER BY updated_at DESC LIMIT 4", params![]);
+fn latest_memory(conn: &Connection, profile: &str) -> String {
+    let rows = memory_rows(
+        conn,
+        "SELECT id, title, content_markdown, COALESCE(scoped_bot_id, '') FROM memory_items \
+         WHERE invalid_at IS NULL AND (scoped_bot_id IS NULL OR scoped_bot_id='' OR scoped_bot_id=?1) \
+         ORDER BY CASE WHEN scoped_bot_id=?1 THEN 0 ELSE 1 END, updated_at DESC LIMIT 4",
+        params![profile],
+    );
     if rows.is_empty() { "None saved.".into() } else { memory_cards(rows) }
 }
 
@@ -666,7 +814,46 @@ fn memory_rows(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Vec
 }
 
 fn memory_count(conn: &Connection) -> i64 {
-    conn.query_row("SELECT COUNT(*) FROM memory_items", [], |row| row.get(0)).unwrap_or(0)
+    conn.query_row("SELECT COUNT(*) FROM memory_items WHERE invalid_at IS NULL", [], |row| row.get(0)).unwrap_or(0)
+}
+
+fn read_memory(conn: &Connection, profile: &str, args: &Value) -> Result<String, String> {
+    let key = first_arg(args, &["id", "title", "memory"]);
+    let bot = if profile.trim().is_empty() { None } else { Some(profile.trim()) };
+    memory::read_note(conn, key, bot).map_err(|error| error.0)
+}
+
+fn forget_memory(conn: &Connection, profile: &str, args: &Value) -> Result<String, String> {
+    let key = first_arg(args, &["id", "title", "memory"]);
+    let bot = if profile.trim().is_empty() { None } else { Some(profile.trim()) };
+    memory::invalidate(conn, key, bot).map_err(|error| error.0)
+}
+
+fn read_memory_graph(conn: &Connection, profile: &str, entity: &str) -> String {
+    let entity = entity.trim();
+    if entity.is_empty() {
+        return "read_memory_graph needs an entity or memory title.".into();
+    }
+    let bot = if profile.trim().is_empty() { None } else { Some(profile.trim()) };
+    let val = memory::graph_neighbors_for(conn, entity, bot);
+    let Some(items) = val.as_array().filter(|arr| !arr.is_empty()) else {
+        return format!("No graph links found for \"{entity}\".");
+    };
+    items
+        .iter()
+        .map(|edge| {
+            let src = edge.get("source").and_then(Value::as_str).unwrap_or("");
+            let rel = edge.get("relation").and_then(Value::as_str).unwrap_or("");
+            let tgt = edge.get("target").and_then(Value::as_str).unwrap_or("");
+            let ex = edge.get("excerpt").and_then(Value::as_str).unwrap_or("");
+            if ex.is_empty() {
+                format!("- ({src}) —[{rel}]→ {tgt}")
+            } else {
+                format!("- ({src}) —[{rel}]→ {tgt}: {ex}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn save_memory(conn: &Connection, profile: &str, title: &str, content: &str, id: &str) -> Result<String, String> {
@@ -1230,7 +1417,7 @@ fn list_mcp_text(conn: &Connection, home: &Path, profile: &str) -> String {
         return "MCP servers could not be read.".into();
     };
     if view.mcp_servers.is_empty() {
-        return "No extra MCP servers are configured. Local CLIs use the Ronic OS MCP server. This website uses the attached workspace connection.".into();
+        return "No outbound MCP servers are configured for this profile.".into();
     }
     view.mcp_servers
         .iter()
@@ -1296,40 +1483,87 @@ fn first_arg<'a>(args: &'a Value, keys: &[&str]) -> &'a str {
 }
 
 fn instructions() -> &'static str {
-    "You are connected to Ronic OS on this computer. Use these tools for its skills, plugins, memory, and files. Do not say you cannot access the workspace or a file the user attached or referenced. save_memory writes the Memory screen and rewrites its structured markdown sheet. The same title, or an id from list_memory, updates that note and keeps its vault, file, scope, and graph links. Edit that sheet with save_memory or curate_memory. Do not rewrite the file. curate_memory writes one short always-on fact (target user, memory, or bot). A write over the cap is refused. update_memory_graph adds, changes, or removes one link and does not rewrite the note. skill_manage proposes a skill and waits for approval. read_file opens a project-relative path inside the project folder, a memory sheet under the product memories folder, or an absolute path (e.g. a file the user attached or named) anywhere on this computer — secret files are blocked and text is redacted. list_files lists a folder the same way. Shell, wallet, and API keys are not available. ronic_search_capabilities and ronic_execute_codemode are the Code Mode surface. ronic_ask_peer_app stores a ticket for another app and does not launch it. workspace_webapp and desktop_app control the Dock. connect writes the local MCP server into Cursor, VS Code, or Claude Code, or opens a web app's connector page in the Dock. A site login is not an MCP connection. eval is not on this bridge."
+    "You are connected to Ronic OS on this computer. To message an agent or assign work, call ronic_list_agents and use its stable ID in ronic_send_message. Keep the conversationId for follow-ups. Call ronic_get_task with the returned taskId to retrieve the reply. Queued and running tasks are still in progress. Use ronic_get_conversation to read the transcript. Use these tools for skills, plugins, memory, and files. Do not say you cannot access the workspace or a file the user attached or referenced. save_memory writes the Memory screen and rewrites its structured markdown sheet. The same title, or an id from list_memory, updates that note and keeps its vault, file, scope, and graph links. Edit that sheet with save_memory or curate_memory. Do not rewrite the file. curate_memory writes one short always-on fact (target user, memory, or bot). A write over the cap is refused. update_memory_graph adds, changes, or removes one link and does not rewrite the note. skill_manage proposes a skill and waits for approval. read_file opens a project-relative path inside the project folder, a memory sheet under the product memories folder, or an absolute path (e.g. a file the user attached or named) anywhere on this computer — secret files are blocked and text is redacted. list_files lists a folder the same way. Shell, wallet, and API keys are not available. ronic_search_capabilities and ronic_execute_codemode are the Code Mode surface. workspace_webapp and desktop_app control the Dock. connect writes the local MCP server into Cursor, VS Code, or Claude Code, or opens a web app's connector page in the Dock. An MCP client needs its own authorization. eval is not on this bridge."
 }
 
 fn tool_defs() -> Value {
-    json!([
+    let workspace = json!([
         { "name": "workspace_manifest", "description": "Live Ronic OS skill index, plugins, memory, and tasks.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" } } } },
         { "name": "list_skills", "description": "List the skill index for the active Ronic OS profile.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "load_skill", "description": "Load one SKILL.md playbook from the active profile.", "inputSchema": { "type": "object", "properties": { "slug": { "type": "string" } }, "required": ["slug"] } },
         { "name": "load_skill_file", "description": "Load one supporting reference or script from a skill.", "inputSchema": { "type": "object", "properties": { "slug": { "type": "string" }, "path": { "type": "string" } }, "required": ["slug", "path"] } },
         { "name": "list_plugins", "description": "List installed Ronic OS plugins.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "list_memory", "description": "List workspace memories as short structured markdown cards.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "search_memory", "description": "Search memory titles and body text. Each hit is a short structured markdown card.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] } },
+        { "name": "list_memory", "description": "List workspace and bot memories as short structured markdown cards.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "search_memory", "description": "Hybrid keyword + semantic search over active memory titles, body text, and graph links.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] } },
+        { "name": "read_memory", "description": "Read the full unclipped text and 1-hop graph links of one memory by id or title.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" } } } },
         { "name": "save_memory", "description": "Save or update a memory on the Memory screen. The same title, or an id from list_memory, updates that note in place. The update keeps its vault, file, scope, and graph links. The save rewrites a structured markdown sheet. Edit with this tool, not by rewriting the file.", "inputSchema": { "type": "object", "properties": { "title": { "type": "string" }, "content": { "type": "string" }, "id": { "type": "string" } }, "required": ["title", "content"] } },
+        { "name": "forget_memory", "description": "Invalidate and remove an outdated or incorrect memory by id or title from active recall.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" } } } },
         { "name": "curate_memory", "description": "Add, replace, or remove one short always-on fact. target is user (1375 chars), memory (2200 chars), or bot (1800 chars, this bot only). action is add, replace, or remove. replace and remove need oldText, a unique piece of one fact. A write over the cap is refused and the vault notes are not changed.", "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "action": { "type": "string" }, "content": { "type": "string" }, "oldText": { "type": "string" } }, "required": ["target", "action"] } },
         { "name": "update_memory_graph", "description": "Add, change, or remove one graph link on an existing memory. This does not rewrite the note. title or id picks the note. target is the other entity. relation defaults to RELATES. remove=true deletes that one link.", "inputSchema": { "type": "object", "properties": { "title": { "type": "string" }, "id": { "type": "string" }, "target": { "type": "string" }, "relation": { "type": "string" }, "remove": { "type": "boolean" } }, "required": ["target"] } },
+        { "name": "read_memory_graph", "description": "Inspect outgoing and incoming knowledge-graph links and excerpts for an entity or memory title.", "inputSchema": { "type": "object", "properties": { "entity": { "type": "string" } }, "required": ["entity"] } },
         { "name": "list_files", "description": "List files and folders. Pass a project-relative path (or empty for the project root), or an absolute path to any folder on this computer.", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
         { "name": "read_file", "description": "Read a text file. Pass a project-relative path inside the project folder, a memory sheet under the product memories folder, or an absolute path (e.g. an attached file the user referenced) anywhere on this computer. Secret files are blocked and secrets in the text are redacted.", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] } },
-        { "name": "list_mcp", "description": "List MCP servers configured in Ronic OS. This does not start them.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "list_mcp", "description": "List the outbound MCP servers configured for this Ronic OS profile.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "list_providers", "description": "List provider names and health. Secrets are not included.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "list_threads", "description": "List task titles for the active profile.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "skill_manage", "description": "Propose a skill. It waits for approval and does not write the file.", "inputSchema": { "type": "object", "properties": { "slug": { "type": "string" }, "description": { "type": "string" }, "body": { "type": "string" } }, "required": ["slug", "body"] } },
         { "name": "ronic_search_capabilities", "description": "Filter saved MCP tools, skills, and local bridge tools by a short query.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] } },
-        { "name": "ronic_execute_codemode", "description": "Run one TypeScript block whose await ronic.* calls go through the local gateway.", "inputSchema": { "type": "object", "properties": { "script": { "type": "string" } }, "required": ["script"] } },
-        { "name": "ronic_ask_peer_app", "description": "Queue a task for another mesh app. This does not launch that app or edit files.", "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "task": { "type": "string" } }, "required": ["target", "task"] } },
-        { "name": "workspace_webapp", "description": "Control a Dock web app. action is list, open, read, click, type, scroll, close, connect, or status. connect opens ChatGPT, Claude, or Grok connector settings in the Dock. A site login is not an MCP connection. Gemini web has no custom connector. eval is not available.", "inputSchema": { "type": "object", "properties": { "action": { "type": "string" }, "app": { "type": "string" }, "url": { "type": "string" }, "id": { "type": "number" }, "match": { "type": "string" }, "text": { "type": "string" }, "direction": { "type": "string" } }, "required": ["action"] } },
+        { "name": "ronic_execute_codemode", "description": "Run one TypeScript script in the host so memory, skills, and another app can be called in the same turn. The script does not run in Node or Bun.", "inputSchema": { "type": "object", "properties": { "script": { "type": "string" } }, "required": ["script"] } },
+    ]);
+    let mesh = json!([
+        { "name": "ronic_list_agents", "description": "Discover internal bots and external mesh agents with their stable IDs, capabilities, and availability. The active bot is marked active.", "annotations": { "readOnlyHint": true }, "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "ronic_send_message", "description": "Send a message or delegate a task to an agent from ronic_list_agents. Returns taskId and conversationId. Poll ronic_get_task for the actual reply. Reuse requestId when retrying the same submission.", "inputSchema": {
+            "type": "object", "required": ["target", "message"], "properties": {
+                "target": { "type": "string" }, "message": { "type": "string", "maxLength": 4000 },
+                "conversationId": { "type": "string" }, "replyTo": { "type": "string" }, "requestId": { "type": "string" }
+            }
+        } },
+        { "name": "ronic_get_task", "description": "Get the state, agent reply, or error for a task belonging to this connection.", "annotations": { "readOnlyHint": true }, "inputSchema": {
+            "type": "object", "required": ["taskId"], "properties": { "taskId": { "type": "string" } }
+        } },
+        { "name": "ronic_get_conversation", "description": "Read the messages and tasks in an authorized conversation. Pass a returned afterTaskId to read the next page.", "annotations": { "readOnlyHint": true }, "inputSchema": {
+            "type": "object", "required": ["conversationId"], "properties": { "conversationId": { "type": "string" }, "afterTaskId": { "type": "string" } }
+        } },
+        { "name": "ronic_cancel_task", "description": "Stop a queued or running task sent by this connection.", "inputSchema": {
+            "type": "object", "required": ["taskId"], "properties": { "taskId": { "type": "string" } }
+        } },
+        { "name": "ronic_agent_inbox", "description": "Receive work as this authenticated external agent. Call with no arguments to advertise availability and claim one task. Submit its reply or error with result. Use the task ID to avoid repeating work.", "inputSchema": {
+            "type": "object", "properties": {
+                "result": { "type": "object", "required": ["taskId"], "properties": {
+                    "taskId": { "type": "string" }, "reply": { "type": "string" }, "error": { "type": "string" }
+                } }
+            }
+        } },
+        { "name": "ronic_ask_peer_app", "description": "Send a message to a named bot or mesh peer. A task can be retrieved by taskId if queued. Prefer ronic_send_message and a conversationId for persistent exchanges. Legacy external targets without an inbox get a handoff ticket.", "inputSchema": {
+            "type": "object", "required": ["target", "task"], "properties": {
+                "target": { "type": "string" },
+                "task": { "type": "string" },
+                "conversationId": { "type": "string" }, "replyTo": { "type": "string" }, "requestId": { "type": "string" },
+                "history": { "type": "array", "maxItems": MCP_HISTORY_LIMIT, "items": {
+                    "type": "object", "required": ["role", "content"], "properties": {
+                        "role": { "type": "string", "enum": ["user", "assistant"] },
+                        "content": { "type": "string", "minLength": 1, "maxLength": MCP_MESSAGE_LIMIT }
+                    }
+                } }
+            }
+        } },
+        { "name": "workspace_webapp", "description": "Control a Dock web app. action is list, open, read, click, type, scroll, close, connect, or status. connect opens the connector settings for ChatGPT, Claude, Gemini, or Grok. Approve the matching request in Ronic OS. eval is not available.", "inputSchema": { "type": "object", "properties": { "action": { "type": "string" }, "app": { "type": "string" }, "url": { "type": "string" }, "id": { "type": "number" }, "match": { "type": "string" }, "text": { "type": "string" }, "direction": { "type": "string" } }, "required": ["action"] } },
         { "name": "desktop_app", "description": "Control a desktop app on this computer. action is list, open, inspect, click, type, status, or connect. inspect returns live controls for window (or the foreground window) and does not invent buttons. click and type take markId or match. type also needs text. connect writes the local Ronic OS MCP server into Cursor, VS Code, or Claude Code. Obsidian and Ollama do not speak MCP.", "inputSchema": { "type": "object", "properties": { "action": { "type": "string" }, "app": { "type": "string" }, "path": { "type": "string" }, "kind": { "type": "string" }, "window": { "type": "string" }, "markId": { "type": "number" }, "match": { "type": "string" }, "text": { "type": "string" } }, "required": ["action"] } }
-    ])
+    ]);
+    match (workspace, mesh) {
+        (Value::Array(mut tools), Value::Array(mesh)) => {
+            tools.extend(mesh);
+            Value::Array(tools)
+        }
+        _ => unreachable!("both tool schema groups are arrays"),
+    }
 }
 
 fn bridge_label(label: &str) -> bool {
     label.starts_with("webapp_")
         || label.starts_with("ronic_webapp_")
         || label.starts_with("harness_")
-        || (label.starts_with("ronic_mini_comp_") && label.ends_with("_chrome"))
+        || label.starts_with(crate::computer_subsystem::BROWSER_LABEL_PREFIX)
         || label.starts_with("ronic_squad_comp_")
 }
 
@@ -1366,6 +1600,10 @@ fn pump(app: AppHandle) {
         tick = tick.wrapping_add(1);
         if tick % 20 == 0 {
             crate::site_window::recover_blank_webapps(&app);
+            // A mini computer window that died or was minimized without a close
+            // event would otherwise keep the browser parented to a screen the
+            // user cannot see — audible, with no video anywhere.
+            crate::computer_subsystem::reconcile_mini_expansion(&app);
         }
         let views = watched_views(&app);
         if views.is_empty() {
@@ -1534,7 +1772,7 @@ fn deliver(app: &AppHandle, label: &str, raw: &str) {
             continue;
         }
         if op == "mcp-url" {
-            let url = crate::tunnel::public_mcp_base();
+            let url = crate::tunnel::status().public_mcp_url;
             let literal = serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".into());
             calls.push_str(&format!("window.__RONIC_DELIVER&&window.__RONIC_DELIVER({id},{literal});"));
             continue;
@@ -1551,14 +1789,6 @@ fn deliver(app: &AppHandle, label: &str, raw: &str) {
     }
     if let Some(view) = app.get_webview(label) {
         let _ = view.eval(calls);
-    }
-}
-
-fn protocol_of(body: &Value) -> &'static str {
-    match body.pointer("/params/protocolVersion").and_then(|value| value.as_str()) {
-        Some("2024-11-05") => "2024-11-05",
-        Some("2025-06-18") => "2025-06-18",
-        _ => "2025-03-26",
     }
 }
 
@@ -1581,7 +1811,7 @@ fn auth_record_id(label: &str) -> Option<String> {
     if let Some(id) = label.strip_prefix("ronic_webapp_").or_else(|| label.strip_prefix("webapp_")) {
         let id = id.trim_end_matches("_web").trim();
         if id.is_empty() { None } else { Some(id.to_string()) }
-    } else if let Some(rest) = label.strip_prefix("ronic_mini_comp_") {
+    } else if let Some(rest) = label.strip_prefix(crate::computer_subsystem::BROWSER_LABEL_PREFIX) {
         let id = rest.strip_suffix("_chrome").unwrap_or(rest).trim();
         if id.is_empty() { None } else { Some(format!("bot-{id}")) }
     } else if let Some(rest) = label.strip_prefix("ronic_squad_comp_") {
@@ -1620,7 +1850,7 @@ pub(crate) fn authorized(token: &str, target: &str, headers: &[(String, String)]
     if let Some(query) = target.split_once('?').map(|(_, query)| query) {
         for pair in query.split('&') {
             if let Some((key, value)) = pair.split_once('=') {
-                if key == "token" && value == token {
+                if key == "token" && secret_eq(value, token) {
                     return true;
                 }
             }
@@ -1633,52 +1863,77 @@ fn bearer(value: &str, token: &str) -> bool {
     let mut parts = value.trim().splitn(2, char::is_whitespace);
     let scheme = parts.next().unwrap_or("");
     let rest = parts.next().unwrap_or("").trim();
-    scheme.eq_ignore_ascii_case("bearer") && rest == token
+    scheme.eq_ignore_ascii_case("bearer") && secret_eq(rest, token)
 }
 
-pub(crate) fn read_request(stream: &mut TcpStream) -> std::io::Result<(String, Vec<(String, String)>, Vec<u8>)> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if buf.len() > 65_536 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "headers too large"));
+const OVERSIZED_BODY: &str = "HTTP request body exceeds the MCP limit";
+
+type HttpRequest = (String, Vec<(String, String)>, Vec<u8>);
+
+pub(crate) fn read_mcp_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    match read_request(stream) {
+        Ok(request) => Some(request),
+        Err(error) => {
+            let status = if error.to_string() == OVERSIZED_BODY { 413 } else { 400 };
+            let _ = write_response(stream, status, "application/json", br#"{"error":"Invalid or oversized HTTP request"}"#);
+            None
         }
-        let read = stream.read(&mut tmp)?;
-        if read == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed"));
-        }
-        buf.extend_from_slice(&tmp[..read]);
-        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
-            break pos;
-        }
-    };
-    let head_bytes = buf[..header_end].to_vec();
-    let head = String::from_utf8_lossy(&head_bytes);
-    let mut lines = head.split("\r\n");
-    let request = lines.next().unwrap_or("").to_string();
+    }
+}
+
+fn http_line(input: &mut impl BufRead, remaining: &mut usize) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    let n = input.take(*remaining as u64).read_until(b'\n', &mut bytes)?;
+    *remaining -= n;
+    let line = bytes.strip_suffix(b"\r\n").ok_or(std::io::ErrorKind::InvalidData)?;
+    Ok(String::from_utf8_lossy(line).into_owned())
+}
+
+pub(crate) fn read_request(stream: &mut TcpStream) -> std::io::Result<HttpRequest> {
+    use std::io::ErrorKind::InvalidData;
+    let mut input = std::io::BufReader::new(stream);
+    let mut budget = 65536;
+    let head = http_line(&mut input, &mut budget)?;
     let mut headers = Vec::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_string(), value.trim().to_string()));
+    let mut length = None;
+    let mut chunked = false;
+    loop {
+        let line = http_line(&mut input, &mut budget)?;
+        if line.is_empty() { break; }
+        let (key, value) = line.split_once(':').ok_or(InvalidData)?;
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("content-length") {
+            if length.is_some() || chunked { return Err(InvalidData.into()); }
+            length = Some(value.parse::<usize>().map_err(|_| InvalidData)?);
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            if length.is_some() || chunked || !value.eq_ignore_ascii_case("chunked") { return Err(InvalidData.into()); }
+            chunked = true;
         }
+        headers.push((key.to_string(), value.to_string()));
     }
-    let length = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-length")).and_then(|(_, value)| value.parse::<usize>().ok()).unwrap_or(0);
-    if length > MAX_BODY {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "body too large"));
-    }
-    let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < length {
-        let read = stream.read(&mut tmp)?;
-        if read == 0 {
-            break;
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            let line = http_line(&mut input, &mut budget)?;
+            let size = usize::from_str_radix(line.split(';').next().unwrap_or(""), 16).map_err(|_| InvalidData)?;
+            if size == 0 {
+                while !http_line(&mut input, &mut budget)?.is_empty() {}
+                break;
+            }
+            if size > MAX_BODY - body.len() { return Err(std::io::Error::new(InvalidData, OVERSIZED_BODY)); }
+            let start = body.len();
+            body.resize(start + size, 0);
+            input.read_exact(&mut body[start..])?;
+            let mut end = [0; 2];
+            input.read_exact(&mut end)?;
+            if &end != b"\r\n" { return Err(InvalidData.into()); }
         }
-        body.extend_from_slice(&tmp[..read]);
-        if body.len() > MAX_BODY {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "body too large"));
-        }
+    } else if let Some(length) = length {
+        if length > MAX_BODY { return Err(std::io::Error::new(InvalidData, OVERSIZED_BODY)); }
+        body.resize(length, 0);
+        input.read_exact(&mut body)?;
     }
-    body.truncate(length);
-    Ok((request, headers, body))
+    Ok((head, headers, body))
 }
 
 pub(crate) fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
@@ -1695,12 +1950,18 @@ pub(crate) fn write_response_extra(stream: &mut TcpStream, status: u16, content_
         302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        410 => "Gone",
+        413 => "Content Too Large",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
         405 => "Method Not Allowed",
         500 => "Internal Server Error",
         _ => "Error",
     };
-    let mut header = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n", body.len());
+    let mut header = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, MCP-Protocol-Version, MCP-Session-Id, Last-Event-ID\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n", body.len());
+    header.push_str("Access-Control-Expose-Headers: WWW-Authenticate, MCP-Protocol-Version, MCP-Session-Id\r\n");
     for (name, value) in extra {
         if name.bytes().any(|byte| byte == b'\r' || byte == b'\n') || value.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
             continue;
@@ -1723,41 +1984,21 @@ fn bridge_home(app: &AppHandle) -> PathBuf {
     app.try_state::<AppState>().map(|state| state.home.clone()).unwrap_or_else(|| user_home().join(".ronicos"))
 }
 
-fn load_token(app: &AppHandle) -> String {
+fn load_token(app: &AppHandle) -> Result<String, String> {
     let home = bridge_home(app);
-    let _ = fs::create_dir_all(&home);
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     let path = home.join("bridge-token");
-    if let Ok(existing) = fs::read_to_string(&path) {
-        let token = existing.trim().to_string();
-        if token.len() == 64 && token.chars().all(|ch| ch.is_ascii_hexdigit()) {
-            return token;
-        }
+    match fs::read_to_string(&path) {
+        Ok(existing) if existing.trim().len() == 64 && existing.trim().bytes().all(|b| b.is_ascii_hexdigit()) =>
+            return Ok(existing.trim().to_string()),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
+        _ => {}
     }
-    let token = random_token();
-    let _ = fs::write(path, &token);
-    token
-}
-
-fn random_token() -> String {
     let mut bytes = [0u8; 32];
-    fill_random(&mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn fill_random(buf: &mut [u8]) {
-    // getrandom is the same CSPRNG the vault uses. The old time+pid LCG
-    // fallback produced predictable tokens for the bridge and tunnel.
-    if getrandom::getrandom(buf).is_err() {
-        fallback_random(buf);
-    }
-}
-
-fn fallback_random(buf: &mut [u8]) {
-    let mut state = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or(1) ^ (std::process::id() as u128) << 32;
-    for byte in buf {
-        state = state.wrapping_mul(0x6a09_e667_f3bc_c909).wrapping_add(0xbb67_ae85_84ca_a73b);
-        *byte = (state >> 56) as u8;
-    }
+    getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
+    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    fs::write(path, &token).map_err(|e| e.to_string())?;
+    Ok(token)
 }
 
 fn set_note(note: String) {
@@ -1775,6 +2016,75 @@ struct ClientFile {
     map_key: &'static str,
 }
 
+pub(crate) fn stdio_entry() -> Result<Value, String> {
+    let command = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(json!({"command":command,"args":["--mcp-stdio"]}))
+}
+
+/// Claude Desktop starts a local command and exchanges one JSON-RPC message per line.
+pub(crate) fn serve_stdio() -> Result<(), Box<dyn std::error::Error>> {
+    let home = crate::util::product_home();
+    let client = reqwest::blocking::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(60)).build()?;
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut input).take(MAX_BODY as u64 + 1).read_until(b'\n', &mut line)? == 0 { return Ok(()); }
+        if line.len() > MAX_BODY { return Err("MCP message exceeds the bridge limit".into()); }
+        let reply = (|| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let state: Value = serde_json::from_slice(&fs::read(home.join("bridge.json"))?)?;
+            let port = u16::try_from(state["port"].as_u64().ok_or("Missing bridge port")?)?;
+            let token = fs::read_to_string(home.join("bridge-token"))?;
+            let response = client.post(format!("http://127.0.0.1:{port}/mcp")).bearer_auth(token.trim())
+                .header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream")
+                .body(line.clone()).send()?;
+            if response.status().as_u16() == 202 { return Ok(Vec::new()); }
+            let message: Value = response.json()?;
+            if message["jsonrpc"] != "2.0" { return Err("Unexpected bridge response".into()); }
+            Ok(serde_json::to_vec(&message)?)
+        })();
+        let bytes = match reply {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let request = serde_json::from_slice::<Value>(&line).unwrap_or(Value::Null);
+                if request.get("id").is_none() && request.get("method").is_some() { continue; }
+                serde_json::to_vec(&rpc_error(request["id"].clone(), -32603, "The local MCP bridge is unavailable. Open Ronic OS and retry."))?
+            }
+        };
+        if !bytes.is_empty() {
+            output.write_all(&bytes)?;
+            output.write_all(b"\n")?;
+            output.flush()?;
+        }
+    }
+}
+
+pub(crate) fn cursor_mcp_config(home: &Path) -> PathBuf {
+    std::env::var_os("CURSOR_CONFIG_DIR").map(PathBuf::from).filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".cursor")).join("mcp.json")
+}
+
+pub(crate) fn copilot_mcp_config(home: &Path) -> PathBuf {
+    std::env::var_os("COPILOT_HOME").map(PathBuf::from).filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".copilot")).join("mcp-config.json")
+}
+
+pub(crate) fn vscode_mcp_configs(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    let root = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData/Roaming"))
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"))
+    };
+    [("VS Code", "Code"), ("VS Code Insiders", "Code - Insiders")].into_iter().filter_map(|(label, folder)| {
+        let dir = root.join(folder).join("User");
+        dir.is_dir().then(|| (label, dir.join("mcp.json")))
+    }).collect()
+}
+
 fn register_clients(port: u16, token: &str) -> (Vec<String>, String) {
     let url = format!("http://127.0.0.1:{port}/mcp");
     let headers = json!({ "Authorization": format!("Bearer {token}") });
@@ -1782,24 +2092,26 @@ fn register_clients(port: u16, token: &str) -> (Vec<String>, String) {
     let gemini = gemini_http_entry(&url, &headers);
     let cursor = json!({ "url": &url, "headers": &headers });
     let home = user_home();
+    let mut problems = Vec::new();
     let mut files = vec![
         ClientFile { label: "Claude Code", path: home.join(".claude.json"), create: true, entry: claude.clone(), map_key: "mcpServers" },
         ClientFile { label: "Gemini CLI", path: home.join(".gemini").join("settings.json"), create: true, entry: gemini, map_key: "mcpServers" },
-        ClientFile { label: "Cursor", path: home.join(".cursor").join("mcp.json"), create: true, entry: cursor, map_key: "mcpServers" },
-        ClientFile { label: "Copilot", path: home.join(".copilot").join("mcp-config.json"), create: true, entry: claude.clone(), map_key: "mcpServers" },
+        ClientFile { label: "Cursor", path: cursor_mcp_config(&home), create: true, entry: cursor, map_key: "mcpServers" },
+        ClientFile { label: "Copilot", path: copilot_mcp_config(&home), create: true, entry: claude.clone(), map_key: "mcpServers" },
     ];
+    files.extend(vscode_mcp_configs(&home).into_iter().map(|(label, path)| ClientFile {
+        label, path, create: true, entry: claude.clone(), map_key: "servers",
+    }));
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        let code = PathBuf::from(&appdata).join("Code").join("User");
-        if code.is_dir() {
-            files.push(ClientFile { label: "VS Code", path: code.join("mcp.json"), create: true, entry: claude.clone(), map_key: "servers" });
-        }
         let desktop = PathBuf::from(appdata).join("Claude");
         if desktop.is_dir() {
-            files.push(ClientFile { label: "Claude Desktop", path: desktop.join("claude_desktop_config.json"), create: true, entry: claude.clone(), map_key: "mcpServers" });
+            match stdio_entry() {
+                Ok(entry) => files.push(ClientFile { label: "Claude Desktop", path: desktop.join("claude_desktop_config.json"), create: true, entry, map_key: "mcpServers" }),
+                Err(error) => problems.push(format!("Claude Desktop: {error}")),
+            }
         }
     }
     let mut clients = Vec::new();
-    let mut problems = Vec::new();
     for file in files {
         match upsert_mcp_map(&file.path, file.map_key, &file.entry, file.create) {
             Ok(_) => clients.push(format!("{} ({})", file.label, file.path.display())),
@@ -1822,6 +2134,7 @@ pub(crate) fn upsert_mcp(path: &Path, entry: &Value, create: bool) -> Result<boo
 /// `mcpServers` is the Claude, Cursor, Copilot, and Gemini key. `servers` is
 /// the key in a VS Code user or workspace `mcp.json`.
 pub(crate) fn upsert_mcp_map(path: &Path, map_key: &str, entry: &Value, create: bool) -> Result<bool, String> {
+    let _write = CONFIG_WRITE.lock().unwrap_or_else(|err| err.into_inner());
     if !create && !path.is_file() {
         return Ok(false);
     }
@@ -1855,16 +2168,17 @@ fn write_json(path: &Path, value: &Value) -> Result<bool, String> {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
-    let tmp = path.with_extension("ronic-tmp");
-    fs::write(&tmp, &bytes).map_err(|error| error.to_string())?;
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(path);
-        if fs::rename(&tmp, path).is_err() {
-            fs::write(path, &bytes).map_err(|error| error.to_string())?;
-            let _ = fs::remove_file(&tmp);
-        }
-    }
+    replace_config(path, &bytes)?;
     Ok(true)
+}
+
+fn replace_config(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut nonce = [0; 8];
+    getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("ronic-{:016x}.tmp", u64::from_le_bytes(nonce)));
+    let result = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result.map_err(|error| format!("Could not replace {}: {error}", path.display()))
 }
 
 /// Write the local MCP server into one Dock desktop client's config.
@@ -1887,26 +2201,19 @@ pub(crate) fn connect_named_client(which: &str) -> Result<String, String> {
     let home = user_home();
     let mut notes = Vec::new();
     match which {
-        "cursor" => notes.push(write_client("Cursor", &home.join(".cursor").join("mcp.json"), &cursor, true)?),
+        "cursor" => notes.push(write_client("Cursor", &cursor_mcp_config(&home), &cursor, true)?),
         "vscode" => {
             let mut wrote = false;
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                let dir = PathBuf::from(appdata).join("Code").join("User");
-                if dir.is_dir() {
-                    match write_client_map("VS Code", &dir.join("mcp.json"), "servers", &claude, true) {
-                        Ok(note) => {
-                            wrote = true;
-                            notes.push(note);
-                        }
-                        Err(error) => notes.push(error),
+            for (label, path) in vscode_mcp_configs(&home) {
+                match write_client_map(label, &path, "servers", &claude, true) {
+                    Ok(note) => {
+                        wrote = true;
+                        notes.push(note);
                     }
-                } else {
-                    notes.push("VS Code's User folder is not on this account, so User/mcp.json was not written.".into());
+                    Err(error) => notes.push(error),
                 }
-            } else {
-                notes.push("APPDATA is not set, so VS Code's User/mcp.json was not written.".into());
             }
-            match write_client_map("Copilot", &home.join(".copilot").join("mcp-config.json"), "mcpServers", &claude, true) {
+            match write_client_map("Copilot", &copilot_mcp_config(&home), "mcpServers", &claude, true) {
                 Ok(note) => {
                     wrote = true;
                     notes.push(note);
@@ -1917,14 +2224,11 @@ pub(crate) fn connect_named_client(which: &str) -> Result<String, String> {
                 return Err(notes.join(" "));
             }
         }
-        "claude-code" => {
-            notes.push(write_client("Claude Code", &home.join(".claude.json"), &claude, true)?);
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                let dir = PathBuf::from(appdata).join("Claude");
-                if dir.is_dir() {
-                    notes.push(write_client("Claude Desktop", &dir.join("claude_desktop_config.json"), &claude, true)?);
-                }
-            }
+        "claude-code" => notes.push(write_client("Claude Code", &home.join(".claude.json"), &claude, true)?),
+        "claude-desktop" => {
+            let dir = std::env::var_os("APPDATA").map(PathBuf::from).map(|p| p.join("Claude")).filter(|p| p.is_dir())
+                .ok_or("Claude Desktop's configuration folder was not found.")?;
+            notes.push(write_client("Claude Desktop", &dir.join("claude_desktop_config.json"), &stdio_entry()?, true)?);
         }
         "gemini-cli" => notes.push(write_client("Gemini CLI", &home.join(".gemini").join("settings.json"), &gemini, true)?),
         _ => return Err(format!("{which} does not take a local MCP config.")),
@@ -2000,6 +2304,7 @@ pub(crate) fn upsert_harness_mcp_json(
     extras: &[(String, Value)],
     create: bool,
 ) -> Result<Vec<String>, String> {
+    let _write = CONFIG_WRITE.lock().unwrap_or_else(|err| err.into_inner());
     if !create && !path.is_file() {
         return Ok(Vec::new());
     }
@@ -2045,6 +2350,7 @@ pub(crate) fn upsert_harness_mcp_json(
 }
 
 pub(crate) fn upsert_codex_mcp_toml(path: &Path, url: &str, token: &str) -> Result<bool, String> {
+    let _write = CONFIG_WRITE.lock().unwrap_or_else(|err| err.into_inner());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -2058,16 +2364,15 @@ pub(crate) fn upsert_codex_mcp_toml(path: &Path, url: &str, token: &str) -> Resu
     let block = format!(
         "{start_marker}\n[mcp_servers.ronic-os]\nurl = \"{url}\"\n\n[mcp_servers.ronic-os.http_headers]\nAuthorization = \"Bearer {token}\"\n{end_marker}\n"
     );
-    let updated = if let (Some(s), Some(e)) = (existing.find(start_marker), existing.find(end_marker)) {
-        if e > s {
-            let after = e + end_marker.len();
-            let tail = existing[after..].trim_start_matches('\r').trim_start_matches('\n');
-            format!("{}{block}{tail}", &existing[..s])
-        } else {
-            format!("{}\n{block}", existing.trim_end())
-        }
+    let updated = if let Some((before, rest)) = existing.split_once(start_marker) {
+        let (_, after) = rest.split_once(end_marker).ok_or("Incomplete Ronic MCP section in Codex config")?;
+        format!("{before}{block}{}", after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n')).unwrap_or(after))
+    } else if existing.contains("# ronicos-mcp-hub") {
+        // Migrate only the exact block written by the previous auto-mesh.
+        let legacy = regex::Regex::new(r#"(?m)^# ronicos-mcp-hub\r?\n\[mcp_servers\.ronic-os\]\r?\nurl = "http://127\.0\.0\.1:[0-9]+/mcp"\r?\n\r?\n\[mcp_servers\.ronic-os\.http_headers\]\r?\nAuthorization = "Bearer [^"\r\n]+"\r?(?:\n|$)"#).unwrap();
+        let old = legacy.find(&existing).ok_or("The existing Ronic MCP section in Codex config was edited. Check its URL and headers.")?;
+        format!("{}{block}{}", &existing[..old.start()], &existing[old.end()..])
     } else if existing.contains("[mcp_servers.ronic-os]") {
-        // Legacy manual or automesh block present — leave user edits alone.
         return Ok(false);
     } else if existing.trim().is_empty() {
         block
@@ -2077,7 +2382,7 @@ pub(crate) fn upsert_codex_mcp_toml(path: &Path, url: &str, token: &str) -> Resu
     if updated == existing {
         return Ok(false);
     }
-    fs::write(path, updated).map_err(|error| error.to_string())?;
+    replace_config(path, updated.as_bytes())?;
     Ok(true)
 }
 
@@ -2203,6 +2508,9 @@ pub(crate) fn sync_harness_capabilities(
             enabled_mcps
                 .iter()
                 .filter_map(|srv| {
+                    if srv.trust != "trusted" {
+                        return None;
+                    }
                     let key = sanitize_mcp_key(&srv.name);
                     if key.is_empty() {
                         return None;
@@ -2233,8 +2541,9 @@ pub(crate) fn sync_harness_capabilities(
                     let dir = PathBuf::from(appdata).join("Claude");
                     if dir.is_dir() {
                         let cp = dir.join("claude_desktop_config.json");
-                        if upsert_harness_mcp_json(&cp, "mcpServers", &claude_entry, &build_extras("claude"), true).is_ok() {
-                            config_targets.push(format!("Claude Desktop ({})", cp.display()));
+                        match stdio_entry().and_then(|entry| upsert_mcp(&cp, &entry, true)) {
+                            Ok(_) => config_targets.push(format!("Claude Desktop ({})", cp.display())),
+                            Err(error) => warnings.push(error),
                         }
                     }
                 }
@@ -2261,7 +2570,7 @@ pub(crate) fn sync_harness_capabilities(
                 register_agy_mcp_async(binary_path, &url, &token);
             }
             "cursor" => {
-                let p = user.join(".cursor").join("mcp.json");
+                let p = cursor_mcp_config(&user);
                 match upsert_harness_mcp_json(&p, "mcpServers", &cursor_entry, &build_extras("cursor"), true) {
                     Ok(list) => {
                         synced_servers = list;
@@ -2271,31 +2580,22 @@ pub(crate) fn sync_harness_capabilities(
                 }
             }
             "vscode" => {
-                if let Some(appdata) = std::env::var_os("APPDATA") {
-                    let dir = PathBuf::from(appdata).join("Code").join("User");
-                    if dir.is_dir() {
-                        let p = dir.join("mcp.json");
-                        match upsert_harness_mcp_json(&p, "servers", &claude_entry, &build_extras("vscode"), true) {
-                            Ok(list) => {
-                                synced_servers = list;
-                                config_targets.push(format!("VS Code ({})", p.display()));
-                            }
-                            Err(e) => warnings.push(e),
+                for (label, path) in vscode_mcp_configs(&user) {
+                    match upsert_harness_mcp_json(&path, "servers", &claude_entry, &build_extras("vscode"), true) {
+                        Ok(list) => {
+                            synced_servers = list;
+                            config_targets.push(format!("{label} ({})", path.display()));
                         }
+                        Err(e) => warnings.push(e),
                     }
                 }
-                let copilot = user.join(".copilot").join("mcp-config.json");
-                if upsert_harness_mcp_json(&copilot, "mcpServers", &claude_entry, &build_extras("claude"), true).is_ok() {
-                    config_targets.push(format!("Copilot ({})", copilot.display()));
-                }
-                if !project_root.trim().is_empty() {
-                    let ws_vscode = PathBuf::from(project_root.trim()).join(".vscode");
-                    if ws_vscode.is_dir() {
-                        let p = ws_vscode.join("mcp.json");
-                        if upsert_harness_mcp_json(&p, "servers", &claude_entry, &build_extras("vscode"), true).is_ok() {
-                            config_targets.push(format!("Workspace .vscode ({})", p.display()));
-                        }
+                let copilot = copilot_mcp_config(&user);
+                match upsert_harness_mcp_json(&copilot, "mcpServers", &claude_entry, &build_extras("claude"), true) {
+                    Ok(list) => {
+                        synced_servers = list;
+                        config_targets.push(format!("Copilot ({})", copilot.display()));
                     }
+                    Err(error) => warnings.push(error),
                 }
             }
             "codex" => {
@@ -2337,7 +2637,7 @@ pub(crate) fn sync_harness_capabilities(
         "skillsCount": enabled_skills.len(),
         "pluginsCount": enabled_plugins.len(),
         "totalPluginsCount": view.plugins.len(),
-        "mcpCount": enabled_mcps.len() + usize::from(bridge_online),
+        "mcpCount": synced_servers.len(),
         "memoryCount": memories,
         "warnings": warnings,
         "syncedAt": now_ms(),
@@ -2367,18 +2667,21 @@ pub(crate) fn build_coding_dispatch_prompt(
     attached_files: &[String],
     selected_skills: &[String],
     fast_mode: bool,
+    context_file: &str,
+    bridge_configured: bool,
 ) -> String {
     let profile = active_profile(conn);
     let view = capabilities::view(conn, home, &profile).ok();
     let bridge = status();
-    let context_file = home.join("coding-context.md");
     let mut parts: Vec<String> = Vec::new();
 
     if fast_mode {
-        let mcp_hint = if bridge.port != 0 && !bridge.endpoint.is_empty() {
+        let mcp_hint = if bridge_configured && bridge.port != 0 && !bridge.endpoint.is_empty() {
             format!("Ronic OS MCP `ronic-os` is active at {} (list_skills/load_skill/list_plugins/list_mcp/search_memory).", bridge.endpoint)
+        } else if !context_file.is_empty() {
+            format!("Ronic OS context: {context_file}.")
         } else {
-            format!("Ronic OS context: {}.", context_file.display())
+            String::new()
         };
         parts.push(format!("[Ronic OS | Project: {}] {mcp_hint}", project_root.trim()));
         if let Some(view) = &view {
@@ -2408,21 +2711,22 @@ pub(crate) fn build_coding_dispatch_prompt(
         if !history_summary.trim().is_empty() {
             parts.push(format!("Prior context:\n{}", clip(history_summary.trim(), 500)));
         }
-        parts.push(user_prompt.trim().to_string());
-        return clip(&parts.join("\n\n"), 3600);
+        return format!("{}\n\n{}", clip(&parts.join("\n\n"), 3600), user_prompt.trim());
     }
 
     parts.push("[Ronic OS Workspace Bridge — Active]".into());
     if !project_root.trim().is_empty() {
         parts.push(format!("Project root: {}", project_root.trim()));
     }
-    if bridge.port != 0 && !bridge.endpoint.is_empty() {
+    if bridge_configured && bridge.port != 0 && !bridge.endpoint.is_empty() {
         parts.push(format!(
             "Local MCP server `ronic-os` is online at {} (tools: list_skills, load_skill, load_skill_file, list_plugins, list_mcp, list_memory, search_memory, save_memory, curate_memory, list_files, read_file, workspace_manifest, ronic_search_capabilities).",
             bridge.endpoint
         ));
     }
-    parts.push(format!("Full workspace context file: {}", context_file.display()));
+    if !context_file.is_empty() {
+        parts.push(format!("Full workspace context file: {context_file}"));
+    }
 
     if let Some(view) = view {
         let skills: Vec<_> = view
@@ -2474,8 +2778,7 @@ pub(crate) fn build_coding_dispatch_prompt(
     if !history_summary.trim().is_empty() {
         parts.push(format!("Recent session context:\n{}", clip(history_summary.trim(), 1200)));
     }
-    parts.push(format!("User task:\n{}", user_prompt.trim()));
-    clip(&parts.join("\n\n"), 7500)
+    format!("{}\n\nUser task:\n{}", clip(&parts.join("\n\n"), 7500), user_prompt.trim())
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -2491,6 +2794,133 @@ fn clip(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_routes_ronic_os_messages_and_followups_to_the_assistant() {
+        let _serial = crate::agent::PEER_MODEL_TEST.lock().unwrap_or_else(|err| err.into_inner());
+        let model = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", model.local_addr().unwrap());
+        let conn = Connection::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        db::ensure_default_profile(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO provider_accounts (id, name, provider_type, binary_or_endpoint, created_at)
+             VALUES ('test_ollama', 'Test Ollama', 'local_ollama', ?1, 0)",
+            params![endpoint],
+        ).unwrap();
+        crate::agent::claim_bot_model_for(&conn, "bot_default", "test_ollama", "test-model");
+        let state = AppState {
+            conn: Mutex::new(conn),
+            home: PathBuf::new(),
+            heartbeat: Default::default(),
+            proxy_port: Default::default(),
+            ipc: Default::default(),
+            unlocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            secrets: Default::default(),
+            vault_key: Default::default(),
+            app_handle: Default::default(),
+        };
+        let model_server = std::thread::spawn(move || {
+            let first_turn = json!({ "role": "user", "content": "hi" });
+            let first_reply = json!({ "role": "assistant", "content": "Hi from Ronic OS!" });
+            let follow_up = json!({ "role": "user", "content": "What did I just say?" });
+            for (expected, reply) in [
+                (vec![&first_turn], "Hi from Ronic OS!"),
+                (vec![&first_turn, &first_reply, &follow_up], "You said hi."),
+            ] {
+                let (mut stream, _) = model.accept().unwrap();
+                let (head, _, body) = read_request(&mut stream).unwrap();
+                assert!(head.starts_with("POST /api/chat "));
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["model"], "test-model");
+                assert!(request.get("tools").is_none());
+                let messages = request["messages"].as_array().unwrap();
+                assert!(messages[0]["content"].as_str().unwrap().contains("Ronic OS assistant"));
+                assert_eq!(messages[1..].iter().collect::<Vec<_>>(), expected);
+                let body = json!({"message":{"role":"assistant","content":reply},"done":true});
+                write_response(&mut stream, 200, "application/json", body.to_string().as_bytes()).unwrap();
+            }
+        });
+        let send = |arguments: Value| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"ronic_ask_peer_app","arguments":arguments
+            }});
+            let (status, bytes) = mcp_response(&[], request.to_string().as_bytes(), |name, args| {
+                Ok(workspace_tool_response(&state, &crate::peer_tasks::Caller::local(), name, args))
+            });
+            assert_eq!(status, 200);
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        };
+        let greeting = send(json!({"target":"Ronic OS","task":"hi","history":[]}));
+        assert_eq!(greeting["isError"], false, "{greeting}");
+        let reply: Value = serde_json::from_str(greeting["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reply, json!({"target":"ronic-os","executed":true,"reply":"Hi from Ronic OS!"}));
+        let follow_up = send(json!({"target":"ronic-os","task":"What did I just say?","history":[
+            {"role":"user","content":"hi"},{"role":"assistant","content":reply["reply"]}
+        ]}));
+        assert_eq!(follow_up["isError"], false, "{follow_up}");
+        let reply: Value = serde_json::from_str(follow_up["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reply["reply"], "You said hi.");
+        model_server.join().unwrap();
+
+        let invalid = send(json!({"target":"ronic-os","task":"hi","history":[{"role":"system","content":"ignored"}]}));
+        assert_eq!(invalid["isError"], true);
+        assert!(invalid["content"][0]["text"].as_str().unwrap().contains("History messages"));
+        state.unlocked.store(false, std::sync::atomic::Ordering::SeqCst);
+        let locked = send(json!({"target":"ronic-os","task":"hi","history":[]}));
+        assert_eq!(locked["isError"], true);
+        assert!(locked["content"][0]["text"].as_str().unwrap().contains("Unlock the vault"));
+    }
+
+    #[test]
+    fn mcp_reports_wire_errors_and_accepts_notifications() {
+        let message = |data: &[u8], headers: &[(String,String)]| {
+            let (status, bytes) = mcp_response(headers, data, |_,_| panic!("unexpected call"));
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        };
+        let invalid = message(b"{", &[]);
+        assert_eq!((invalid.0, invalid.1["error"]["code"].as_i64()), (400, Some(-32700)));
+        assert_eq!(message(b"{}", &[]).1["error"]["code"], -32600);
+        assert_eq!(message(br#"{"jsonrpc":"2.0","method":"unknown","id":1}"#, &[]).1["error"]["code"], -32601);
+        assert_eq!(message(br#"{"jsonrpc":"2.0","method":"tools/call","id":1}"#, &[]).1["error"]["code"], -32602);
+        assert_eq!(message(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, &[]), (202,Value::Null));
+        assert_eq!(message(br#"{"jsonrpc":"2.0","result":{},"id":1}"#, &[]), (202,Value::Null));
+        let ping = br#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+        assert_eq!(message(ping, &[("MCP-Protocol-Version".into(),"unsupported".into())]).0,400);
+        assert!(!mcp_origin_allowed(&[("Origin".into(),"https://unrelated.example".into())], "http://127.0.0.1:9000"));
+        let callback = "https://console.example/oauth/callback";
+        assert!(browser_mcp_origin("https://console.example", callback));
+        assert!(!browser_mcp_origin("https://console.example.attacker.test", callback));
+    }
+
+    #[test]
+    fn http_reads_chunked_requests_and_rejects_incomplete_bodies() {
+        let read = |packet: &[u8]| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.write_all(packet).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            read_request(&mut listener.accept().unwrap().0)
+        };
+        let (_, _, body) = read(b"POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n").unwrap();
+        assert_eq!(body,b"abcde");
+        assert!(read(b"POST /mcp HTTP/1.1\r\nContent-Length: 10\r\n\r\nx").is_err());
+        assert!(read(b"POST /mcp HTTP/1.1\r\nContent-Length: 1000001\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn managed_legacy_codex_block_updates_without_duplicate_tables() {
+        let path = std::env::temp_dir().join(format!("ronic-codex-old-{}.toml", std::process::id()));
+        fs::write(&path, "model = \"existing\"\r\n# ronicos-mcp-hub\r\n[mcp_servers.ronic-os]\r\nurl = \"http://127.0.0.1:1000/mcp\"\r\n\r\n[mcp_servers.ronic-os.http_headers]\r\nAuthorization = \"Bearer previous\"\r\n[other]\r\na = 1\r\n").unwrap();
+        assert!(upsert_codex_mcp_toml(&path,"http://127.0.0.1:47331/mcp","new").unwrap());
+        assert!(!upsert_codex_mcp_toml(&path,"http://127.0.0.1:47331/mcp","new").unwrap());
+        let config = fs::read_to_string(&path).unwrap();
+        assert_eq!(config.matches("[mcp_servers.ronic-os]").count(),1);
+        assert!(config.contains("[other]\r\na = 1") && config.contains("Bearer new") && !config.contains("previous"));
+        assert_eq!(stdio_entry().unwrap()["args"][0],"--mcp-stdio");
+        fs::remove_file(path).unwrap();
+    }
+
 
     #[test]
     fn unknown_tool_is_rejected_by_name() {
@@ -2632,7 +3062,14 @@ mod tests {
     #[test]
     fn bot_browser_labels_record_a_login() {
         assert_eq!(auth_record_id("webapp_slack").as_deref(), Some("slack"));
-        assert_eq!(auth_record_id("ronic_mini_comp_bot_spidy_chrome").as_deref(), Some("bot-bot_spidy"));
+        // The browser child's label lives outside the mini-shell capability
+        // glob on purpose; the bridge must still recognize it as a bot browser.
+        assert_eq!(
+            auth_record_id(&crate::computer_subsystem::chrome_label("bot_spidy").unwrap()).as_deref(),
+            Some("bot-bot_spidy")
+        );
+        assert!(bridge_label(&crate::computer_subsystem::chrome_label("bot_spidy").unwrap()), "the bot browser stays watched");
+        assert!(!bridge_label("main"));
         assert_eq!(auth_record_id("ronic_squad_comp_bot_spidy").as_deref(), Some("squad-bot_spidy"));
         assert!(auth_record_id("main").is_none());
     }
@@ -2787,6 +3224,50 @@ mod tests {
 
         assert!(is_agy_binary(r"C:\Users\haris\.gemini\bin\agy.exe"));
         assert!(!is_agy_binary(r"C:\Users\haris\AppData\Roaming\npm\gemini.cmd"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_memory_tools_respect_calling_bot_scope_and_read_forget_graph() {
+        let dir = std::env::temp_dir().join(format!("ronic-bot-mem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conn = db::open(&dir.join("state.db")).unwrap();
+        db::migrate(&conn).unwrap();
+        db::kv_set(&conn, "active_profile", "bot_active").unwrap();
+
+        // Background bot_a saves a private note even while UI active_profile is bot_active
+        let saved = run_chat_tool_for_bot(
+            &conn,
+            "bot_a",
+            "save_memory",
+            &json!({ "title": "Deploy Secret Plan", "content": "Deploy API on port 9091 using [[PgBouncer]]." }),
+            &[],
+        )
+        .unwrap();
+        assert!(saved.contains("Saved") || saved.contains("saved"), "{saved}");
+
+        // bot_a can search, read full content, and inspect graph
+        let hit_a = run_chat_tool_for_bot(&conn, "bot_a", "search_memory", &json!({ "query": "Deploy API 9091" }), &[]).unwrap();
+        assert!(hit_a.contains("Deploy Secret Plan"), "{hit_a}");
+        let full_a = run_chat_tool_for_bot(&conn, "bot_a", "read_memory", &json!({ "title": "Deploy Secret Plan" }), &[]).unwrap();
+        assert!(full_a.contains("port 9091"), "{full_a}");
+        let graph_a = run_chat_tool_for_bot(&conn, "bot_a", "read_memory_graph", &json!({ "entity": "PgBouncer" }), &[]).unwrap();
+        assert!(graph_a.contains("Deploy Secret Plan"), "{graph_a}");
+
+        // bot_b cannot see, read, or forget bot_a's scoped note
+        let hit_b = run_chat_tool_for_bot(&conn, "bot_b", "search_memory", &json!({ "query": "Deploy API 9091" }), &[]).unwrap();
+        assert!(hit_b.contains("No memory matches"), "{hit_b}");
+        assert!(run_chat_tool_for_bot(&conn, "bot_b", "read_memory", &json!({ "title": "Deploy Secret Plan" }), &[]).is_err());
+        assert!(run_chat_tool_for_bot(&conn, "bot_b", "forget_memory", &json!({ "title": "Deploy Secret Plan" }), &[]).is_err());
+
+        // bot_a forgets its own note; search stops returning it
+        let forgot = run_chat_tool_for_bot(&conn, "bot_a", "forget_memory", &json!({ "title": "Deploy Secret Plan" }), &[]).unwrap();
+        assert!(forgot.contains("Forgot memory"), "{forgot}");
+        let after = run_chat_tool_for_bot(&conn, "bot_a", "search_memory", &json!({ "query": "Deploy API 9091" }), &[]).unwrap();
+        assert!(after.contains("No memory matches"), "{after}");
+
+        drop(conn);
         let _ = fs::remove_dir_all(&dir);
     }
 }

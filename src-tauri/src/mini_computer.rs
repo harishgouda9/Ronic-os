@@ -5,7 +5,7 @@
 
 use crate::computer_subsystem::{
     apply_chrome_visibility, broadcast_shell, chrome_label, ensure_chrome, mini_label, open_chrome_tab, reposition_chrome,
-    shell_state, sync_instance_summary, sync_window_title, update_shell_state,
+    shell_state, stop_chrome_if_idle, sync_instance_summary, sync_window_title, update_shell_state,
 };
 use crate::error::{err, Result};
 use base64::Engine as _;
@@ -105,9 +105,14 @@ pub async fn mini_shell_layout(webview: Webview<tauri::Wry>, app: AppHandle, x: 
     }
     let host_visible = host_visible.unwrap_or(!embedded) && w > 1.0 && h > 1.0;
     update_shell_state(&bot_id, |s| {
-        s.content = [x.max(0.0), y.max(0.0), w, h];
+        // Each host owns its own hole: the dock's rect lives in `content`, the
+        // expanded window's in `expanded_content`. They are not interchangeable
+        // — applying the wrong one paints the page over the wrong window.
         if embedded {
+            s.content = [x.max(0.0), y.max(0.0), w, h];
             s.embedded_host_visible = host_visible;
+        } else {
+            s.expanded_content = [x.max(0.0), y.max(0.0), w, h];
         }
         if let Some(dpr) = dpr {
             if dpr.is_finite() && dpr > 0.0 {
@@ -115,6 +120,25 @@ pub async fn mini_shell_layout(webview: Webview<tauri::Wry>, app: AppHandle, x: 
             }
         }
     });
+    // After a restart the tab strip is restored but the webview is not.
+    // Create it the first time the user is actually looking at Chrome.
+    if host_visible {
+        let shell = shell_state(&bot_id);
+        if shell.app == "chrome" && shell.chrome_visible {
+            if let Ok(label) = chrome_label(&bot_id) {
+                if app.get_webview(&label).is_none() {
+                    if let Some(tab) = shell.tabs.iter().find(|tab| tab.id == shell.active_tab) {
+                        if let Ok(url) = url::Url::parse(&tab.url) {
+                            let home = crate::util::product_home();
+                            if let Err(error) = ensure_chrome(&app, &home, &bot_id, Some(url)) {
+                                eprintln!("mini chrome did not restore: {error}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     apply_chrome_visibility(&app, &bot_id);
     Ok(())
     })
@@ -182,16 +206,7 @@ pub async fn mini_close_tab(webview: Webview<tauri::Wry>, app: AppHandle, state:
                 let target = url::Url::parse(&active.url).map_err(|e| err(e.to_string()))?;
                 ensure_chrome(&app, &home, &bot_id, Some(target))?;
             }
-            None => {
-                ensure_chrome(&app, &home, &bot_id, None)?;
-                update_shell_state(&bot_id, |s| {
-                    s.chrome_visible = false;
-                    if s.app == "chrome" {
-                        s.app = "desktop".into();
-                    }
-                });
-                apply_chrome_visibility(&app, &bot_id);
-            }
+            None => stop_chrome_if_idle(&app, &bot_id),
         }
         sync_instance_summary(&app, &bot_id);
         sync_window_title(&app, &bot_id);
@@ -436,33 +451,10 @@ pub fn mini_fs_read(webview: Webview<tauri::Wry>, state: tauri::State<'_, crate:
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     let cap = max_bytes.unwrap_or(262_144).min(8 * 1024 * 1024);
-    // Media tools (mediabunny) read the whole file — they pass want_body and
-    // a 96 MB cap; the explorer preview never loads media bodies.
+    // A whole video as base64 is a multi-hundred-MB JSON string. Media uses
+    // mini_fs_bytes, which returns the file once as raw IPC bytes.
     if want_body == Some(true) {
-        if meta.len() > 96 * 1024 * 1024 {
-            return Err(err("file is over the 96 MB mini-computer tool limit"));
-        }
-        let bytes = std::fs::read(&file).map_err(|e| err(e.to_string()))?;
-        let mime = if ["mp4", "mov", "m4a", "aac"].contains(&ext.as_str()) {
-            "video/mp4"
-        } else if ext == "webm" {
-            "video/webm"
-        } else if ext == "mkv" {
-            "video/x-matroska"
-        } else if IMAGE_EXTS.contains(&ext.as_str()) {
-            "image/*"
-        } else {
-            "application/octet-stream"
-        };
-        return Ok(MiniFsRead {
-            name,
-            kind: "media".into(),
-            mime: mime.into(),
-            size: meta.len(),
-            truncated: false,
-            text: None,
-            base64: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
-        });
+        return Err(err("open media with mini_fs_bytes — it is not sent as base64"));
     }
     if IMAGE_EXTS.contains(&ext.as_str()) {
         let size = meta.len();
@@ -538,6 +530,38 @@ pub fn mini_fs_read(webview: Webview<tauri::Wry>, state: tauri::State<'_, crate:
     })
 }
 
+/// Raw file bytes for media preview and mediabunny. One binary IPC body, not a
+/// base64 JSON string. Same 96 MB cap, same workspace jail as `mini_fs_read`.
+#[tauri::command]
+pub fn mini_fs_bytes(webview: Webview<tauri::Wry>, state: tauri::State<'_, crate::AppState>, root: String, path: String, bot_id: Option<String>) -> Result<tauri::ipc::Response> {
+    let bot_id = resolve_bot(&webview, &bot_id)?;
+    let (base, _) = resolve_root(&state.home, &bot_id, &root)?;
+    let file = confined(&base, &path)?;
+    let meta = std::fs::metadata(&file).map_err(|e| err(e.to_string()))?;
+    if meta.is_dir() {
+        return Err(err("that is a folder"));
+    }
+    if meta.len() > 96 * 1024 * 1024 {
+        return Err(err("file is over the 96 MB mini-computer tool limit"));
+    }
+    let bytes = std::fs::read(&file).map_err(|e| err(e.to_string()))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Text writes from the shell are capped: an uncapped string would ride IPC at
+/// full size. The bytes path carries media and keeps its own 96 MB limit.
+pub const MINI_FS_TEXT_WRITE_CAP: u64 = 16 * 1024 * 1024;
+
+fn ensure_write_cap(len: usize) -> Result<()> {
+    if len as u64 > MINI_FS_TEXT_WRITE_CAP {
+        return Err(err(format!(
+            "file is over the {} MB mini-computer save limit",
+            MINI_FS_TEXT_WRITE_CAP / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 fn write_inner(state: &crate::AppState, webview: &Webview<tauri::Wry>, root: &str, path: &str, bytes: Vec<u8>, bot_id: Option<String>) -> Result<String> {
     let bot_id = resolve_bot(webview, &bot_id)?;
     let (base, _) = resolve_root(&state.home, &bot_id, root)?;
@@ -551,6 +575,7 @@ fn write_inner(state: &crate::AppState, webview: &Webview<tauri::Wry>, root: &st
 
 #[tauri::command]
 pub fn mini_fs_write(webview: Webview<tauri::Wry>, state: tauri::State<'_, crate::AppState>, root: String, path: String, body: String, bot_id: Option<String>) -> Result<String> {
+    ensure_write_cap(body.len())?;
     write_inner(&state, &webview, &root, &path, body.into_bytes(), bot_id)
 }
 
@@ -574,12 +599,33 @@ pub fn mini_fs_mkdir(webview: Webview<tauri::Wry>, state: tauri::State<'_, crate
     Ok(dir.to_string_lossy().to_string())
 }
 
+/// True when a rename would overwrite a live target. A same-path no-op is fine,
+/// and so is a pure case rename — NTFS keeps one entry for both spellings.
+fn rename_would_clobber(source: &std::path::Path, target: &std::path::Path) -> bool {
+    if source == target {
+        return false;
+    }
+    let case_only = source.parent() == target.parent()
+        && source
+            .file_name()
+            .zip(target.file_name())
+            .is_some_and(|(from, to)| from.to_string_lossy().eq_ignore_ascii_case(&to.to_string_lossy()));
+    if case_only {
+        return false;
+    }
+    target.exists()
+}
+
 #[tauri::command]
 pub fn mini_fs_rename(webview: Webview<tauri::Wry>, state: tauri::State<'_, crate::AppState>, root: String, from: String, to: String, bot_id: Option<String>) -> Result<String> {
     let bot_id = resolve_bot(&webview, &bot_id)?;
     let (base, _) = resolve_root(&state.home, &bot_id, &root)?;
     let source = confined(&base, &from)?;
     let target = confined(&base, &to)?;
+    // A rename onto a live name would silently destroy that file's contents.
+    if rename_would_clobber(&source, &target) {
+        return Err(err("a file or folder with that name already exists"));
+    }
     std::fs::rename(&source, &target).map_err(|e| err(e.to_string()))?;
     Ok(target.to_string_lossy().to_string())
 }
@@ -607,4 +653,62 @@ pub fn mini_fs_delete(webview: Webview<tauri::Wry>, state: tauri::State<'_, crat
 pub fn mini_memory_dir(home: &std::path::Path, bot_id: &str) -> Result<std::path::PathBuf> {
     let id = crate::util::safe_id_component(bot_id)?;
     Ok(home.join("bots").join(id).join("library"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let unique = format!("ronic-mini-test-{tag}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(unique);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn text_writes_are_capped_but_ordinary_files_pass() {
+        assert!(ensure_write_cap(0).is_ok());
+        assert!(ensure_write_cap(MINI_FS_TEXT_WRITE_CAP as usize).is_ok());
+        let over = (MINI_FS_TEXT_WRITE_CAP + 1) as usize;
+        let message = ensure_write_cap(over).unwrap_err().0;
+        assert!(message.contains("16 MB"), "{message}");
+    }
+
+    #[test]
+    fn confined_paths_stay_inside_the_bot_root() {
+        let root = std::path::Path::new("/home/bots/dots/workspace");
+        assert_eq!(confined(root, "src/main.rs").unwrap(), root.join("src/main.rs"));
+        assert_eq!(confined(root, "").unwrap(), root);
+        assert_eq!(confined(root, "./a//b/").unwrap(), root.join("a/b"));
+        for escape in ["../evil", "a/../../b", "..", "C:/Windows/x", "\\..\\evil", "a\\..\\b"] {
+            assert!(confined(root, escape).is_err(), "{escape} must not escape");
+        }
+    }
+
+    #[test]
+    fn rename_refuses_to_clobber_a_live_target() {
+        let dir = temp_dir("rename");
+        let source = dir.join("from.md");
+        let taken = dir.join("to.md");
+        std::fs::write(&source, b"a").unwrap();
+        std::fs::write(&taken, b"b").unwrap();
+        assert!(rename_would_clobber(&source, &taken));
+        assert!(!rename_would_clobber(&source, &source));
+        assert!(!rename_would_clobber(&source, &dir.join("free.md")));
+        // A pure case rename is one NTFS entry, not an overwrite.
+        assert!(!rename_would_clobber(&source, &source.with_file_name("FROM.md")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_webview_label_stays_outside_the_shell_capability_glob() {
+        // mini-shell.json grants `ronic_mini_comp_*`; the browser child renders
+        // remote pages and must not inherit those permissions.
+        let label = crate::computer_subsystem::chrome_label("dots").unwrap();
+        assert!(label.starts_with(crate::computer_subsystem::BROWSER_LABEL_PREFIX), "{label}");
+        assert!(!label.starts_with("ronic_mini_comp_"), "{label}");
+        assert!(label.ends_with("_chrome"), "{label}");
+        assert!(crate::computer_subsystem::chrome_label("../evil").is_err());
+    }
 }

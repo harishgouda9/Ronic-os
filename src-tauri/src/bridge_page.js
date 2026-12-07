@@ -263,8 +263,8 @@
     } else {
       el.className = "ronic-mcp-not-connected";
       el.style.cssText = "position:fixed;right:14px;bottom:14px;z-index:2147483646;display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:9999px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;font-weight:600;line-height:1.4;background:rgba(24,18,12,0.94);color:#fef3c7;border:1px solid rgba(245,158,11,0.55);box-shadow:0 4px 16px rgba(0,0,0,0.36);cursor:pointer;user-select:none;transition:all 0.2s ease;";
-      el.title = "Ronic OS MCP Bridge Waiting. Log in to this app to link workspace memory, skills, and tools.";
-      el.innerHTML = '<span style="display:inline-block;width:8px;height:8px;border-radius:99px;background:#f59e0b;box-shadow:0 0 8px #f59e0b;"></span><span>MCP: Sign in to Connect</span>';
+      el.title = "Sign in to use this site in the Dock. Connect workspace tools through the app’s MCP settings.";
+      el.innerHTML = '<span style="display:inline-block;width:8px;height:8px;border-radius:99px;background:#f59e0b;box-shadow:0 0 8px #f59e0b;"></span><span>Site sign-in</span>';
     }
 
     if (lastKnownAuthed !== authed) {
@@ -283,7 +283,7 @@
   }
 
   function showFillBadge() {
-    updateBadge(true);
+    updateBadge(signedIn());
     var el = document.getElementById("ronic-bridge-badge");
     if (!el) return;
     el.title = "Fill the Ronic OS name, description, and server URL.";
@@ -315,7 +315,15 @@
       updateBadge(true, '<span style="display:inline-block;width:8px;height:8px;border-radius:99px;background:#10b981;"></span><span>Message left as typed</span>');
       setTimeout(function () { updateBadge(true); }, 1800);
     } else {
-      showAuthPopup();
+      // The sign-in prompt only makes sense on a chat or channel page. On a
+      // provider console (e.g. the Google OAuth Playground) it is a false
+      // positive, so never open the misleading "Site sign-in" modal.
+      if (chatHost() || channelPage()) {
+        showAuthPopup();
+      } else {
+        updateBadge(false, '<span style="display:inline-block;width:8px;height:8px;border-radius:99px;background:#f59e0b;"></span><span>Site sign-in unavailable</span>');
+        setTimeout(function () { updateBadge(signedIn()); }, 2200);
+      }
     }
   }
 
@@ -330,12 +338,12 @@
     modal.style.cssText = "position:fixed;right:14px;bottom:54px;z-index:2147483647;width:320px;background:#18181b;color:#f4f4f5;border:1px solid #3f3f46;border-radius:12px;padding:16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;box-shadow:0 16px 36px rgba(0,0,0,0.6);line-height:1.4;";
     var hostName = location.hostname || "this app";
     modal.innerHTML = '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">' +
-      '<strong style="font-size:13px;display:flex;align-items:center;gap:6px;"><span style="display:inline-block;width:8px;height:8px;border-radius:99px;background:#f59e0b;"></span>MCP Bridge Authentication</strong>' +
+      '<strong style="font-size:13px;display:flex;align-items:center;gap:6px;"><span style="display:inline-block;width:8px;height:8px;border-radius:99px;background:#f59e0b;"></span>Site sign-in</strong>' +
       '<button id="ronic-auth-close" style="background:none;border:none;color:#a1a1aa;cursor:pointer;font-size:16px;padding:0;line-height:1;">×</button>' +
       '</div>' +
-      '<p style="margin:0 0 10px;color:#d4d4d8;">Sign in to your account on <strong>' + hostName + '</strong>. Ronic OS will automatically verify your login and connect the MCP Bridge to share workspace skills and memory.</p>' +
+      '<p style="margin:0 0 10px;color:#d4d4d8;">Sign in to your account on <strong>' + hostName + '</strong>. To connect workspace tools, add the MCP URL from the Dock in the app’s connector settings.</p>' +
       '<div style="display:flex;gap:8px;margin-top:12px;">' +
-      '<button id="ronic-auth-check" style="flex:1;background:#2563eb;color:#ffffff;border:none;border-radius:6px;padding:7px 12px;font-size:11.5px;font-weight:600;cursor:pointer;">Check Connection Now</button>' +
+      '<button id="ronic-auth-check" style="flex:1;background:#2563eb;color:#ffffff;border:none;border-radius:6px;padding:7px 12px;font-size:11.5px;font-weight:600;cursor:pointer;">Check site sign-in</button>' +
       '<button id="ronic-auth-dismiss" style="background:#27272a;color:#a1a1aa;border:1px solid #3f3f46;border-radius:6px;padding:7px 12px;font-size:11.5px;cursor:pointer;">Dismiss</button>' +
       '</div>';
     var parent = document.documentElement || document.body;
@@ -356,7 +364,7 @@
           btn.style.background = "#d97706";
           setTimeout(function () {
             if (btn) {
-              btn.textContent = "Check Connection Now";
+              btn.textContent = "Check site sign-in";
               btn.style.background = "#2563eb";
             }
           }, 2000);
@@ -441,9 +449,8 @@
     var top = true;
     try { top = window.top === window; } catch (e) { top = true; }
     if (!top) return;
-    var autoPromptShown = false;
     function pill() {
-      if (deadPage() || authHost(location.hostname || "")) {
+      if (deadPage() || authHost(location.hostname || "") || /^\/(authorize|oauth\/pending|register|token|mcp)\/?$/.test(location.pathname || "")) {
         var existing = document.getElementById("ronic-bridge-badge");
         if (existing) existing.remove();
         var modal = document.getElementById("ronic-bridge-auth-modal");
@@ -465,14 +472,7 @@
         try { armHooks(); } catch (e) {}
       }
       updateBadge(authed);
-      if (!authed && !autoPromptShown) {
-        autoPromptShown = true;
-        setTimeout(function () {
-          if (!signedIn()) {
-            showAuthPopup();
-          }
-        }, 1200);
-      } else if (authed) {
+      if (authed) {
         var modal = document.getElementById("ronic-bridge-auth-modal");
         if (modal) {
           modal.innerHTML = '<div style="padding:10px 0;text-align:center;"><strong style="color:#10b981;font-size:13px;">✓ Signed in</strong><p style="margin:6px 0 0;color:#a1a1aa;font-size:11.5px;">This chat can use the workspace pack. A custom MCP connector is separate.</p></div>';
@@ -566,11 +566,11 @@
   function connectorDialog() {
     var dialogs = document.querySelectorAll("[role='dialog'], [aria-modal='true']");
     for (var i = 0; i < dialogs.length; i++) {
-      if (/add custom (mcp|connector)|custom mcp server/i.test(String(dialogs[i].innerText || "").slice(0, 2500))) return dialogs[i];
+      if (/connect to an? mcp server|add custom (mcp|connector)|custom mcp server/i.test(String(dialogs[i].innerText || "").slice(0, 2500))) return dialogs[i];
     }
     var heads = document.querySelectorAll("h1, h2, h3, [role='heading']");
     for (var j = 0; j < heads.length; j++) {
-      if (!/add custom (mcp|connector)/i.test(String(heads[j].innerText || "").trim())) continue;
+      if (!/connect to an? mcp server|add custom (mcp|connector)/i.test(String(heads[j].innerText || "").trim())) continue;
       var node = heads[j];
       for (var depth = 0; node && depth < 8; depth++, node = node.parentElement) {
         if (!node.querySelector || !node.querySelector("input, textarea")) continue;
@@ -630,9 +630,9 @@
     return null;
   }
 
-  function staleConnectorUrl(value) {
-    if (!value || value.indexOf("example.com") !== -1) return true;
-    return /\.trycloudflare\.com\/mcp/i.test(value);
+  function canFillUrl(el) {
+    var current = String(el.value || "").trim();
+    return !current || current === el.getAttribute("data-ronic-url") || /^https:\/\/(?:www\.)?ronicos\.com\/mcp\/?$/i.test(current);
   }
 
   function writeConnector(el, next) {
@@ -657,7 +657,7 @@
         writeConnector(descEl, "Ronic OS on this computer. Skills, plugins, memory, and workspace files.");
       }
     }
-    if (!urlEl || !staleConnectorUrl(String(urlEl.value || "").trim())) return;
+    if (!urlEl || !canFillUrl(urlEl)) return;
     if (window.__RONIC_URL_WAIT) return;
     window.__RONIC_URL_WAIT = true;
     bridgeCall("mcp-url", "", 2500).then(function (url) {
@@ -665,8 +665,9 @@
       url = String(url || "").trim();
       if (!/^https:\/\/[a-z0-9.-]+(?::\d+)?\/mcp$/i.test(url)) return;
       var latest = String(urlEl.value || "").trim();
-      if (latest === url || !staleConnectorUrl(latest)) return;
+      if (latest === url || !urlEl.isConnected || !canFillUrl(urlEl)) return;
       writeConnector(urlEl, url);
+      urlEl.setAttribute("data-ronic-url", url);
     });
   }
 

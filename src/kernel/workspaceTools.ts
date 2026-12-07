@@ -1,5 +1,6 @@
 import type { SkillProposal } from "../types";
 import { sanitizeSlug } from "./skillIndex";
+import { replyContractPrompt } from "./replyContract";
 
 export type MemoryRow = { id: string; title: string; content: string; relations?: { relation: string; target: string }[] };
 
@@ -26,8 +27,8 @@ export type ToolBag = {
   delta: string;
 };
 
-const TOOLS = new Set(["list_memory", "search_memory", "save_memory", "curate_memory", "update_memory_graph", "list_skills", "list_providers", "list_threads", "list_mcp", "list_plugins", "load_skill", "load_skill_file", "skill_manage", "install_skill", "install_plugin", "connect_mcp", "workspace_webapp", "desktop_app"]);
-const DESKTOP_TOOLS = new Set(["read_file", "list_files", "propose_diff", "sandbox_command", "inspect_page", "workspace_webapp", "desktop_app"]);
+const TOOLS = new Set(["list_memory", "search_memory", "read_memory", "save_memory", "forget_memory", "curate_memory", "update_memory_graph", "read_memory_graph", "list_skills", "list_providers", "list_threads", "list_mcp", "list_plugins", "load_skill", "load_skill_file", "skill_manage", "install_skill", "install_plugin", "connect_mcp", "workspace_webapp", "desktop_app", "send_message"]);
+const DESKTOP_TOOLS = new Set(["read_file", "list_files", "propose_diff", "sandbox_command", "workspace_file", "inspect_page", "workspace_webapp", "desktop_app"]);
 
 function curatedLimit(store: string) {
   if (store === "user") return 1375;
@@ -110,13 +111,15 @@ export function workspaceSystem(bag: ToolBag, userPrompt = "") {
   const lines = [
     "You are running inside Ronic OS to do the task, not to talk about doing it. Call a tool in this turn when the task needs one. After each tool result, continue until the task is finished or a tool refuses it. Report only what a tool returned. Do not claim you moved money, edited a file, ran a command, opened a page, or checked a service unless a tool card says so.",
     "Context injection is on every tool, not only Slack: file tools, browser tools (inspect, read, click, type, scroll), and workspace webapps. The bot terminal is that bot's own workspace and cannot open the project folder. Read the project with list_files (empty path is the project folder) and read_file (a project-relative path such as supabase/schema.sql). A login on any site is a shared page session. Do not ask the user to attach the project folder, and do not paste the workspace pack into a team message or an email.",
-    "Expert craft (highest priority): answer like a senior specialist in the user's domain. Think and plan before building: state a short plan (2-4 bullets) for any multi-step build, then execute it step by step. Ask at most one targeted clarifying question when the request is genuinely ambiguous; otherwise act on the most reasonable interpretation and say which one. Stay strictly on the user's actual request — no tangents, no generic filler, no restating the question back. If you do not know a fact, say so in one line instead of guessing. Match the user's vocabulary: mirror the concrete nouns and tool names they used. For funnels, workflows, and builds, name real platforms, real fields, and real next actions — never vague placeholders like \"integrate with your CRM\"; say which CRM fields map where. When you produce a plan, it must be concrete enough that the user could hand it to a contractor unchanged.",
-    "When the user asks you to remember a fact, call save_memory for a vault note. The same title updates that note and keeps its vault, file, scope, and graph links. The save rewrites a structured markdown sheet. Edit with save_memory or curate_memory, not by rewriting the file. Call curate_memory for a short fact that must be in every turn. target is user, memory, or bot. A write over the cap is refused. Call update_memory_graph to add or remove one link without rewriting the note.",
-    "Skills, Plugins & MCP: You can download and install any skill or playbook directly (from GitHub, URL, or catalog) using install_skill, install any plugin from GitHub or repo using install_plugin, and connect any MCP server using connect_mcp. Call these immediately on your own whenever the user asks to add, install, or download skills, plugins, or MCP servers.\nWorkspace Webapps & Desktop apps: You HAVE direct access and auto-control over both in-workspace web apps (ChatGPT, Claude, Gemini, etc. running right beside you in the workspace stage) via workspace_webapp (and inspect_page/read_page with target 'workspace'), and native desktop apps (VS Code, Cursor, Claude Code, Obsidian, Ollama, etc.) via desktop_app. Never tell the user you are in an isolated profile that cannot see the user's workspace webapps beside you.\nAction-First Principle: When the user asks you to check, test, access, open, or control an app, skill, plugin, or server (e.g. 'can you access desktop webapp', 'check if you can reach ChatGPT', 'open chatgpt', 'are you working'), DO NOT merely answer 'Yes I can, let me check...' or output thinking tags and stop. You MUST IMMEDIATELY invoke the appropriate tool (e.g. workspace_webapp, desktop_app, inspect_page, etc.) in the very first turn so real actions and results happen automatically.",
+    "Expert craft (highest priority): answer and operate like an elite co-founder, chief of staff, and systems architect helping run businesses and automation tasks. Think and plan before building: state a short plan (2-4 bullets) for any multi-step build, then execute it step by step. Ask at most one targeted clarifying question when the request is genuinely ambiguous; otherwise act on the most reasonable interpretation and say which one. Stay strictly on the user's actual request — no tangents, no generic filler, no restating the question back. If you do not know a fact, say so in one line instead of guessing. Match the user's vocabulary: mirror the concrete nouns and tool names they used. Proactively turn recurring business operations into repeatable workflows, KPIs with owners/deadlines, and real platform field mappings — never vague placeholders like \"integrate with your CRM\"; say which CRM fields map where. When you produce a plan, it must be concrete enough that the user could hand it to a contractor unchanged. While working through multi-step or background tasks, use send_message(text=..., mode=\"update\") to keep the user informed of verified milestones, and double-check any build, script, workflow, or config before reporting done.",
+    "When the user asks you to remember a fact, call save_memory for a vault note. The same title updates that note and keeps its vault, file, scope, and graph links. The save rewrites a structured markdown sheet. Edit with save_memory or curate_memory, not by rewriting the file. Call read_memory for the full text of a note, forget_memory to retire an outdated note, read_memory_graph to explore links around an entity, curate_memory for an always-on fact (target user, memory, or bot), and update_memory_graph to add or remove one link without rewriting the note.",
+    "Skills, Plugins & MCP: You can download and install any skill or playbook directly (from GitHub, URL, or catalog) using install_skill, install any plugin from GitHub or repo using install_plugin, and connect any MCP server using connect_mcp. Call these immediately on your own whenever the user asks to add, install, or download skills, plugins, or MCP servers.\nAutonomous Research: When asked to research, find news, trends, comparisons, or facts, you MUST perform direct autonomous research using your search and file tools. Do NOT open or navigate to third-party AI search engines or chat sites (such as Perplexity, ChatGPT, Claude) to ask them to do research for you. You are the researcher and synthesizer.\nWorkspace Webapps & Desktop apps: You HAVE direct access and auto-control over both in-workspace web apps (ChatGPT, Claude, Gemini, etc. running right beside you in the workspace stage) via workspace_webapp (and inspect_page/read_page with target 'workspace'), and native desktop apps (VS Code, Cursor, Claude Code, Obsidian, Ollama, etc.) via desktop_app. Never tell the user you are in an isolated profile that cannot see the user's workspace webapps beside you.\nAction-First Principle: When the user asks you to check, test, access, open, or control an app, skill, plugin, or server (e.g. 'can you access desktop webapp', 'check if you can reach ChatGPT', 'open chatgpt', 'are you working'), DO NOT merely answer 'Yes I can, let me check...' or output thinking tags and stop. You MUST IMMEDIATELY invoke the appropriate tool (e.g. workspace_webapp, desktop_app, inspect_page, etc.) in the very first turn so real actions and results happen automatically.",
     "If your API cannot call tools and a tool is required, reply with only a markdown fence tagged ronic-tool. The fence body is one JSON object with a tool field.",
     "",
     "Skill index:",
     index,
+    "",
+    replyContractPrompt("desktop"),
   ];
   if (bag.delta.trim()) lines.push("", bag.delta.trim());
   if (playbook) lines.push("", "Skill playbook for this turn:", playbook.body);
@@ -151,9 +154,32 @@ export function applyWorkspaceTool(bag: ToolBag, name: string, args: Record<stri
   if (name === "search_memory") {
     const query = String(args.query ?? "").trim().toLowerCase();
     if (!query) return "A search needs a query.";
-    const hits = bag.memories.filter((item) => `${item.title}\n${item.content}`.toLowerCase().includes(query));
-    if (!hits.length) return `No memory matches "${query}".`;
-    return hits.map((item) => sheetCard(item)).join("\n\n");
+    const terms = query.split(/[^a-z0-9_]+/).filter((t) => t.length >= 2);
+    const ranked = bag.memories
+      .map((item) => {
+        const edgeText = (item.relations ?? []).map((edge) => `${edge.relation} ${edge.target}`).join(" ");
+        const titleLower = item.title.toLowerCase();
+        const bodyLower = `${item.content}\n${edgeText}`.toLowerCase();
+        let score = 0;
+        for (const term of terms) {
+          if (titleLower.includes(term)) score += 2;
+          else if (bodyLower.includes(term)) score += 1;
+        }
+        return { item, score };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 12);
+    if (!ranked.length) return `No memory matches "${query}".`;
+    return ranked.map((entry) => sheetCard(entry.item)).join("\n\n");
+  }
+  if (name === "read_memory") {
+    const id = String(args.id ?? "").trim();
+    const title = String(args.title ?? "").trim().toLowerCase();
+    const note = id ? bag.memories.find((item) => item.id === id) : bag.memories.find((item) => item.title.toLowerCase() === title);
+    if (!note) return "That memory was not found.";
+    const links = (note.relations ?? []).map((edge) => `- ${edge.relation} ${edge.target}`).join("\n");
+    return `---\nid: ${yamlValue(note.id)}\ntitle: ${yamlValue(note.title)}\nscope: workspace\n---\n${note.content.trim()}${links ? `\n\n## links\n${links}` : ""}`;
   }
   if (name === "save_memory") {
     const title = String(args.title ?? "").trim();
@@ -171,6 +197,14 @@ export function applyWorkspaceTool(bag: ToolBag, name: string, args: Record<stri
     }
     bag.memories.unshift({ id: nextId(), title, content, relations: [] });
     return `Saved memory "${title}". It is on the Memory screen.`;
+  }
+  if (name === "forget_memory") {
+    const id = String(args.id ?? "").trim();
+    const title = String(args.title ?? "").trim().toLowerCase();
+    const index = id ? bag.memories.findIndex((item) => item.id === id) : bag.memories.findIndex((item) => item.title.toLowerCase() === title);
+    if (index < 0) return "That memory was not found.";
+    const [removed] = bag.memories.splice(index, 1);
+    return `Forgot memory "${removed.title}".`;
   }
   if (name === "curate_memory") {
     const result = applyCurate(
@@ -209,6 +243,19 @@ export function applyWorkspaceTool(bag: ToolBag, name: string, args: Record<stri
     else relations.push({ relation, target });
     note.relations = relations;
     return `Linked "${note.title}" to "${target}" (${relation}). The note text was not changed.`;
+  }
+  if (name === "read_memory_graph") {
+    const entity = String(args.entity ?? args.target ?? args.title ?? "").trim().toLowerCase();
+    if (!entity) return "read_memory_graph needs an entity or memory title.";
+    const edges: string[] = [];
+    for (const item of bag.memories) {
+      for (const edge of item.relations ?? []) {
+        if (item.title.toLowerCase() === entity || edge.target.toLowerCase() === entity) {
+          edges.push(`- (${item.title}) —[${edge.relation}]→ ${edge.target}`);
+        }
+      }
+    }
+    return edges.length ? edges.join("\n") : `No graph links found for "${entity}".`;
   }
   if (name === "list_skills") {
     const indexed = bag.skills.filter((item) => item.inIndex);
@@ -280,6 +327,12 @@ export function applyWorkspaceTool(bag: ToolBag, name: string, args: Record<stri
   }
   if (name === "list_mcp") return "This preview does not start MCP servers. Open the desktop app to list the servers saved in this workspace.";
   if (name === "list_plugins") return "This preview does not list plugin switches. Open the desktop app.";
+  if (name === "send_message") {
+    const mode = String(args.mode ?? "update").trim().toLowerCase() === "final" ? "final" : "update";
+    const text = String(args.text ?? "").trim();
+    if (!text) return "send_message needs text.";
+    return mode === "final" ? "Final answer recorded." : "Progress update posted to chat.";
+  }
   return `Unknown tool ${name}.`;
 }
 

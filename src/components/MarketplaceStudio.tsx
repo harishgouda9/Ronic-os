@@ -21,14 +21,13 @@ import {
   Sparkles,
   Trash2,
   X,
-  Zap,
-  LogIn,
   Laptop,
   Folder,
   AlertTriangle,
   Globe,
 } from "lucide-react";
 import { useRonic } from "../store";
+import { isTauri } from "../api";
 import { AppLogo } from "../ui/appLogos";
 import {
   MARKETPLACE_CATALOG,
@@ -37,7 +36,6 @@ import {
   getItemStatus,
   getAuthenticatedMcpIds,
   getMcpAuthVault,
-  saveMcpAuthRecord,
   removeMcpAuthRecord,
   installMarketplaceItem,
   removeMarketplaceItem,
@@ -46,9 +44,24 @@ import {
   type MarketplaceCategory,
   type McpAuthRecord,
   type AuthMethodType,
+  type AdvancedAuthConfig,
   type MarketplaceItemStatus,
+  readOAuthClientId,
+  resolveOAuthClientId,
+  oauthCallbackOverride,
+  oneClickOAuthReady,
+  remoteMcpUrl,
+  remoteAuthorizeReady,
+  manualSignInUrl,
+  customConnectorItem,
+  customConnectorsFromServers,
+  oauthNeedsClientId,
+  oauthErrorNeedsClientId,
+  OAUTH_LOOPBACK,
 } from "../kernel/marketplaceCatalog";
 import { verifyMcpCredentials } from "../kernel/mcpAuthVerify";
+import { runMarketplaceOAuth } from "../kernel/marketplaceOAuth";
+import { composioSignInUrl, parseComposioAccounts, type ComposioAccount } from "../kernel/composioAccounts";
 
 const CATEGORY_CHIPS = [
   "All",
@@ -226,7 +239,7 @@ function AdvancedAuthFields({
                 type="text"
                 value={redirectUri}
                 onChange={(e) => setRedirectUri(e.target.value)}
-                placeholder="http://localhost:54321/callback"
+                placeholder="Leave blank to use http://127.0.0.1:53682/callback"
                 className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-800 outline-none focus:border-slate-400"
               />
             </label>
@@ -281,6 +294,11 @@ export default function MarketplaceStudio() {
   const [showBotTemplatesModal, setShowBotTemplatesModal] = useState<boolean>(false);
   const [targetBotScope, setTargetBotScope] = useState<string>(snap?.activeProfileId || "");
   const [gitRepoUrl, setGitRepoUrl] = useState<string>("");
+  const [showCustomForm, setShowCustomForm] = useState(false);
+  const [customName, setCustomName] = useState("");
+  const [customUrl, setCustomUrl] = useState("");
+  const [customError, setCustomError] = useState("");
+  const [pendingCustom, setPendingCustom] = useState<MarketplaceCatalogItem[]>([]);
 
   // Auth Vault & Authentication state
   const [authVault, setAuthVault] = useState<Record<string, McpAuthRecord>>(() => getMcpAuthVault());
@@ -297,20 +315,46 @@ export default function MarketplaceStudio() {
   const [isAuthorizingOAuth, setIsAuthorizingOAuth] = useState<boolean>(false);
   const [manualTokenMode, setManualTokenMode] = useState<boolean>(false);
   const [showAdvancedAuth, setShowAdvancedAuth] = useState<boolean>(false);
+  const [showClientId, setShowClientId] = useState(false);
   const [advancedClientId, setAdvancedClientId] = useState<string>("");
   const [advancedClientSecret, setAdvancedClientSecret] = useState<string>("");
   const [advancedScopes, setAdvancedScopes] = useState<string>("");
-  const [advancedRedirectUri, setAdvancedRedirectUri] = useState<string>("http://localhost:54321/callback");
+  const [advancedRedirectUri, setAdvancedRedirectUri] = useState<string>("");
   const [advancedServiceAccountJson, setAdvancedServiceAccountJson] = useState<string>("");
   const [advancedEndpointUrl, setAdvancedEndpointUrl] = useState<string>("");
   const [advancedCustomHeaders, setAdvancedCustomHeaders] = useState<string>("");
   const [localPathInput, setLocalPathInput] = useState<string>("C:/Workspace");
+  const [showManualCredentials, setShowManualCredentials] = useState<boolean>(false);
 
+  const [surface, setSurface] = useState<"market" | "composio">("market");
+  const [composioKey, setComposioKey] = useState("");
+  const [showComposioKey, setShowComposioKey] = useState(false);
+  const [composioApps, setComposioApps] = useState<ComposioAccount[]>([]);
+  const [composioNote, setComposioNote] = useState("");
+  const [composioSession, setComposioSession] = useState("");
+  const [composioLoading, setComposioLoading] = useState(false);
+  const composioTicket = React.useRef(0);
   const [statusToast, setStatusToast] = useState<string>(
     "Explore, connect, and install verified MCP servers and bot tools."
   );
+  const [authError, setAuthError] = useState<string>("");
 
-  const allItems = MARKETPLACE_CATALOG;
+  const savedCustom = useMemo(() => customConnectorsFromServers(snap?.mcpServers ?? []), [snap]);
+  const customItems = useMemo(() => {
+    const pendingIds = new Set(pendingCustom.map((item) => item.id));
+    return [...pendingCustom, ...savedCustom.filter((item) => !pendingIds.has(item.id))];
+  }, [pendingCustom, savedCustom]);
+  const allItems = useMemo(() => [...customItems, ...MARKETPLACE_CATALOG], [customItems]);
+
+  useEffect(() => {
+    setPendingCustom((prev) => {
+      const next = prev.filter((item) => {
+        const saved = savedCustom.find((row) => row.id === item.id);
+        return !saved || saved.mcpConfig?.url !== item.mcpConfig?.url;
+      });
+      return next.length === prev.length && next.every((item, index) => item === prev[index]) ? prev : next;
+    });
+  }, [savedCustom]);
 
   // Clean up legacy stale IDs that were marked without credentials for items that require auth
   useEffect(() => {
@@ -376,6 +420,13 @@ export default function MarketplaceStudio() {
   const openConfigModalForItem = (item: MarketplaceCatalogItem, managing = false) => {
     setConfiguringItemId(item.id);
     setIsManagingConnected(managing);
+    setAuthError("");
+    const method = item.authConfig?.method || (item.requiresAuth || item.requiresKey ? "api_key" : "none");
+    // A "Connect" click must land on the credential form, not a shortcut.
+    // OAuth connects from the sign-in button. Opening the token form here made
+    // a finished website login look like the app still needed a pasted key.
+    setShowManualCredentials(!managing && method !== "none" && method !== "oauth" && method !== "local_daemon" && method !== "local_path");
+    setShowClientId(oauthNeedsClientId(item));
     setSecretKeyInput("");
     setShowSecretPassword(false);
     setIsAuthorizingOAuth(false);
@@ -383,10 +434,10 @@ export default function MarketplaceStudio() {
     setOauthIdentityInput("");
     setShowAdvancedAuth(false);
     const existingAdv = authVault[item.id]?.advanced;
-    setAdvancedClientId(existingAdv?.clientId || "");
+    setAdvancedClientId(existingAdv?.clientId || readOAuthClientId(item.id));
     setAdvancedClientSecret(existingAdv?.clientSecret || "");
     setAdvancedScopes(existingAdv?.customScopes?.join(", ") || "");
-    setAdvancedRedirectUri(existingAdv?.redirectUri || "http://localhost:54321/callback");
+    setAdvancedRedirectUri(oauthCallbackOverride(existingAdv?.redirectUri || "") || "");
     setAdvancedServiceAccountJson(existingAdv?.serviceAccountJson || "");
     setAdvancedEndpointUrl(existingAdv?.endpointUrl || "");
     setAdvancedCustomHeaders(existingAdv?.customHeaders ? JSON.stringify(existingAdv.customHeaders) : "");
@@ -402,6 +453,59 @@ export default function MarketplaceStudio() {
     setMultiFieldInputs(initialFields);
   };
 
+  const submitCustomConnector = () => {
+    const result = customConnectorItem(customName, customUrl);
+    if ("error" in result) {
+      setCustomError(result.error);
+      return;
+    }
+    setPendingCustom((prev) => [result.item, ...prev.filter((item) => item.id !== result.item.id)]);
+    setShowCustomForm(false);
+    setCustomName("");
+    setCustomUrl("");
+    setCustomError("");
+    openConfigModalForItem(result.item, false);
+  };
+
+  // Built from the entered values, not the accordion state: closing the
+  // accordion must not drop an endpoint override or service-account key.
+  const buildAdvancedAuth = (): AdvancedAuthConfig | undefined => {
+    let customHeadersObj: Record<string, string> | undefined = undefined;
+    if (advancedCustomHeaders.trim()) {
+      try { customHeadersObj = JSON.parse(advancedCustomHeaders.trim()); } catch {}
+    }
+    const svcJson = advancedServiceAccountJson.trim();
+    if (!(advancedClientId.trim() || advancedClientSecret.trim() || advancedScopes.trim() || svcJson || advancedEndpointUrl.trim() || customHeadersObj)) {
+      return undefined;
+    }
+    return {
+      clientId: advancedClientId.trim() || undefined,
+      clientSecret: advancedClientSecret.trim() || undefined,
+      customScopes: advancedScopes.trim() ? advancedScopes.split(",").map((s) => s.trim()) : undefined,
+      redirectUri: oauthCallbackOverride(advancedRedirectUri),
+      serviceAccountJson: svcJson || undefined,
+      endpointUrl: advancedEndpointUrl.trim() || undefined,
+      customHeaders: customHeadersObj,
+    };
+  };
+
+  const openProviderSite = async (item: MarketplaceCatalogItem) => {
+    const url = manualSignInUrl(item);
+    if (!url) return;
+    try {
+      // Native sign-in window: keeps the provider session and is not blocked
+      // the way window.open can be inside the desktop webview.
+      const opened = await run("open_provider_window", { label: item.id, url });
+      if (opened == null) {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    } catch {
+      try {
+        window.open(url, "_blank", "noopener,noreferrer");
+      } catch {}
+    }
+  };
+
   const handleToggleInstall = async (item: MarketplaceCatalogItem) => {
     if (!snap) return;
     const status = getItemStatus(item, snap, authenticatedIds, authVault);
@@ -415,26 +519,72 @@ export default function MarketplaceStudio() {
     // Determine auth requirements
     const authMethod = item.authConfig?.method || (item.requiresAuth || item.requiresKey ? "api_key" : "none");
 
-    if (
-      authMethod === "oauth" ||
-      authMethod === "api_key" ||
-      authMethod === "multi_field" ||
-      authMethod === "local_path" ||
-      authMethod === "local_daemon"
-    ) {
+    // Anything that needs a credential or a local check opens the sign-in form.
+    if (authMethod !== "none") {
       openConfigModalForItem(item, false);
       return;
     }
 
-    // Zero-config tools install directly
     try {
-      const msg = await installMarketplaceItem(item, targetBotScope, run);
+      const msg = await installMarketplaceItem(item, targetBotScope || snap.activeProfileId || "", run);
+      setStatusToast(msg);
+    } catch (err) {
+      setStatusToast(`Failed to install ${item.name}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  // --- One-click OAuth (provider consent in the browser, loopback callback) ---
+  const handleOneClickOAuth = async () => {
+    if (!configuringItem) return;
+    const clientId = advancedClientId.trim() || resolveOAuthClientId(configuringItem);
+    const blocked = oneClickOAuthReady(configuringItem, clientId);
+    if (blocked) {
+      setAuthError(blocked);
+      setShowClientId(true);
+      return;
+    }
+    const clientSecret = advancedClientSecret.trim();
+    setAuthError("");
+    setIsAuthorizingOAuth(true);
+    try {
+      const scopes = advancedScopes.trim()
+        ? advancedScopes.split(",").map((scope) => scope.trim()).filter(Boolean)
+        : configuringItem.authConfig?.scopes || [];
+      // Some providers (Notion) take no scopes; the kernel omits an empty scope.
+      const extra: Record<string, string> = {
+        ...(configuringItem.authConfig?.authParams || {}),
+        ...(configuringItem.id.startsWith("mcp-google") || configuringItem.id === "mcp-gmail"
+          ? { access_type: "offline", prompt: "consent" }
+          : {}),
+      };
+      const session = await runMarketplaceOAuth({
+        item: configuringItem,
+        clientId,
+        clientSecret,
+        scopes,
+        redirectUri: advancedRedirectUri,
+        extra,
+        run,
+      });
+      const msg = await installMarketplaceItem(configuringItem, targetBotScope || snap?.activeProfileId || "", run, {
+        secretKey: session.bundle,
+        identity: session.identity,
+        expiresAt: session.expiresAt,
+        verified: true,
+      });
       const updatedVault = getMcpAuthVault();
       setAuthVault(updatedVault);
       setAuthenticatedIds(getAuthenticatedMcpIds());
-      setStatusToast(msg);
+      setConfiguringItemId(null);
+      setStatusToast(msg || session.detail);
     } catch (err) {
-      setStatusToast(`Error installing ${item.name}: ${err instanceof Error ? err.message : String(err)}`);
+      const detail = err instanceof Error ? err.message : String(err);
+      if (oauthErrorNeedsClientId(detail)) setShowClientId(true);
+      const message = `Failed to sign in to ${configuringItem.name}: ${detail}`;
+      setStatusToast(message);
+      setAuthError(message);
+    } finally {
+      setIsAuthorizingOAuth(false);
     }
   };
 
@@ -458,20 +608,7 @@ export default function MarketplaceStudio() {
     setIsAuthorizingOAuth(true);
 
     try {
-      let customHeadersObj: Record<string, string> | undefined = undefined;
-      if (advancedCustomHeaders.trim()) {
-        try { customHeadersObj = JSON.parse(advancedCustomHeaders.trim()); } catch {}
-      }
-
-      const advanced = (showAdvancedAuth || advancedClientId || advancedClientSecret || advancedEndpointUrl || svcJson) ? {
-        clientId: advancedClientId.trim() || undefined,
-        clientSecret: advancedClientSecret.trim() || undefined,
-        customScopes: advancedScopes.trim() ? advancedScopes.split(",").map(s => s.trim()) : undefined,
-        redirectUri: advancedRedirectUri.trim() || undefined,
-        serviceAccountJson: svcJson || undefined,
-        endpointUrl: advancedEndpointUrl.trim() || undefined,
-        customHeaders: customHeadersObj,
-      } : undefined;
+      const advanced = buildAdvancedAuth();
 
       const checked = await verifyMcpCredentials(configuringItem, {
         identity,
@@ -480,8 +617,9 @@ export default function MarketplaceStudio() {
       }, run);
       const msg = await installMarketplaceItem(configuringItem, targetBotScope || snap?.activeProfileId || "", run, {
         identity: checked.identity,
-        secretKey: token || svcJson,
+        secretKey: checked.secret || token || svcJson,
         advanced,
+        expiresAt: checked.expiresAt,
         verified: true,
       });
 
@@ -493,7 +631,9 @@ export default function MarketplaceStudio() {
       setStatusToast(msg || checked.detail);
     } catch (err) {
       setIsAuthorizingOAuth(false);
-      setStatusToast(`Failed to connect ${configuringItem.name}: ${err instanceof Error ? err.message : String(err)}`);
+      const message = `Failed to connect ${configuringItem.name}: ${err instanceof Error ? err.message : String(err)}`;
+      setStatusToast(message);
+      setAuthError(message);
     }
   };
 
@@ -533,17 +673,7 @@ export default function MarketplaceStudio() {
         return;
       }
 
-      let customHeadersObj: Record<string, string> | undefined = undefined;
-      if (advancedCustomHeaders.trim()) {
-        try { customHeadersObj = JSON.parse(advancedCustomHeaders.trim()); } catch {}
-      }
-
-      const advanced = (showAdvancedAuth || advancedEndpointUrl || advancedClientId) ? {
-        clientId: advancedClientId.trim() || undefined,
-        clientSecret: advancedClientSecret.trim() || undefined,
-        endpointUrl: advancedEndpointUrl.trim() || undefined,
-        customHeaders: customHeadersObj,
-      } : undefined;
+      const advanced = buildAdvancedAuth();
 
       const checked = await verifyMcpCredentials(configuringItem, {
         secret: primarySecret,
@@ -565,7 +695,9 @@ export default function MarketplaceStudio() {
       setMultiFieldInputs({});
       setStatusToast(msg || checked.detail);
     } catch (err) {
-      setStatusToast(`Failed to connect ${configuringItem.name}: ${err instanceof Error ? err.message : String(err)}`);
+      const message = `Failed to connect ${configuringItem.name}: ${err instanceof Error ? err.message : String(err)}`;
+      setStatusToast(message);
+      setAuthError(message);
     }
   };
 
@@ -579,10 +711,12 @@ export default function MarketplaceStudio() {
     }
 
     try {
-      const checked = await verifyMcpCredentials(configuringItem, { secret: key }, run);
+      const advanced = buildAdvancedAuth();
+      const checked = await verifyMcpCredentials(configuringItem, { secret: key, advanced }, run);
       const msg = await installMarketplaceItem(configuringItem, targetBotScope, run, {
         secretKey: key,
         identity: checked.identity,
+        advanced,
         verified: true,
       });
       const updatedVault = getMcpAuthVault();
@@ -592,7 +726,9 @@ export default function MarketplaceStudio() {
       setSecretKeyInput("");
       setStatusToast(msg || checked.detail);
     } catch (err) {
-      setStatusToast(`Failed to connect ${configuringItem.name}: ${err instanceof Error ? err.message : String(err)}`);
+      const message = `Failed to connect ${configuringItem.name}: ${err instanceof Error ? err.message : String(err)}`;
+      setStatusToast(message);
+      setAuthError(message);
     }
   };
 
@@ -611,21 +747,28 @@ export default function MarketplaceStudio() {
       setConfiguringItemId(null);
       setStatusToast(msg || checked.detail);
     } catch (err) {
-      setStatusToast(`Docker daemon connection error: ${err instanceof Error ? err.message : String(err)}`);
+      const message = `Docker daemon connection error: ${err instanceof Error ? err.message : String(err)}`;
+      setStatusToast(message);
+      setAuthError(message);
     }
   };
 
   // --- Local Path (Filesystem) Submission ---
   const handleConnectLocalPath = async () => {
     if (!configuringItem) return;
+    const dir = localPathInput.trim();
+    if (!dir) {
+      setStatusToast("Choose a folder on this computer before mounting it.");
+      return;
+    }
     try {
       const checked = await verifyMcpCredentials(configuringItem, {
-        identity: localPathInput,
-        config: { rootPath: localPathInput },
+        identity: dir,
+        config: { rootPath: dir },
       }, run);
       const msg = await installMarketplaceItem(configuringItem, targetBotScope, run, {
         identity: checked.identity,
-        config: { rootPath: localPathInput },
+        config: { rootPath: dir },
         verified: true,
       });
       const updatedVault = getMcpAuthVault();
@@ -634,7 +777,9 @@ export default function MarketplaceStudio() {
       setConfiguringItemId(null);
       setStatusToast(msg || checked.detail);
     } catch (err) {
-      setStatusToast(`Failed to mount directory: ${err instanceof Error ? err.message : String(err)}`);
+      const message = `Failed to mount directory: ${err instanceof Error ? err.message : String(err)}`;
+      setStatusToast(message);
+      setAuthError(message);
     }
   };
 
@@ -653,6 +798,107 @@ export default function MarketplaceStudio() {
       setStatusToast(`Error removing ${item.name}: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
+
+  const composioItem = allItems.find((item) => item.id === "mcp-composio") ?? null;
+  const composioConnected = authenticatedIds.has("mcp-composio");
+
+  async function loadComposioApps(query = "") {
+    if (!isTauri()) {
+      setComposioApps([]);
+      setComposioNote("The app list loads in the desktop app, where the key stays in the vault.");
+      return;
+    }
+    const ticket = ++composioTicket.current;
+    setComposioNote("");
+    setComposioLoading(true);
+    const res = await run("composio_browse", { query });
+    if (ticket !== composioTicket.current) return;
+    setComposioLoading(false);
+    if (!res) {
+      setComposioNote(useRonic.getState().toast || "Could not load Composio apps.");
+      return;
+    }
+    const payload = res.payload as { sessionId?: string } | undefined;
+    setComposioApps(parseComposioAccounts(res.payload));
+    setComposioSession(typeof payload?.sessionId === "string" ? payload.sessionId : "");
+    setComposioNote("");
+  }
+
+  async function connectComposioApp(app: ComposioAccount) {
+    const res = await run("composio_connect_app", { slug: app.id, sessionId: composioSession });
+    if (!res) {
+      setComposioNote(useRonic.getState().toast || "Could not start the connection.");
+      return;
+    }
+    const payload = res.payload as { redirectUrl?: string; status?: string; message?: string } | undefined;
+    const status = (payload?.status || "").toUpperCase();
+    if (status === "ACTIVE" || status === "INITIATED") {
+      setComposioApps((apps) => apps.map((row) => (row.id === app.id ? { ...row, status } : row)));
+    }
+    const redirect = composioSignInUrl(payload?.redirectUrl);
+    if (redirect) {
+      const opened = await run("open_provider_window", { label: `composio-${app.id}`, url: redirect });
+      if (opened == null) window.open(redirect, "_blank", "noopener,noreferrer");
+    }
+    setStatusToast(payload?.message || res.toast || `Sign-in started for ${app.name}.`);
+    setComposioNote("");
+  }
+
+  async function connectComposio() {
+    if (!composioItem) return;
+    const key = composioKey.trim();
+    if (!key) {
+      setStatusToast("Enter a Composio API key.");
+      return;
+    }
+    setComposioNote("");
+    try {
+      const checked = await verifyMcpCredentials(composioItem, { secret: key }, run);
+      const msg = await installMarketplaceItem(composioItem, targetBotScope || snap?.activeProfileId || "", run, {
+        secretKey: key,
+        identity: checked.identity,
+        verified: true,
+      });
+      setComposioKey("");
+      setAuthVault(getMcpAuthVault());
+      setAuthenticatedIds(getAuthenticatedMcpIds());
+      setStatusToast(msg || checked.detail);
+    } catch (err) {
+      const message = `Failed to connect Composio: ${err instanceof Error ? err.message : String(err)}`;
+      setStatusToast(message);
+      setComposioNote(message);
+      setAuthError(message);
+    }
+  }
+
+  async function disconnectComposio() {
+    if (!composioItem || !snap) return;
+    await handleDisconnectItem(composioItem);
+    setComposioApps([]);
+    setComposioNote("");
+    setComposioSession("");
+  }
+
+  async function openComposioSettings() {
+    const url = "https://app.composio.dev/settings";
+    try {
+      const opened = await run("open_provider_window", { label: "mcp-composio", url });
+      if (opened == null) window.open(url, "_blank", "noopener,noreferrer");
+    } catch {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }
+
+  useEffect(() => {
+    if (surface !== "composio" || !composioConnected) return;
+    const query = searchQuery.trim();
+    const handle = window.setTimeout(() => {
+      void loadComposioApps(query);
+    }, query ? 400 : 0);
+    return () => window.clearTimeout(handle);
+    // The list is loaded when this side opens, the connection changes, or the search changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [surface, composioConnected, searchQuery]);
 
   const handleInstallFromGit = async () => {
     const raw = gitRepoUrl.trim();
@@ -686,14 +932,15 @@ export default function MarketplaceStudio() {
     for (const item of toInstall) {
       const authMethod = item.authConfig?.method || (item.requiresAuth || item.requiresKey ? "api_key" : "none");
       if (authMethod !== "none") {
+        // A template never fakes a login; the person signs in per tool.
         needsAuthList.push(item);
-      } else {
-        try {
-          await installMarketplaceItem(item, targetBotScope, run);
-          installedCount++;
-        } catch (e) {
-          console.error(`Failed to install ${item.name}:`, e);
-        }
+        continue;
+      }
+      try {
+        await installMarketplaceItem(item, targetBotScope, run);
+        installedCount++;
+      } catch (e) {
+        console.error(`Failed to install ${item.name}:`, e);
       }
     }
 
@@ -703,13 +950,12 @@ export default function MarketplaceStudio() {
 
     if (needsAuthList.length > 0) {
       setStatusToast(
-        `✓ Installed ${installedCount} zero-config tools. Please authenticate: ${needsAuthList.map((i) => i.name).join(", ")}.`
+        `Installed ${installedCount} tool${installedCount === 1 ? "" : "s"}. Sign in to connect: ${needsAuthList.map((i) => i.name).join(", ")}.`
       );
-      // Open modal for the first item that requires credentials
       openConfigModalForItem(needsAuthList[0]);
     } else {
       setStatusToast(
-        `✓ Installed all ${installedCount} tools from "${tmpl.title}" to ${targetBotScope ? `active bot` : "workspace"}.`
+        `✓ Installed all ${installedCount} tools from "${tmpl.title}".`
       );
     }
     setShowBotTemplatesModal(false);
@@ -724,39 +970,6 @@ export default function MarketplaceStudio() {
 
     // Method Badge styling & label
     const authBadge = (() => {
-      if (authMethod === "oauth") {
-        return (
-          <span
-            className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200/80 flex items-center gap-0.5 shrink-0"
-            title="Authenticates via Browser OAuth 2.0"
-          >
-            <Globe size={9} />
-            <span>OAUTH</span>
-          </span>
-        );
-      }
-      if (authMethod === "multi_field") {
-        return (
-          <span
-            className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-purple-50 text-purple-700 border border-purple-200/80 flex items-center gap-0.5 shrink-0"
-            title="Configured with multi-field credentials"
-          >
-            <Key size={9} />
-            <span>LOGIN</span>
-          </span>
-        );
-      }
-      if (authMethod === "api_key") {
-        return (
-          <span
-            className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200/80 flex items-center gap-0.5 shrink-0"
-            title="Requires API Key / Auth Token"
-          >
-            <Key size={9} />
-            <span>KEY</span>
-          </span>
-        );
-      }
       if (authMethod === "local_daemon") {
         return (
           <span
@@ -773,10 +986,9 @@ export default function MarketplaceStudio() {
 
     // Action button label
     const actionLabel = (() => {
-      if (authMethod === "oauth") return "Connect";
-      if (authMethod === "multi_field") return "Configure";
+      if (authMethod === "oauth" || authMethod === "api_key" || authMethod === "multi_field") return "Connect";
       if (authMethod === "local_daemon") return "Connect";
-      if (authMethod === "api_key") return "Connect";
+      if (authMethod === "local_path") return "Mount";
       return "Add";
     })();
 
@@ -784,11 +996,7 @@ export default function MarketplaceStudio() {
       <div
         key={item.id}
         onClick={() => {
-          if (isConnected) {
-            openConfigModalForItem(item, true);
-          } else {
-            handleToggleInstall(item);
-          }
+          openConfigModalForItem(item, isConnected);
         }}
         className="group relative flex flex-col justify-between p-4 rounded-2xl bg-white hover:bg-slate-50/90 border border-slate-200/80 hover:border-slate-300 shadow-2xs hover:shadow-xs transition-all duration-150 cursor-pointer min-h-[110px]"
       >
@@ -848,11 +1056,10 @@ export default function MarketplaceStudio() {
                   openConfigModalForItem(item, false);
                 }}
                 disabled={busy}
-                className="text-xs font-semibold px-3 py-1.5 rounded-full transition-all duration-150 cursor-pointer bg-amber-500 hover:bg-amber-600 text-white shadow-xs active:scale-95 flex items-center gap-1"
-                title="Installed on machine but requires authentication to activate tools"
+                className="text-xs font-semibold px-3.5 py-1.5 rounded-full transition-all duration-150 cursor-pointer bg-zinc-800 hover:bg-zinc-700 text-white shadow-xs active:scale-95"
+                title="Sign in and verify the credential"
               >
-                <Key size={11} />
-                <span>Authenticate</span>
+                <span>Connect</span>
               </button>
             ) : (
               <button
@@ -868,7 +1075,7 @@ export default function MarketplaceStudio() {
                     : "bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-black border border-slate-200"
                 }`}
               >
-                {actionLabel}
+                <span>{actionLabel}</span>
               </button>
             )}
           </div>
@@ -887,8 +1094,8 @@ export default function MarketplaceStudio() {
         {/* ─── TOP HEADER ─── */}
         <div className="p-5 sm:p-7 pb-3.5 space-y-4 border-b border-slate-100 bg-white">
           {/* Top Info Row: Back & Connected Count & Avatar Stack */}
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
                 onClick={() => go("chat")}
@@ -898,9 +1105,41 @@ export default function MarketplaceStudio() {
                 <ArrowLeft size={15} />
                 <span>Back</span>
               </button>
+              <div className="flex items-center rounded-full bg-slate-100 p-0.5" role="tablist" aria-label="Marketplace view">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={surface === "market"}
+                  onClick={() => setSurface("market")}
+                  className={`px-3.5 py-1.5 text-xs font-semibold rounded-full cursor-pointer ${surface === "market" ? "bg-white text-slate-900 shadow-xs" : "text-slate-500 hover:text-slate-800"}`}
+                >
+                  Marketplace
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={surface === "composio"}
+                  onClick={() => setSurface("composio")}
+                  className={`px-3.5 py-1.5 text-xs font-semibold rounded-full cursor-pointer ${surface === "composio" ? "bg-white text-slate-900 shadow-xs" : "text-slate-500 hover:text-slate-800"}`}
+                >
+                  Composio
+                </button>
+              </div>
             </div>
 
-            {/* Connected Badge */}
+            {surface === "composio" && composioConnected ? (
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-full">Connected</span>
+                <button
+                  type="button"
+                  onClick={() => void disconnectComposio()}
+                  disabled={busy}
+                  className="text-xs font-semibold px-3 py-1.5 rounded-full cursor-pointer text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                >
+                  Disconnect
+                </button>
+              </div>
+            ) : surface === "market" ? (
             <button
               type="button"
               onClick={() => {
@@ -922,7 +1161,48 @@ export default function MarketplaceStudio() {
               <span>{installedCount} connected</span>
               <ChevronRight size={13} className="text-slate-400" />
             </button>
+            ) : <span />}
           </div>
+
+          {surface === "composio" && !composioConnected ? (
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Key size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                <input
+                  type={showComposioKey ? "text" : "password"}
+                  value={composioKey}
+                  onChange={(event) => setComposioKey(event.target.value)}
+                  placeholder="Composio API key (ck_...)"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="w-full pl-10 pr-10 py-2.5 text-sm bg-slate-50/70 hover:bg-white focus:bg-white border border-slate-200/90 rounded-full text-slate-800 placeholder:text-slate-400 outline-none focus:border-slate-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowComposioKey((open) => !open)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  aria-label={showComposioKey ? "Hide API key" : "Show API key"}
+                >
+                  {showComposioKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => void connectComposio()}
+                disabled={busy || composioKey.trim().length === 0}
+                className="shrink-0 px-4 py-2.5 text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-white rounded-full cursor-pointer disabled:opacity-40"
+              >
+                Connect
+              </button>
+              <button
+                type="button"
+                onClick={() => void openComposioSettings()}
+                className="shrink-0 text-xs font-semibold text-slate-500 hover:text-slate-800 px-2 cursor-pointer"
+              >
+                Get a key
+              </button>
+            </div>
+          ) : null}
 
           {/* Search Bar + Bot Templates + Close */}
           <div className="flex items-center gap-3">
@@ -935,7 +1215,7 @@ export default function MarketplaceStudio() {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search apps, OAuth providers, MCP tools, and skills..."
+                placeholder={surface === "composio" ? "Search Composio apps, like gmail" : "Search apps, OAuth providers, MCP tools, and skills..."}
                 className="w-full pl-11 pr-10 py-2.5 text-sm bg-slate-50/70 hover:bg-white focus:bg-white border border-slate-200/90 rounded-full text-slate-800 placeholder:text-slate-400 outline-none focus:border-slate-400 focus:ring-2 focus:ring-slate-900/5 transition-all shadow-2xs"
               />
               {searchQuery && (
@@ -949,7 +1229,19 @@ export default function MarketplaceStudio() {
               )}
             </div>
 
-            {/* Bot Templates Button */}
+            {surface === "market" ? (
+            <>
+            <button
+              type="button"
+              onClick={() => {
+                setCustomError("");
+                setShowCustomForm(true);
+              }}
+              className="shrink-0 flex items-center gap-2 px-4 py-2.5 text-xs font-bold bg-zinc-800 hover:bg-zinc-700 text-white rounded-full transition-all shadow-xs cursor-pointer active:scale-95"
+            >
+              <Plus size={14} />
+              <span className="hidden sm:inline">Custom connector</span>
+            </button>
             <button
               type="button"
               onClick={() => setShowBotTemplatesModal(true)}
@@ -959,6 +1251,8 @@ export default function MarketplaceStudio() {
               <span className="hidden sm:inline">Bot templates</span>
               <ArrowUpRight size={13} className="text-slate-400" />
             </button>
+            </>
+            ) : null}
 
             {/* Close Button */}
             <button
@@ -971,7 +1265,7 @@ export default function MarketplaceStudio() {
             </button>
           </div>
 
-          {/* Category Chips Bar */}
+          {surface === "market" ? (
           <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar pt-1">
             {CATEGORY_CHIPS.map((cat) => {
               const isActive = selectedCategory === cat && !showConnectedOnly;
@@ -994,13 +1288,78 @@ export default function MarketplaceStudio() {
               );
             })}
           </div>
+          ) : null}
         </div>
 
         {/* ─── SCROLLABLE CONTENT BODY ─── */}
         <div className="flex-1 overflow-y-auto px-5 sm:px-7 py-5 space-y-7">
-          {/* Grouped View (Default) */}
+          {surface === "composio" ? (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between px-2">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">Apps</h2>
+                <span className="text-[11px] font-mono text-slate-400">{composioLoading && composioApps.length === 0 ? "Looking up…" : `${composioApps.length} apps`}</span>
+              </div>
+              {composioConnected ? (
+                <p className="text-sm text-slate-600 px-2">Add an app to sign in. A green Connected mark appears only after that sign-in. The key stays in the vault.</p>
+              ) : null}
+              {composioNote ? <p className="text-sm text-slate-600 px-2" role="status">{composioNote}</p> : null}
+              {!composioConnected ? (
+                <div className="py-14 text-center space-y-2 bg-white rounded-2xl border border-slate-200/80 p-8">
+                  <p className="text-sm font-semibold text-slate-700">Composio is not connected</p>
+                  <p className="text-xs text-slate-400 max-w-md mx-auto">Paste the API key in the top bar. The same server is then on for your bots, and coding agents pick it up with their other MCP servers.</p>
+                </div>
+              ) : composioApps.length === 0 ? (
+                composioNote ? null : (
+                <div className="py-14 text-center space-y-3 bg-white rounded-2xl border border-slate-200/80 p-8">
+                  <p className="text-sm font-semibold text-slate-700">{composioLoading ? "Looking up Composio apps…" : "No matching Composio apps"}</p>
+                  {composioLoading ? null : <p className="text-xs text-slate-400">Try gmail, slack, github, or notion.</p>}
+                </div>
+                )
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {composioApps.map((app) => {
+                    const active = app.status.toUpperCase() === "ACTIVE";
+                    const started = app.status.toUpperCase() === "INITIATED";
+                    return (
+                      <div key={app.id} className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white px-4 py-3.5">
+                        <div className="min-w-0">
+                          <strong className="block text-sm text-slate-800 truncate">{app.name}</strong>
+                          <span className="block text-[11px] text-slate-400 truncate">{app.description || "Available through Composio"}</span>
+                        </div>
+                        {active ? (
+                          <span className="shrink-0 text-[11px] font-semibold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">Connected</span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void connectComposioApp(app)}
+                            disabled={busy}
+                            className="shrink-0 text-xs font-semibold px-3 py-1.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-white cursor-pointer disabled:opacity-40"
+                          >
+                            {started ? "Finish sign-in" : "Add"}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : (
+          <>
           {isGroupedView ? (
-            SECTIONS.map((section) => {
+            <>
+            {customItems.length > 0 ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between px-2">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">Your connectors</h2>
+                  <span className="text-[11px] font-mono text-slate-400">{customItems.length} tools</span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {customItems.map((item) => renderAppCard(item))}
+                </div>
+              </div>
+            ) : null}
+            {SECTIONS.map((section) => {
               const sectionItems = allItems.filter((i) => {
                 if (section.isRecommended) return Boolean(i.recommended);
                 return matchesCategory(i, section.category);
@@ -1022,7 +1381,8 @@ export default function MarketplaceStudio() {
                   </div>
                 </div>
               );
-            })
+            })}
+            </>
           ) : (
             /* Flat Filtered Results View */
             <div className="space-y-3">
@@ -1078,6 +1438,8 @@ export default function MarketplaceStudio() {
               </button>
             </div>
           </div>
+          </>
+          )}
         </div>
 
         {/* ─── BOTTOM STATUS BAR ─── */}
@@ -1144,18 +1506,24 @@ export default function MarketplaceStudio() {
               {configuringItem.authConfig?.keyUrl && (
                 <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-200/60">
                   <span className="text-slate-500 font-medium">Developer Documentation:</span>
-                  <a
-                    href={configuringItem.authConfig.keyUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="font-semibold text-blue-600 hover:text-blue-700 flex items-center gap-1 hover:underline"
+                  <button
+                    type="button"
+                    onClick={() => void openProviderSite(configuringItem)}
+                    className="font-semibold text-blue-600 hover:text-blue-700 flex items-center gap-1 hover:underline cursor-pointer"
                   >
                     <span>Developer Console</span>
                     <ExternalLink size={11} />
-                  </a>
+                  </button>
                 </div>
               )}
             </div>
+
+            {authError && (
+              <div className="rounded-xl border border-red-200/90 bg-red-50 px-4 py-3 text-xs text-red-700 leading-relaxed flex items-start gap-2">
+                <AlertTriangle size={14} className="shrink-0 mt-0.5 text-red-500" />
+                <span>{authError}</span>
+              </div>
+            )}
 
             {/* ======================================================== */}
             {/* VIEW 1: ALREADY CONNECTED & MANAGING                     */}
@@ -1218,6 +1586,7 @@ export default function MarketplaceStudio() {
                       type="button"
                       onClick={() => {
                         setIsManagingConnected(false);
+                        setShowManualCredentials(true);
                       }}
                       className="px-4 py-2 text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-white border border-zinc-700/50 rounded-xl transition-all cursor-pointer shadow-xs"
                     >
@@ -1231,6 +1600,112 @@ export default function MarketplaceStudio() {
               /* VIEW 2: AUTHENTICATION FLOW BY SERVICE METHOD            */
               /* ======================================================== */
               <div className="space-y-4">
+                {/* ─── SIGN IN FIRST ─── */}
+                {configuringItem.authConfig?.method !== "none" && configuringItem.authConfig?.method !== "local_daemon" && configuringItem.authConfig?.method !== "local_path" && (
+                  <div className="p-4 sm:p-5 rounded-2xl bg-slate-50/80 border border-slate-200/90 space-y-3">
+                    <div className="space-y-1">
+                      <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                        <Key size={14} className="text-slate-500" />
+                        Sign in at {configuringItem.authConfig?.providerName || configuringItem.name} first
+                      </span>
+                      <p className="text-[11.5px] text-slate-600 leading-relaxed">
+                        {configuringItem.authConfig?.method === "oauth" || remoteAuthorizeReady(configuringItem)
+                          ? `Sign in opens the ${configuringItem.authConfig?.providerName || configuringItem.name} account page and connects this app when you approve it. A login on the website, by itself, leaves the card unconnected.`
+                          : `This app never marks ${configuringItem.name} connected from a press of Connect. Paste a real token or key below. The account turns green only after ${configuringItem.name} answers the credential check.`}
+                      </p>
+                    </div>
+                    {(configuringItem.authConfig?.method === "oauth" && (configuringItem.authConfig.oauthUrl || remoteMcpUrl(configuringItem))) || remoteAuthorizeReady(configuringItem) ? (
+                      <div className="space-y-2">
+                        {(showClientId || oauthNeedsClientId(configuringItem)) && (
+                          <label className="block space-y-1">
+                            <span className="text-[11px] font-semibold text-slate-700">OAuth Client ID</span>
+                            <input
+                              type="text"
+                              value={advancedClientId}
+                              onChange={(e) => setAdvancedClientId(e.target.value)}
+                              placeholder="Client ID from the provider's OAuth app"
+                              className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-xl text-slate-900 outline-none focus:border-slate-500"
+                            />
+                            <span className="block text-[10.5px] text-slate-500 leading-relaxed">
+                              Register <span className="font-mono">{OAUTH_LOOPBACK}</span> as the callback, paste the Client ID once, then press Sign in. It is remembered on this computer. You do not paste an access token.
+                            </span>
+                          </label>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleOneClickOAuth()}
+                          disabled={!isTauri() || isAuthorizingOAuth || busy}
+                          className="px-4 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white border border-blue-600 rounded-xl transition-all flex items-center gap-1.5 cursor-pointer shadow-2xs active:scale-95 disabled:opacity-40"
+                        >
+                          <ShieldCheck size={13} />
+                          <span>{isAuthorizingOAuth ? "Waiting for the provider…" : `Sign in with ${configuringItem.authConfig?.providerName || configuringItem.name}`}</span>
+                        </button>
+                        {manualSignInUrl(configuringItem) && (
+                          <button
+                            type="button"
+                            onClick={() => void openProviderSite(configuringItem)}
+                            className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 flex items-center gap-1 hover:underline cursor-pointer"
+                          >
+                            <span>{configuringItem.authConfig?.method === "oauth" ? "Open developer console" : "Open API keys"}</span>
+                            <ExternalLink size={11} />
+                          </button>
+                        )}
+                      </div>
+                    ) : manualSignInUrl(configuringItem) ? (
+                      <button
+                        type="button"
+                        onClick={() => void openProviderSite(configuringItem)}
+                        className="px-4 py-2 text-xs font-semibold bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-xl transition-all flex items-center gap-1.5 cursor-pointer shadow-2xs active:scale-95"
+                      >
+                        <Globe size={13} className="text-blue-600" />
+                        <span>Open {configuringItem.name} sign-in / API keys</span>
+                        <ExternalLink size={11} className="text-slate-400" />
+                      </button>
+                    ) : null}
+
+                    {/* Remote SSE MCP Server Advisory */}
+                    {configuringItem.mcpConfig?.transport === "sse" && (
+                      <div className="p-3 rounded-xl bg-amber-50/80 border border-amber-200/90 text-[11px] text-amber-900 leading-relaxed flex items-start gap-2">
+                        <AlertTriangle size={14} className="text-amber-600 shrink-0 mt-0.5" />
+                        <div>
+                          <strong>Remote SSE Server Note:</strong> If this remote MCP server enforces private IP whitelisting or custom bearer tokens on its public gateway, you can enter your custom token under the <em>Advanced Credentials</em> accordion below.
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Optional Collapsible Manual Credentials Toggle */}
+                {configuringItem.authConfig?.method !== "local_daemon" && configuringItem.authConfig?.method !== "local_path" && (
+                  <button
+                    type="button"
+                    onClick={() => setShowManualCredentials((prev) => !prev)}
+                    className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200/80 text-xs font-medium text-slate-600 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2">
+                      <Key size={13} className="text-slate-400" />
+                      <span>Enter credentials / API key</span>
+                    </div>
+                    {showManualCredentials ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  </button>
+                )}
+
+                {/* Close when manual credentials are not expanded */}
+                {!showManualCredentials && configuringItem.authConfig?.method !== "local_daemon" && configuringItem.authConfig?.method !== "local_path" && (
+                  <div className="flex items-center justify-end pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setConfiguringItemId(null)}
+                      className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                )}
+
+                {/* Manual Credentials Body (collapsible for non-local tools) */}
+                {(showManualCredentials || configuringItem.authConfig?.method === "local_daemon" || configuringItem.authConfig?.method === "local_path") && (
+                <div className="space-y-4 pt-1">
                 {/* ─── CASE A: OAUTH 2.0 REAL AUTHENTICATION ─── */}
                 {configuringItem.authConfig?.method === "oauth" && (
                   <div className="space-y-3.5">
@@ -1258,6 +1733,27 @@ export default function MarketplaceStudio() {
                           </div>
                         </div>
                       )}
+                      {(configuringItem.authConfig.tokenUrl || remoteMcpUrl(configuringItem)) && (
+                        <div className="pt-1 space-y-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleOneClickOAuth()}
+                            disabled={!isTauri() || isAuthorizingOAuth || busy}
+                            className="w-full px-3.5 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-500 text-white rounded-xl transition-all shadow-xs cursor-pointer disabled:opacity-40 flex items-center justify-center gap-1.5"
+                            title={isTauri() ? "Sign in on the provider site and connect automatically" : "Available in the desktop app"}
+                          >
+                            <ShieldCheck size={13} />
+                            <span>{isAuthorizingOAuth ? "Waiting for the provider…" : `Sign in with ${configuringItem.authConfig.providerName || configuringItem.name} (one click)`}</span>
+                          </button>
+                          <p className="text-[10px] text-slate-500 leading-relaxed">
+                            {(advancedClientId.trim() || resolveOAuthClientId(configuringItem))
+                              ? "A browser tab opens for consent. Approving it connects this app. You do not paste a token."
+                              : oauthNeedsClientId(configuringItem) || showClientId
+                                ? `Paste the Client ID above. The callback to register is ${OAUTH_LOOPBACK}.`
+                                : "Sign in opens the account page. If this app does not publish its own sign-in, paste a Client ID and press Sign in again."}
+                          </p>
+                        </div>
+                      )}
                     </div>
 
                     {/* Real Account Email / Identity Input */}
@@ -1282,15 +1778,14 @@ export default function MarketplaceStudio() {
                           OAuth Access Token / Bearer Key <span className="text-rose-500">*</span>
                         </label>
                         {configuringItem.authConfig?.keyUrl && (
-                          <a
-                            href={configuringItem.authConfig.keyUrl}
-                            target="_blank"
-                            rel="noreferrer"
+                          <button
+                            type="button"
+                            onClick={() => void openProviderSite(configuringItem)}
                             className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 flex items-center gap-1 hover:underline cursor-pointer"
                           >
                             <span>Open {configuringItem.authConfig.providerName || configuringItem.name} Console</span>
                             <ExternalLink size={11} />
-                          </a>
+                          </button>
                         )}
                       </div>
                       <div className="relative">
@@ -1614,11 +2109,79 @@ export default function MarketplaceStudio() {
                     </div>
                   </div>
                 )}
+                </div>
+                )}
               </div>
             )}
           </div>
         </div>
       )}
+
+      {showCustomForm ? (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-slate-200 p-6 space-y-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              submitCustomConnector();
+            }}
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Custom connector</h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  Add an MCP server that is not in the list. Sign in approves its account page. A login on the website does not connect it.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCustomForm(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-full hover:bg-slate-100 transition-colors cursor-pointer"
+                aria-label="Close"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <label className="block space-y-1">
+              <span className="text-[11px] font-semibold text-slate-600">App name</span>
+              <input
+                type="text"
+                value={customName}
+                onChange={(event) => setCustomName(event.target.value)}
+                placeholder="Acme"
+                autoFocus
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-xl text-slate-800 outline-none focus:border-slate-400"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11px] font-semibold text-slate-600">MCP server address</span>
+              <input
+                type="url"
+                value={customUrl}
+                onChange={(event) => setCustomUrl(event.target.value)}
+                placeholder="https://mcp.example.com/mcp"
+                className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-200 rounded-xl text-slate-800 outline-none focus:border-slate-400"
+              />
+            </label>
+            {customError ? <p className="text-xs text-rose-600" role="alert">{customError}</p> : null}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCustomForm(false)}
+                className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 rounded-xl cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 text-xs font-bold bg-zinc-800 hover:bg-zinc-700 text-white rounded-xl cursor-pointer"
+              >
+                Add connector
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
 
       {/* ─── BOT TEMPLATES DRAWER MODAL ─── */}
       {showBotTemplatesModal && (

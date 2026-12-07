@@ -1,6 +1,7 @@
 export type ScreenId =
   | "onboarding"
   | "chat"
+  | "team"
   | "bots"
   | "profiles"
   | "providers"
@@ -53,7 +54,7 @@ export type BotProfile = {
   allowFileWrite: boolean;
   requireApprovalExternal: boolean;
   requireApprovalWallet: boolean;
-  approvalMode: "auto" | "ask" | "manual";
+  approvalMode: "auto" | "ask" | "outcome" | "manual";
   stallTimeoutMs: number;
   workspaceFiles: string[];
   takeover: boolean;
@@ -125,7 +126,7 @@ export type ChatThread = {
   botProfileId: string;
   title: string;
   activeModelOverrideId: string | null;
-  status: "idle" | "running" | "paused" | "completed" | "error";
+  status: "idle" | "queued" | "running" | "paused" | "completed" | "error";
   compactedContextCapsule: string;
   isPinned: boolean;
   updatedAt: number;
@@ -159,7 +160,8 @@ export type Step = {
     | "plan"
     | "thinking"
     | "turn_activity"
-    | "harness2_pipeline";
+    | "harness2_pipeline"
+    | "shop_pick";
   actionPayload: StepPayload;
   executionLatencyMs: number;
   createdAt: number;
@@ -261,7 +263,7 @@ export type Skill = {
 
 export type DeclaredTool = { name: string; description: string };
 
-export type DesktopBit = { kind: string; label: string; target: string };
+export type DesktopBit = { kind: string; label: string; target: string; icon?: string };
 
 export type PluginPackage = {
   id: string;
@@ -342,6 +344,7 @@ export type WfNode = {
   prompt: string;
   status: "done" | "paused" | "pending" | "running" | "error";
   latencyMs: number;
+  dependsOn?: string[];
   customModelProvider?: CustomModelProvider;
   skillIds?: string[];
   pluginIds?: string[];
@@ -362,6 +365,8 @@ export type Workflow = {
   updatedAt: number;
   scheduleEnabled: boolean;
   lastFiredAt: number;
+  hookSecret?: string;
+  hookUrl?: string;
 };
 
 export type WorkflowRun = {
@@ -618,6 +623,8 @@ export type Snapshot = {
   steps: Step[];
   botGroups: BotGroup[];
   chiefBotId?: string;
+  /** Null until the team canvas is saved. An empty object means every line was cleared. */
+  teamReports?: Record<string, string> | null;
   delegationContracts?: DelegationContract[];
   delegationReports?: DelegationReport[];
   gatewayAudits: GatewayAudit[];
@@ -675,6 +682,7 @@ export type CommandResult = { snapshot: Snapshot; toast: string | null; installC
 
 export const RAIL: { id: ScreenId; label: string; group: "main" | "tail" }[] = [
   { id: "chat", label: "Bots & groups", group: "main" },
+  { id: "team", label: "Team", group: "main" },
   { id: "bots", label: "Messaging Gateway", group: "main" },
   { id: "providers", label: "Apps & providers", group: "main" },
   { id: "memory", label: "Memory", group: "main" },

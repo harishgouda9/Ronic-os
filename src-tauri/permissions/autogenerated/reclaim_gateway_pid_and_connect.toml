@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reclaim-gateway-pid-and-connect"
+description = "Enables the reclaim_gateway_pid_and_connect command without any pre-configured scope."
+commands.allow = ["reclaim_gateway_pid_and_connect"]
+
+[[permission]]
+identifier = "deny-reclaim-gateway-pid-and-connect"
+description = "Denies the reclaim_gateway_pid_and_connect command without any pre-configured scope."
+commands.deny = ["reclaim_gateway_pid_and_connect"]

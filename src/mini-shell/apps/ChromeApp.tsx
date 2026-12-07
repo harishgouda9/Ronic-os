@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Bookmark, History, Plus, RotateCw, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Bookmark, Download, History, Monitor, Plus, RotateCw, X } from "lucide-react";
 import { ipc, errorMessage, isTauri } from "../ipc";
 import { addBookmark, isBookmarked, loadBookmarks, removeBookmark, type MiniBookmark } from "../bookmarks";
 import type { ShellBoot, ShellState } from "../types";
@@ -23,25 +23,33 @@ export function ChromeApp({
   shell,
   pageAreaRef,
   compact = false,
+  expanded = false,
 }: {
   boot: ShellBoot;
   shell: ShellState;
   pageAreaRef: React.RefObject<HTMLDivElement | null>;
   compact?: boolean;
+  /** This dock's browser is living in the expanded window right now. */
+  expanded?: boolean;
 }) {
   const active = shell.tabs.find((tab) => tab.id === shell.activeTab) ?? null;
   const [address, setAddress] = useState(active?.url ?? "");
   const [error, setError] = useState<string | null>(null);
-  const [menu, setMenu] = useState<"none" | "bookmarks" | "history">("none");
+  const [menu, setMenu] = useState<"none" | "bookmarks" | "history" | "downloads">("none");
   const [bookmarks, setBookmarks] = useState<MiniBookmark[]>([]);
   const [history, setHistory] = useState<string[]>([]);
   const addressRef = useRef<HTMLInputElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const tabsRef = useRef<HTMLDivElement | null>(null);
   const botId = boot.botId;
 
   useEffect(() => {
     setAddress(active?.url ?? "");
   }, [active?.id, active?.url]);
+
+  useEffect(() => {
+    tabsRef.current?.querySelector<HTMLElement>(".msh-tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [shell.activeTab, shell.tabs.length]);
 
   useEffect(() => {
     setBookmarks(loadBookmarks(botId));
@@ -100,29 +108,42 @@ export function ChromeApp({
 
   return (
     <div className="msh-chrome">
-      <div className="msh-tabstrip" role="tablist" aria-label="Chrome tabs">
-        {shell.tabs.map((tab) => (
-          <div
-            key={tab.id}
-            role="tab"
-            aria-selected={tab.id === shell.activeTab}
-            className={`msh-tab ${tab.id === shell.activeTab ? "on" : ""}`}
-            onClick={() => run(ipc.focusTab(tab.id, botId))}
-            title={tab.url}
-          >
-            <span className="msh-tab-title">{tab.title || safeHost(tab.url)}</span>
-            <button
-              className="msh-tab-close"
-              aria-label={`Close ${tab.title}`}
-              onClick={(event) => {
-                event.stopPropagation();
-                run(ipc.closeTab(tab.id, botId));
-              }}
+      <div className="msh-tabstrip">
+        <div
+          ref={tabsRef}
+          className="msh-tabs-scroll"
+          role="tablist"
+          aria-label="Chrome tabs"
+          onWheel={(event) => {
+            const el = event.currentTarget;
+            if (el.scrollWidth > el.clientWidth && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+              el.scrollLeft += event.deltaY;
+            }
+          }}
+        >
+          {shell.tabs.map((tab) => (
+            <div
+              key={tab.id}
+              role="tab"
+              aria-selected={tab.id === shell.activeTab}
+              className={`msh-tab ${tab.id === shell.activeTab ? "on" : ""}`}
+              onClick={() => run(ipc.focusTab(tab.id, botId))}
+              title={tab.url}
             >
-              <X size={11} aria-hidden />
-            </button>
-          </div>
-        ))}
+              <span className="msh-tab-title">{tab.title || safeHost(tab.url)}</span>
+              <button
+                className="msh-tab-close"
+                aria-label={`Close ${tab.title}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  run(ipc.closeTab(tab.id, botId));
+                }}
+              >
+                <X size={11} aria-hidden />
+              </button>
+            </div>
+          ))}
+        </div>
         <button
           className="msh-tab-new"
           aria-label="New tab"
@@ -210,6 +231,36 @@ export function ChromeApp({
         </div>
         <div className="msh-drop-wrap">
           <button
+            className={`msh-tool ${menu === "downloads" ? "starred" : ""}`}
+            aria-label="Downloads"
+            title="Downloads"
+            aria-expanded={menu === "downloads"}
+            onClick={() => setMenu((current) => (current === "downloads" ? "none" : "downloads"))}
+          >
+            <Download size={13} aria-hidden />
+            {!compact ? <span style={{ fontSize: 10 }}>Downloads</span> : null}
+          </button>
+          {menu === "downloads" ? (
+            <div className="msh-drop" role="menu" aria-label="Downloads">
+              <div className="msh-drop-head">
+                <span>Downloads</span>
+                <span>{shell.downloads?.length ?? 0}</span>
+              </div>
+              {(shell.downloads?.length ?? 0) === 0 ? (
+                <p className="msh-drop-empty">Nothing yet — files this bot downloads land in workspace/downloads.</p>
+              ) : (
+                shell.downloads?.map((item) => (
+                  <button key={item.path} className="msh-drop-row" title={item.path} onClick={() => run(ipc.setApp("files", botId))}>
+                    <Download size={11} aria-hidden />
+                    <span className="msh-drop-url">{item.name}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          ) : null}
+        </div>
+        <div className="msh-drop-wrap">
+          <button
             className={`msh-tool ${menu === "history" ? "starred" : ""}`}
             aria-label="History"
             title="History"
@@ -243,7 +294,13 @@ export function ChromeApp({
         </span>
       </div>
       <div ref={pageAreaRef} className="msh-page-area">
-        {shell.tabs.length === 0 ? (
+        {expanded ? (
+          <div className="msh-page-note" role="status">
+            <Monitor size={22} aria-hidden />
+            <p>This computer is expanded to its own window.</p>
+            <span>Close that window and the browser docks back here.</span>
+          </div>
+        ) : shell.tabs.length === 0 ? (
           <div className="msh-page-empty">
             <span aria-hidden>🌐</span>
             <p>No tabs yet</p>

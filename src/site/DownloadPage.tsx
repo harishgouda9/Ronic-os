@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from "react";
-import { siteRecovery, siteResetPassword, siteSession, siteSignIn, siteSignOut, siteSignUp, siteUpdatePassword, startSiteAccount, subscribeSiteAccount } from "./account";
+import { siteRecovery, siteResendConfirmation, siteResetPassword, siteSession, siteSignIn, siteSignOut, siteSignUp, siteUpdatePassword, startSiteAccount, subscribeSiteAccount } from "./account";
 import { doorStatus, MCP_URL, toolNames } from "./door";
 import { CHECKSUMS_URL, downloads, primaryDownload, type Download } from "./downloads";
 import "./download.css";
@@ -10,7 +10,7 @@ const SCREENS: { name: string; why: string; features: { name: string; detail: st
   { name: "Apps & providers", why: "You need the model accounts you already pay for beside the chat, without a second bill for the same models.", features: [{ name: "Your keys", detail: "Keys stay in the provider accounts you connect." }, { name: "Apps beside the chat", detail: "ChatGPT, Claude, and the other connected web apps sit next to the conversation." }, { name: "Login is not MCP", detail: "Opening an app is a site session. An MCP connection is a separate step." }], benefit: "The desk uses the accounts you already have." },
   { name: "Memory", why: "You need the desk to remember the work, and you need those notes to stay on this computer.", features: [{ name: "Local database", detail: "Memory lives here. Search does not ship the vault out to answer a question." }, { name: "A bot's own note", detail: "A bot can rewrite its own note. It cannot replace a note that belongs to another bot." }, { name: "You can still edit", detail: "You can open any note and change it yourself." }], benefit: "The next session starts from the notes, on this computer." },
   { name: "Skills & Capabilities", why: "You need a job you taught once to run again, with the permission you actually gave it.", features: [{ name: "Playbook skills", detail: "A skill is a playbook the bot can run again." }, { name: "Scoped plugins", detail: "Plugins stay inside the permission you set." }, { name: "MCP tool servers", detail: "Tool servers are listed in this studio with the permission each one has." }], benefit: "Teach it once. You can see what it is allowed to run." },
-  { name: "MCP & ACP mesh", why: "You need ChatGPT, Claude, or another agent to call this desktop. A website login does not do that.", features: [{ name: "Public connector", detail: "The address to paste is https://ronicos.vercel.app/mcp. ChatGPT and Claude fetch it from their own servers." }, { name: "Where to paste it", detail: "ChatGPT uses its apps settings. Claude uses custom connectors. Gemini web has no custom MCP connector for consumer accounts." }, { name: "A real check", detail: "Check connection asks this website's door and shows the desktop's tools only when a computer is connected." }], benefit: "You make the connection. The page shows the door's real reply." },
+  { name: "MCP & ACP mesh", why: "You need ChatGPT, Claude, or another agent to call this desktop. A website login does not do that.", features: [{ name: "Public connector", detail: "Copy the public MCP URL from the desktop Dock. It shows the stable address when this computer is connected through it." }, { name: "Where to paste it", detail: "ChatGPT uses its apps settings. Claude uses custom connectors. Gemini uses Settings → Connected Apps → Add a custom app." }, { name: "A real check", detail: "Check connection asks this website's door and shows the desktop's tools only when a computer is connected." }], benefit: "You make the connection. The page shows the door's real reply." },
   { name: "Harness²", why: "You need short edits to stay on a cheaper lane and heavier coding to step up, in the same window.", features: [{ name: "Same window", detail: "Harness² is the stronger coding lane beside the chat." }, { name: "Step up the model", detail: "Short changes can stay on a cheaper or local model. Heavier work can move to the harness." }, { name: "No second vault", detail: "It does not get its own copy of the vault." }], benefit: "You stay in the loop on what the heavier lane spends." },
   { name: "Bot fleet", why: "You need more than one bot, and you still need one owner.", features: [{ name: "One list", detail: "See the bots you run without opening another app." }, { name: "Handoff across bots", detail: "A chief can hand work from one scoped bot to another." }, { name: "Separate notes and keys", detail: "One bot cannot take another's notes or keys." }], benefit: "The fleet can grow. The owner stays you." },
   { name: "Coding agents", why: "You need a coding agent, a CLI, or Cursor to receive the task, not the machine.", features: [{ name: "Context copy", detail: "A short sheet packs the goal, the files, and the constraint." }, { name: "Vault stays here", detail: "The agent does not receive the vault." }, { name: "Your editor", detail: "You keep the editor and the accounts you already use." }], benefit: "The agent gets the sheet. The desktop keeps the rest." },
@@ -20,7 +20,7 @@ const SCREENS: { name: string; why: string; features: { name: string; detail: st
   { name: "Wallet & trading", why: "You need a place to practice, and you need a live payment to wait for your signature.", features: [{ name: "Sandbox", detail: "Practice without a live signature." }, { name: "Live signed rail", detail: "A live rail is a choice. The header shows which state you are in." }, { name: "Spend rules", detail: "Spend rules live in Settings, on this computer." }], benefit: "Money moves when you sign." },
   { name: "Profile", why: "You need the desktop to know the person it answers to.", features: [{ name: "The owner", detail: "Profile is that person. Bots are not the owner." }, { name: "Scoped under you", detail: "A bot, a channel, or a connected app does not become you." }, { name: "The same account", detail: "Sign in here. The installed app uses that account on the Plan screen." }], benefit: "The bots work under you." },
   { name: "Self-repair", why: "You need to see a fix when the desk breaks, instead of a silent process changing things.", features: [{ name: "A visible screen", detail: "Self-repair reports what it can fix." }, { name: "Doctor and failover", detail: "Settings holds those controls." }, { name: "Your decision", detail: "You decide what it may change. It does not get a free pass at the vault." }], benefit: "You can read what it is doing before it changes the desk." },
-  { name: "Plan & setup", why: "You need the local app free, and a paid desk only when you choose it inside the app.", features: [{ name: "Starter", detail: "The desktop is free to install, with local memory and the providers you connect." }, { name: "Pro", detail: "$14/mo or ₹999/mo, or $120/yr and ₹9,990/yr, billed from the Plan screen." }, { name: "Founder Pass", detail: "$149 once or ₹11,999 once, capped at 500. Cloud runners are $19/mo and appear only when that cluster is connected." }], benefit: "Install first. Pay from the Plan screen after you sign in." },
+  { name: "Plan & setup", why: "You need the local app free, and a paid desk only when you choose it inside the app.", features: [{ name: "Starter", detail: "The desktop is free to install, with local memory and the providers you connect." }, { name: "Pro", detail: "$10/mo or $120/yr, billed from the Plan screen. Pro is a card subscription." }, { name: "Founder Pass", detail: "$149 once or ₹11,999 once, capped at 500. Cloud runners are $19/mo and appear only when that cluster is connected." }], benefit: "Install first. Pay from the Plan screen after you sign in." },
   { name: "Settings", why: "You need to set the desk once and stop repeating the same choices.", features: [{ name: "Look and data", detail: "Theme, density, the project, the vault, and memory live here." }, { name: "Approvals", detail: "Auto, ask, or manual is one choice." }, { name: "Paths you can read", detail: "Computer profiles, wallet spend rules, updates, local backups, and the paths for CLIs, skills, and the computer are listed." }], benefit: "The rules sit in one screen, on this computer." },
 ];
 
@@ -77,19 +77,21 @@ function DoorCheck() {
         }),
       });
       const text = await opened.text();
-      const door = doorStatus(opened.status, text);
-      setStatus(door.ok ? `Connected. ${door.detail}` : door.detail);
+      const door = doorStatus(opened.status, text, opened.headers.get("www-authenticate") || "");
+      setStatus(door.detail);
       const session = opened.headers.get("mcp-session-id");
-      if (!door.ok || !session) return;
+      if (!door.ok || !opened.ok) return;
+      const rpcHeaders: Record<string, string> = { ...headers, "mcp-protocol-version": "2024-11-05" };
+      if (session) rpcHeaders["mcp-session-id"] = session;
       try {
         await fetch("/mcp", {
           method: "POST",
-          headers: { ...headers, "mcp-session-id": session },
+          headers: rpcHeaders,
           body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
         });
         const listed = await fetch("/mcp", {
           method: "POST",
-          headers: { ...headers, "mcp-session-id": session },
+          headers: rpcHeaders,
           body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
         });
         setTools(toolNames(await listed.text()));
@@ -113,7 +115,7 @@ function DoorCheck() {
         <button type="button" className="site-btn ghost" onClick={copy}>{copied ? "Copied" : "Copy URL"}</button>
         <button type="button" className="site-btn" onClick={check} disabled={busy} aria-busy={busy}>{busy ? "Checking…" : "Check connection"}</button>
       </div>
-      <p>Paste this into ChatGPT or Claude. Check connection calls this website and shows the reply it gets.</p>
+      <p>Use this URL when your desktop Dock shows the same address. If the tunnel is offline, open Ronic OS and copy its current MCP URL.</p>
       {status ? <p role="status">{status}</p> : null}
       {tools.length ? <p>Tools: {tools.join(", ")}</p> : null}
     </div>
@@ -128,13 +130,20 @@ function SiteAccount() {
   const [password, setPassword] = useState("");
   const [nextPassword, setNextPassword] = useState("");
   const [note, setNote] = useState("");
+  const [confirmEmailPending, setConfirmEmailPending] = useState(false);
+  const [resendNote, setResendNote] = useState("");
   const [busy, setBusy] = useState(false);
   const ready = email.trim().includes("@") && password.length >= 8;
 
   useEffect(() => { startSiteAccount(); }, []);
 
   function finish(message: string) {
-    setNote(message);
+    if (message.startsWith("CONFIRM_EMAIL_REQUIRED")) {
+      setConfirmEmailPending(true);
+      setNote(message.replace(/^CONFIRM_EMAIL_REQUIRED:\s*/, ""));
+    } else {
+      setNote(message);
+    }
     setBusy(false);
   }
 
@@ -172,12 +181,52 @@ function SiteAccount() {
               <button type="button" className="site-btn ghost" disabled={busy} onClick={() => { setBusy(true); void siteSignOut().then(() => finish("Signed out.")); }}>Sign out</button>
             </div>
           </div>
+        ) : confirmEmailPending ? (
+          <div className="site-confirm-box">
+            <span className="site-confirm-badge">Action Required</span>
+            <h3>Check your inbox for confirmation</h3>
+            <p className="site-confirm-desc">
+              We sent a verification link to <strong>{email}</strong>. Please open your email inbox (and check your spam/junk folder) and click the link to confirm your account and sign in.
+            </p>
+            {resendNote ? <p className="site-confirm-resend" role="status">{resendNote}</p> : null}
+            <div className="site-auth-actions">
+              <button
+                type="button"
+                className="site-btn"
+                disabled={busy}
+                onClick={() => {
+                  setBusy(true);
+                  setResendNote("");
+                  void siteResendConfirmation(email, window.location.origin)
+                    .then((msg) => setResendNote(msg))
+                    .catch((err) => setResendNote(err instanceof Error ? err.message : String(err)))
+                    .finally(() => setBusy(false));
+                }}
+              >
+                {busy ? "Sending…" : "Resend confirmation email"}
+              </button>
+              <button
+                type="button"
+                className="site-btn ghost"
+                onClick={() => {
+                  setConfirmEmailPending(false);
+                  setResendNote("");
+                  setNote("");
+                }}
+              >
+                Back to Sign in
+              </button>
+            </div>
+          </div>
         ) : (
           <form
             onSubmit={(event) => {
               event.preventDefault();
               setBusy(true);
-              void siteSignIn(email, password).then((message) => finish(message || "Signed in.")).catch((error) => finish(error instanceof Error ? error.message : "Sign-in failed."));
+              setResendNote("");
+              void siteSignIn(email, password)
+                .then((message) => finish(message || "Signed in."))
+                .catch((error) => finish(error instanceof Error ? error.message : "Sign-in failed."));
             }}
           >
             <h3>Sign in</h3>
@@ -192,7 +241,10 @@ function SiteAccount() {
                 disabled={busy || !ready}
                 onClick={() => {
                   setBusy(true);
-                  void siteSignUp(email, password, window.location.origin).then((message) => finish(message || "Account created. You are signed in.")).catch((error) => finish(error instanceof Error ? error.message : "The account could not be created."));
+                  setResendNote("");
+                  void siteSignUp(email, password, window.location.origin)
+                    .then((message) => finish(message || "Account created. Check your inbox for confirmation link."))
+                    .catch((error) => finish(error instanceof Error ? error.message : "The account could not be created."));
                 }}
               >Create account</button>
             </div>
@@ -207,7 +259,11 @@ function SiteAccount() {
             >Forgot password</button>
           </form>
         )}
-        {note ? <p role="status">{note}</p> : null}
+        {note && !confirmEmailPending ? (
+          <p className={`site-auth-note ${note.toLowerCase().includes("rate limit") || note.includes("RATE_LIMIT") || note.includes("security purposes") ? "warning" : ""}`} role="status">
+            {note.replace(/^RATE_LIMIT:\s*/, "")}
+          </p>
+        ) : null}
       </dialog>
     </>
   );
@@ -386,8 +442,8 @@ export function DownloadPage() {
             </article>
             <article className="site-card">
               <h3>Pro</h3>
-              <p className="site-price" key={inr ? "p-inr" : "p-usd"}>{inr ? "₹999/mo" : "$14/mo"}</p>
-              <p>{inr ? "₹9,990/yr with UPI." : "$120/yr with a card."} Paid from the Plan screen in the app.</p>
+              <p className="site-price" key={inr ? "p-inr" : "p-usd"}>$10/mo</p>
+              <p>{inr ? "Pro is a card subscription ($120/yr). UPI buys the Founder Pass." : "$120/yr with a card."} Paid from the Plan screen in the app.</p>
               <a className="site-btn ghost" href={file.href}>Install to subscribe</a>
             </article>
             <article className="site-card featured">
@@ -414,6 +470,10 @@ export function DownloadPage() {
               <a href={CHECKSUMS_URL} target="_blank" rel="noopener noreferrer" className="site-verify-link">
                 SHA-256 Checksums
               </a>
+              {" · "}
+              <a href="/privacy" className="site-verify-link">Privacy Policy</a>
+              {" · "}
+              <a href="/terms" className="site-verify-link">Terms of Service</a>
             </p>
           </div>
           <a className="site-btn" href={file.href}>Download for {file.label}</a>

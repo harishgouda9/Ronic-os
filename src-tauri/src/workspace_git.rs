@@ -1,44 +1,175 @@
 use crate::capabilities::SkillDraft;
+use crate::coding_agents::{self, Agent};
 use crate::db::{self, kv_get};
 use crate::error::{err, Result};
 use crate::redact::redact;
-use crate::util::{broadcast_to_terminal, confined_join, run_capture, run_capture_stream_env_cancel, which};
+use crate::util::{append_output_tail, broadcast_to_terminal, confined_join, run_capture, run_capture_stream_env_cancel, which};
 use crate::workspace_bridge;
 use crate::AppState;
-use rusqlite::params;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 
 static MODELS_CACHE: Mutex<Vec<(String, Instant, Vec<Value>)>> = Mutex::new(Vec::new());
-static CANCEL_DISPATCH: AtomicBool = AtomicBool::new(false);
+static ACTIVE_RUN: Mutex<Option<ActiveRun>> = Mutex::new(None);
+
+struct ChatHandoff<'a> {
+    bot: &'a str,
+    progress: &'a dyn Fn(&str, bool),
+}
+
+fn run_heartbeat(
+    agent: &str, elapsed: Duration, since_activity: Option<Duration>, last_beat: &Cell<u64>,
+    progress: &dyn Fn(&str, bool),
+) {
+    let beat = elapsed.as_secs() / 15;
+    if beat <= last_beat.get() {
+        return;
+    }
+    let chat_update = beat / 8 > last_beat.replace(beat) / 8;
+    let elapsed = elapsed.as_secs();
+    let detail = match since_activity {
+        Some(age) => format!("{}s since agent activity", age.as_secs()),
+        None => "waiting for agent activity".into(),
+    };
+    progress(&format!("{agent} is still running · {}m {:02}s elapsed · {detail}", elapsed / 60, elapsed % 60), chat_update);
+}
+
+#[derive(Clone)]
+struct ActiveRun {
+    id: String,
+    agent: String,
+    bot: Option<String>,
+    started_at: i64,
+    cancelled: Arc<AtomicBool>,
+    permissions: Arc<Mutex<HashMap<String, mpsc::Sender<bool>>>>,
+}
+
+struct RunGuard(ActiveRun);
+
+impl RunGuard {
+    fn start(id: &str, agent: &str, bot: Option<&str>) -> Result<Self> {
+        let mut active = ACTIVE_RUN.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(run) = active.as_ref() {
+            return Err(err(format!("{} is already running. Wait for it or stop that run first.", run.agent)));
+        }
+        if id.len() > 80 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+            return Err(err("Invalid coding run ID."));
+        }
+        let run = ActiveRun {
+            id: if id.is_empty() { crate::util::nid("coding") } else { id.into() },
+            agent: agent.into(), bot: bot.map(str::to_string), started_at: crate::util::now_ms(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            permissions: Arc::new(Mutex::new(HashMap::new())),
+        };
+        *active = Some(run.clone());
+        Ok(Self(run))
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        *ACTIVE_RUN.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+fn cancel_run(id: &str, bot: Option<&str>) -> (String, Value) {
+    let active = ACTIVE_RUN.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(run) = active.as_ref().filter(|run| {
+        (id.is_empty() || run.id == id) && (run.bot.is_none() || run.bot.as_deref() == bot)
+    }) {
+        run.cancelled.store(true, Ordering::Relaxed);
+        return (format!("Stopping {}…", run.agent), json!({"cancelled": true, "runId": run.id}));
+    }
+    ("No matching coding run is active.".into(), json!({"cancelled": false}))
+}
+
+fn resolve_permission(run_id: &str, request_id: &str, allow: bool) -> bool {
+    let active = ACTIVE_RUN.lock().unwrap_or_else(|error| error.into_inner());
+    active.as_ref().filter(|run| {
+        run.id == run_id && run.bot.is_none() && !run.cancelled.load(Ordering::Relaxed)
+    }).and_then(|run| run.permissions.lock().ok()?.remove(request_id))
+        .is_some_and(|reply| reply.send(allow).is_ok())
+}
+
+fn agent_list(conn: &rusqlite::Connection, desktop: bool) -> Result<Value> {
+    let agents = coding_agents::catalog(conn)?;
+    let saved = kv_get(conn, "ide_agent")?.unwrap_or_default();
+    Ok(json!({
+        "agents": agents.iter().map(|agent| agent.info(desktop)).collect::<Vec<_>>(),
+        "defaultAgent": coding_agents::selected(&agents, &saved).map(|agent| &agent.id),
+    }))
+}
+
+pub(crate) fn control_coding_agents(state: &AppState, bot: &str, action: &str, run_id: &str) -> Result<Value> {
+    match action {
+        "list" => agent_list(&guard(state), false),
+        "status" => {
+            let active = ACTIVE_RUN.lock().unwrap_or_else(|error| error.into_inner());
+            Ok(json!({"run": active.as_ref().filter(|run| run.bot.is_none() || run.bot.as_deref() == Some(bot)).map(|run| json!({
+                "runId": run.id, "agent": run.agent, "startedAt": run.started_at,
+                "status": if run.cancelled.load(Ordering::Relaxed) { "stopping" } else { "running" },
+            }))}))
+        }
+        "cancel" => {
+            let (message, mut payload) = cancel_run(run_id, Some(bot));
+            payload["message"] = json!(message);
+            Ok(payload)
+        }
+        _ => Err(err("Coding agent actions are list, status, and cancel.")),
+    }
+}
 
 pub fn perform(state: &AppState, action: &str, path: &str, agent: &str, prompt: &str) -> Result<(String, Value)> {
-    if action == "cancel" {
-        CANCEL_DISPATCH.store(true, Ordering::SeqCst);
-        return Ok(("Stopping active coding agent…".into(), json!({ "cancelled": true })));
+    match action {
+        "list_agents" => return Ok((String::new(), agent_list(&guard(state), true)?)),
+        "save_agent" => {
+            let conn = guard(state);
+            let id = coding_agents::save(&conn, agent, prompt)?;
+            let mut list = agent_list(&conn, true)?;
+            list["savedAgent"] = json!(id);
+            return Ok(("Coding agent saved.".into(), list));
+        }
+        "remove_agent" => {
+            let conn = guard(state);
+            coding_agents::remove(&conn, agent)?;
+            return Ok(("Coding agent settings updated.".into(), agent_list(&conn, true)?));
+        }
+        "cancel" => return Ok(cancel_run(path, None)),
+        "resolve_permission" if matches!(prompt, "allow" | "deny") => {
+            return Ok((String::new(), json!({"applied": resolve_permission(path, agent, prompt == "allow")})));
+        }
+        "list_models" | "sync_harness" | "dispatch" => {
+            let conn = guard(state);
+            let agents = coding_agents::catalog(&conn)?;
+            let agent = coding_agents::lookup(&agents, agent)?;
+            if action == "list_models" {
+                drop(conn);
+                if agent.acp {
+                    return Ok((String::new(), json!({"agent": agent.id, "models": []})));
+                }
+                return list_harness_models(&agent.id, &agent.program, path == "refresh");
+            }
+            let root = db::settings_of(&conn)?.project_root;
+            drop(conn);
+            if action == "sync_harness" {
+                if !agent.syncs_context() {
+                    return Ok((format!("{} reads MCP configuration from its own launcher.", agent.label), json!({})));
+                }
+                return sync_harness(state, &root, &agent.id, &agent.program);
+            }
+            let cwd = project_dir(&root)?;
+            return dispatch(state, &cwd, agent, parse_dispatch_input(prompt), path, None, || false);
+        }
+        _ => {}
     }
-    let (cwd, settings_agent) = {
-        let conn = guard(state);
-        let settings = db::settings_of(&conn).unwrap_or_default();
-        let cwd = project_dir(&settings.project_root, &state.home);
-        let binary = match agent {
-            "claude" => settings.claude_path,
-            "aider" => settings.aider_path,
-            "opencode" => settings.opencode_path,
-            "codex" => settings.codex_path,
-            "gemini" => settings.gemini_path,
-            "cursor" => app_path(&conn, "app_cursor"),
-            "vscode" => app_path(&conn, "app_vscode"),
-            _ => String::new(),
-        };
-        (cwd, binary)
-    };
+    let cwd = project_dir(&db::settings_of(&guard(state))?.project_root)?;
     match action {
         "status" => status(&cwd, state),
         "stage" => stage(&cwd, path, state),
@@ -49,10 +180,8 @@ pub fn perform(state: &AppState, action: &str, path: &str, agent: &str, prompt: 
         "git_init" => git_init(&cwd, state),
         "tree" => project_tree(&cwd, path),
         "read_file" => read_project_file(&cwd, path),
-        "write_file" => write_project_file(&cwd, path, prompt),
-        "sync_harness" => sync_harness(state, &cwd, agent, &settings_agent),
-        "list_models" => list_harness_models(agent, &settings_agent, path == "refresh"),
-        "dispatch" => dispatch(state, &cwd, agent, prompt, &settings_agent),
+        "write_file" => write_project_file(&cwd, path, prompt, false),
+        "create_file" => write_project_file(&cwd, path, "", true),
         _ => Err(err("unknown git action")),
     }
 }
@@ -390,6 +519,7 @@ fn read_project_file(cwd: &Path, path: &str) -> Result<(String, Value)> {
     }
     let raw = String::from_utf8_lossy(&bytes).to_string();
     let clean = redact(&raw);
+    let read_only = clean != raw || std::str::from_utf8(&bytes).is_err();
     let lines = clean.lines().count();
     Ok((
         String::new(),
@@ -400,11 +530,12 @@ fn read_project_file(cwd: &Path, path: &str) -> Result<(String, Value)> {
             "lines": lines,
             "binary": false,
             "truncated": false,
+            "readOnly": read_only,
         }),
     ))
 }
 
-fn write_project_file(cwd: &Path, path: &str, content: &str) -> Result<(String, Value)> {
+fn write_project_file(cwd: &Path, path: &str, content: &str, create: bool) -> Result<(String, Value)> {
     let rel = safe_rel(path)?;
     if secret_path(&rel) {
         return Err(err("Secret files cannot be edited from the inline viewer."));
@@ -413,20 +544,38 @@ fn write_project_file(cwd: &Path, path: &str, content: &str) -> Result<(String, 
         return Err(err("File content exceeds 500KB limit."));
     }
     let target = confined_join(cwd, &rel)?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
+    let root = cwd.canonicalize()?;
+    let existing = target.ancestors().find(|entry| entry.symlink_metadata().is_ok())
+        .ok_or_else(|| err("Project folder is not readable."))?;
+    if !existing.canonicalize()?.starts_with(root) {
+        return Err(err("That path is outside the project."));
     }
-    fs::write(&target, content.as_bytes())?;
+    if create {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::OpenOptions::new().write(true).create_new(true).open(&target)
+            .map_err(|error| err(format!("Could not create {rel}: {error}")))?;
+    } else {
+        if target.metadata()?.len() > 300_000 {
+            return Err(err("This file is too large to edit inline."));
+        }
+        let existing = fs::read_to_string(&target)?;
+        if existing.contains('\0') || redact(&existing) != existing {
+            return Err(err("Files with hidden content cannot be edited inline."));
+        }
+        fs::write(&target, content.as_bytes())?;
+    }
     Ok((
         format!("Saved {rel}."),
         json!({ "path": rel, "bytes": content.len() }),
     ))
 }
 
-fn sync_harness(state: &AppState, cwd: &Path, agent: &str, binary: &str) -> Result<(String, Value)> {
+fn sync_harness(state: &AppState, project: &str, agent: &str, binary: &str) -> Result<(String, Value)> {
     let report = {
         let conn = guard(state);
-        workspace_bridge::sync_harness_capabilities(&conn, &state.home, agent, binary, &cwd.display().to_string())
+        workspace_bridge::sync_harness_capabilities(&conn, &state.home, agent, binary, project)
             .map_err(err)?
     };
     let skills = report.get("skillsCount").and_then(Value::as_u64).unwrap_or(0);
@@ -601,7 +750,7 @@ fn parse_dispatch_input(raw: &str) -> DispatchRequest {
             if val.get("__ronicDispatch").and_then(Value::as_bool) == Some(true) {
                 let text = val.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 let inject_context = val.get("injectContext").and_then(Value::as_bool).unwrap_or(true);
-                let auto_approve = val.get("autoApprove").and_then(Value::as_bool).unwrap_or(true);
+                let auto_approve = val.get("autoApprove").and_then(Value::as_bool) == Some(true);
                 let fast_context = val.get("fastContext").and_then(Value::as_bool).unwrap_or(true);
                 let model = val.get("model").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 let effort = val.get("effort").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -633,7 +782,7 @@ fn parse_dispatch_input(raw: &str) -> DispatchRequest {
     DispatchRequest {
         text: trimmed.to_string(),
         inject_context: true,
-        auto_approve: true,
+        auto_approve: false,
         fast_context: true,
         model: String::new(),
         effort: String::new(),
@@ -643,38 +792,73 @@ fn parse_dispatch_input(raw: &str) -> DispatchRequest {
     }
 }
 
-fn dispatch(state: &AppState, cwd: &Path, agent: &str, raw_prompt: &str, binary: &str) -> Result<(String, Value)> {
-    let req = parse_dispatch_input(raw_prompt);
+fn dispatch(
+    state: &AppState, cwd: &Path, agent: &Agent, req: DispatchRequest, run_id: &str,
+    handoff: Option<ChatHandoff<'_>>, stop_turn: impl Fn() -> bool,
+) -> Result<(String, Value)> {
     if req.text.is_empty() {
         return Err(err("write a task before dispatch"));
     }
-    if req.text.len() > 8_000 {
+    if req.text.len() > 10_000 {
         return Err(err("that task is too long"));
     }
+    if !req.model.is_empty() && !req.model.eq_ignore_ascii_case("auto") && valid_model_flag(&req.model).is_none() {
+        return Err(err("Use a valid model ID for this coding agent."));
+    }
+    agent.require_ready()?;
+    let run = RunGuard::start(run_id, &agent.id, handoff.as_ref().map(|chat| chat.bot))?;
+    let app = state.app_handle.lock().ok().and_then(|guard| guard.clone());
+    let started = Instant::now();
+    let last_beat = Cell::new(0);
+    let last_activity = Cell::new(None::<Instant>);
+    let activity = || last_activity.set(Some(Instant::now()));
+    let progress = |message: &str, chat_update| {
+        if let Some(chat) = &handoff {
+            (chat.progress)(message, chat_update);
+        } else if let Some(app) = &app {
+            let _ = app.emit_to("main", "coding-agent-stream", json!({
+                "runId": run.0.id, "agent": agent.id, "progress": message,
+            }));
+        }
+    };
+    let stop = || {
+        if run.0.cancelled.load(Ordering::Relaxed) || stop_turn() {
+            return true;
+        }
+        run_heartbeat(&agent.label, started.elapsed(), last_activity.get().map(|at| at.elapsed()), &last_beat, &progress);
+        false
+    };
+    if let Some(chat) = &handoff {
+        (chat.progress)(&format!("Handing the task to {}.", agent.label), true);
+    }
+    let before = working_tree(cwd).ok();
+    let project = cwd.display().to_string();
 
-    // Fast cached sync (0ms when synced recently) + lean prompt when fast_context is ON.
     let (sync_report, final_prompt, context_file) = {
         let conn = guard(state);
-        let cwd_str = cwd.display().to_string();
-        let sync = workspace_bridge::sync_harness_capabilities_fast(&conn, &state.home, agent, binary, &cwd_str)
-            .unwrap_or_else(|_| json!({}));
+        let sync = if agent.syncs_context() {
+            workspace_bridge::sync_harness_capabilities_fast(&conn, &state.home, &agent.id, &agent.program, &project)
+                .unwrap_or_else(|error| json!({"warnings": [error]}))
+        } else {
+            json!({})
+        };
         let ctx_path = sync
             .get("contextFile")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        // Aider has no native MCP, so always give it full inline context when inject_context is on.
-        let use_fast = req.fast_context && agent != "aider";
         let prompt_body = if req.inject_context {
             workspace_bridge::build_coding_dispatch_prompt(
                 &conn,
                 &state.home,
-                &cwd_str,
+                &project,
                 &req.text,
                 &req.history_summary,
                 &req.attached_files,
                 &req.selected_skills,
-                use_fast,
+                req.fast_context && agent.id != "aider",
+                &ctx_path,
+                agent.syncs_context() && agent.id != "aider",
             )
         } else {
             req.text.clone()
@@ -682,116 +866,139 @@ fn dispatch(state: &AppState, cwd: &Path, agent: &str, raw_prompt: &str, binary:
         (sync, prompt_body, ctx_path)
     };
 
-    if matches!(agent, "cursor" | "vscode") {
-        let path = binary.trim();
-        if path.is_empty() || !Path::new(path).is_file() {
-            return Err(err(format!("{agent} is not installed. Scan this computer, or set the program path.")));
-        }
-        if agent == "cursor" {
-            if let Some(agent_bin) = cursor_agent_program(path) {
-                let program = agent_bin.display().to_string();
-                let mut args = vec!["-p".into()];
-                if !req.model.is_empty() && req.model != "auto" {
-                    args.push("--model".into());
-                    args.push(req.model.clone());
-                }
-                if req.auto_approve {
-                    args.push("--force".into());
-                }
-                args.push(prompt_for_program(&program, &final_prompt)?);
-                return run_cli(state, cwd, agent, &req.model, &program, args, &context_file, sync_report);
+    let mut recent = String::new();
+    let mut stream = |chunk: &str| {
+        activity();
+        append_output_tail(&mut recent, chunk);
+        if let Some(app) = &app {
+            let clean = redact(chunk);
+            let _ = app.emit_to("main", "coding-agent-stream", json!({"runId": run.0.id, "agent": agent.id, "chunk": clean}));
+            if handoff.is_none() {
+                broadcast_to_terminal(app, &clean);
             }
         }
-        crate::workspace_apps::open_program_at(Path::new(path), Some(cwd))
-            .map_err(|error| err(format!("could not open {agent}: {}", error.0)))?;
-        let files = working_tree(cwd).unwrap_or_default();
-        Ok((
-            format!("Opened {agent} in {} with Ronic OS MCP synced. The task is in the session log.", cwd.display()),
-            json!({ "files": files, "output": req.text, "opened": true, "sync": sync_report, "model": req.model }),
-        ))
-    } else {
-        let program = resolve_cli(binary)?;
-        let prompt_arg = prompt_for_program(&program, &final_prompt)?;
-        let args = agent_args_for(
-            agent,
-            &program,
-            &prompt_arg,
-            req.auto_approve,
-            if req.inject_context { &context_file } else { "" },
-            &req.model,
-            &req.effort,
-        )?;
-        run_cli(state, cwd, agent, &req.model, &program, args, &context_file, sync_report)
-    }
-}
-
-fn run_cli(
-    state: &AppState,
-    cwd: &Path,
-    agent: &str,
-    model: &str,
-    program: &str,
-    args: Vec<String>,
-    context_file: &str,
-    sync_report: Value,
-) -> Result<(String, Value)> {
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let preview_cmd = clip_line(&format!("$ {program} {}", args.join(" ")));
-    announce(state, &preview_cmd);
-    let app = state.app_handle.lock().ok().and_then(|guard| guard.clone());
-    let app_stream = app.clone();
-    let agent_name = agent.to_string();
-    let model_name = model.to_string();
+    };
+    let review = handoff.is_none() && !req.auto_approve;
+    let agy_acp = handoff.is_none() && agent.id == "gemini" && workspace_bridge::is_agy_binary(&agent.program);
+    let request_permission = |tool: &Value| {
+        let app = app.as_ref().filter(|_| review)?;
+        let title = tool["title"].as_str().filter(|title| !title.trim().is_empty())
+            .or_else(|| tool["name"].as_str())?;
+        let detail = ["kind", "name", "rawInput", "locations"].into_iter()
+            .filter(|key| !tool[*key].is_null())
+            .map(|key| (key.to_string(), tool[key].clone()))
+            .collect::<serde_json::Map<_, _>>();
+        let request_id = crate::util::nid("permission");
+        let (reply, decision) = mpsc::channel();
+        run.0.permissions.lock().ok()?.insert(request_id.clone(), reply);
+        if app.emit_to("main", "coding-agent-permission", json!({
+            "runId": run.0.id, "requestId": request_id, "agent": agent.label,
+            "title": redact(title), "detail": redact(&serde_json::to_string_pretty(&detail).unwrap_or_default()),
+        })).is_err() {
+            run.0.permissions.lock().ok()?.remove(&request_id);
+            return None;
+        }
+        Some(decision)
+    };
     let bridge_url = workspace_bridge::status().endpoint;
-    let cwd_str = cwd.display().to_string();
     let envs = [
         ("RONIC_OS_MCP_URL", bridge_url.as_str()),
-        ("RONIC_OS_CONTEXT_FILE", context_file),
-        ("RONIC_OS_PROJECT_ROOT", cwd_str.as_str()),
+        ("RONIC_OS_CONTEXT_FILE", context_file.as_str()),
+        ("RONIC_OS_PROJECT_ROOT", project.as_str()),
     ];
-    CANCEL_DISPATCH.store(false, Ordering::SeqCst);
-    let (code, output) = run_capture_stream_env_cancel(
-        program,
-        &arg_refs,
-        Some(cwd),
-        &envs,
-        Duration::from_secs(480),
-        Some(&CANCEL_DISPATCH),
-        move |chunk| {
-            if let Some(app) = &app_stream {
-                broadcast_to_terminal(app, chunk);
-                let _ = app.emit(
-                    "coding-agent-stream",
-                    json!({ "agent": &agent_name, "model": &model_name, "chunk": chunk, "done": false }),
-                );
+    let outcome = (|| {
+        if stop() {
+            return Ok((130, "cancelled".to_string()));
+        }
+        if agent.acp || agy_acp {
+            let agy_args = ["acp".to_owned()];
+            let mut mcp_servers = Vec::new();
+            if agy_acp && req.inject_context && !bridge_url.is_empty() {
+                let mut bridge = workspace_bridge::stdio_entry().map_err(err)?;
+                bridge["name"] = json!("ronic-os");
+                // The stdio bridge needs the same profile when the launcher filters inherited variables.
+                bridge["env"] = json!(["USERPROFILE", "HOME"].into_iter()
+                    .filter_map(|name| std::env::var(name).ok().map(|value| json!({"name": name, "value": value})))
+                    .collect::<Vec<_>>());
+                mcp_servers.push(bridge);
             }
-        },
-    )?;
-    if let Some(app) = &app {
-        let _ = app.emit(
-            "coding-agent-stream",
-            json!({ "agent": agent, "model": model, "chunk": "", "done": true, "exitCode": code }),
-        );
+            return crate::coding_acp::run(crate::coding_acp::Prompt {
+                program: &agent.program, args: if agy_acp { &agy_args } else { &agent.args }, cwd,
+                text: &final_prompt, model: valid_model_flag(&req.model),
+                effort: if agy_acp { valid_effort_flag(&req.effort) } else { None }, envs: &envs,
+                mcp_servers: &mcp_servers, auto_approve: req.auto_approve,
+            }, crate::coding_acp::Events {
+                stop: &stop, activity: &activity, text: &mut stream, permission: &request_permission,
+            });
+        }
+        let prompt = prompt_for_program(&agent.program, &final_prompt)?;
+        let args = agent_args_for(&agent.id, &agent.program, &prompt, req.auto_approve,
+            if req.inject_context { &context_file } else { "" }, &req.model, &req.effort)?;
+        let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let (code, _) = run_capture_stream_env_cancel(&agent.program, &refs, Some(cwd), &envs, None, stop, None, &mut stream)?;
+        Ok((code, if code == 130 { "cancelled".into() } else { String::new() }))
+    })();
+    if review && (agent.acp || agy_acp) {
+        if let Some(app) = &app {
+            let _ = app.emit_to("main", "coding-agent-permission", json!({"runId": run.0.id, "requestId": null}));
+        }
     }
-    let files = working_tree(cwd).unwrap_or_default();
-    let toast = if code == 130 {
-        format!("{agent} cancelled by user.")
-    } else if code == 0 {
-        format!("{agent} finished. The working tree is refreshed.")
-    } else {
-        format!("{agent} exited {code}. The working tree is refreshed.")
+    if let Some(chat) = &handoff {
+        if !stop_turn() {
+            (chat.progress)(&format!("Checking the workspace after the {} run.", agent.label), false);
+        }
+    }
+    let after = working_tree(cwd).ok();
+    let changed = match (&before, &after) {
+        (Some(before), Some(after)) => changed_since(before, after),
+        _ => Vec::new(),
     };
+    let (code, reason, error) = match outcome {
+        Ok((code, reason)) => (code, reason, None),
+        Err(error) => (-1, String::new(), Some(redact(&error.0))),
+    };
+    let label = &agent.label;
+    let toast = match (code, reason.as_str(), &error) {
+        (_, _, Some(error)) => format!("{label}: {error}"),
+        (130, _, _) => format!("{label} was cancelled."),
+        (0, _, _) => format!("{label} finished."),
+        (_, "permission_denied", _) => format!("{label} requested a permission that Ronic OS did not approve."),
+        (_, "", _) => format!("{label} exited with code {code}."),
+        (_, reason, _) => format!("{label} stopped ({reason})."),
+    };
+    if handoff.is_none() {
+        announce(state, &clip_line(&toast));
+    }
     Ok((
         toast,
         json!({
-            "files": files,
-            "output": clip_block(&output),
+            "files": after,
+            "changedFiles": changed,
+            "output": tail_chars(&redact(&recent), 12_000),
             "exitCode": code,
-            "program": program,
-            "model": model,
+            "stopReason": reason,
+            "error": error,
+            "runId": run.0.id,
+            "model": req.model,
             "sync": sync_report,
         }),
     ))
+}
+
+fn changed_since(before: &[Value], after: &[Value]) -> Vec<String> {
+    // shortcut: compares the displayed Git diffs, upgrade for binary or ignored files.
+    let mut old = before.iter().filter_map(|file| Some((file["path"].as_str()?, file))).collect::<HashMap<_, _>>();
+    let mut changed = Vec::new();
+    for file in after {
+        if let Some(path) = file["path"].as_str() {
+            if old.remove(path) != Some(file) {
+                changed.push(path.to_string());
+            }
+        }
+    }
+    changed.extend(old.into_keys().map(str::to_string));
+    changed.sort_unstable();
+    changed
 }
 
 fn split_unified_diffs(raw: &str) -> HashMap<String, String> {
@@ -946,7 +1153,8 @@ fn valid_model_flag(raw: &str) -> Option<&str> {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") || trimmed.len() > 120 {
         return None;
     }
-    if trimmed.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | '|')) {
+    if !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        || !trimmed.bytes().all(|c| c.is_ascii_alphanumeric() || b"._:/@+-".contains(&c)) {
         return None;
     }
     Some(trimmed)
@@ -1094,33 +1302,6 @@ fn write_task_file(prompt: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn cursor_agent_program(cursor_binary: &str) -> Option<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(parent) = Path::new(cursor_binary).parent() {
-        dirs.push(parent.to_path_buf());
-        dirs.push(parent.join("resources").join("app").join("bin"));
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let base = PathBuf::from(local);
-        dirs.push(base.join("cursor-agent"));
-        dirs.push(base.join("Programs").join("cursor-agent"));
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let home = PathBuf::from(profile);
-        dirs.push(home.join(".cursor").join("bin"));
-        dirs.push(home.join(".local").join("bin"));
-    }
-    for dir in dirs {
-        for name in ["cursor-agent.exe", "cursor-agent.cmd", "agent.exe", "agent.cmd"] {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
 fn untracked_preview(cwd: &Path, rel: &str) -> String {
     let full = cwd.join(rel);
     let Ok(root) = cwd.canonicalize() else {
@@ -1166,38 +1347,12 @@ fn untracked_preview(cwd: &Path, rel: &str) -> String {
     out
 }
 
-fn resolve_cli(binary: &str) -> Result<String> {
-    let binary = binary.trim();
-    if binary.is_empty() {
-        return Err(err("this agent is not installed. Scan this computer from Apps, or set its path."));
-    }
-    if binary.starts_with("wsl:") {
-        return Err(err("WSL agents launch from the harness window. This screen runs a local program."));
-    }
-    if !Path::new(binary).is_file() {
-        return Err(err(format!("program not found: {binary}")));
-    }
-    Ok(binary.to_string())
-}
-
-fn project_dir(project_root: &str, home: &Path) -> PathBuf {
+fn project_dir(project_root: &str) -> Result<PathBuf> {
     let trimmed = project_root.trim();
-    if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
-        PathBuf::from(trimmed)
-    } else if let Ok(current) = std::env::current_dir() {
-        current
-    } else {
-        home.to_path_buf()
+    if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
+        return Err(err("Choose an existing project folder in Coding Agents."));
     }
-}
-
-fn app_path(conn: &rusqlite::Connection, id: &str) -> String {
-    conn.query_row(
-        "SELECT executable_path FROM linked_local_apps WHERE id = ?1",
-        params![id],
-        |row| row.get(0),
-    )
-    .unwrap_or_default()
+    Ok(std::path::absolute(trimmed)?)
 }
 
 fn git_bin() -> String {
@@ -1335,6 +1490,171 @@ fn guard(state: &AppState) -> std::sync::MutexGuard<'_, rusqlite::Connection> {
     state.conn.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+fn handoff_brief(project: &str, task: &str) -> String {
+    let project = project.trim();
+    let project = if project.is_empty() { "the project folder set in Ronic OS" } else { project };
+    format!(
+        "Project: {project}\n\
+Work only in that folder. Do not commit or push.\n\
+Read the current git diff before you edit. If edits are already there, review them first and keep what is correct. Fix the root cause. Make the project compile and pass its checks. Do not leave the work untested.\n\
+When you finish, stop. The bot is waiting on this process and will verify the result itself. Do not ask the user any questions.\n\
+End your output with exactly these lines:\n\
+CODING AGENT DONE\n\
+status: done\n\
+summary: <what changed>\n\
+checks: <each command and its exit code>\n\
+files: <paths changed>\n\
+manual: <what the user must do, or none>\n\
+If you cannot finish, use status: blocked and name what is left.\n\
+\n\
+User's request (verbatim):\n{}", task.trim()
+    )
+}
+
+pub fn handoff_reminder(agent: &str, payload: &Value, dispatch_error: Option<&str>) -> String {
+    let files = format_paths(payload);
+    if let Some(error) = dispatch_error {
+        return format!(
+            "Coding agent {agent} did not finish.\n{error}\nChanged files:\n{files}\nVerify the project before you answer. Do not ask the user whether to continue. If you cannot finish, say what blocked it."
+        );
+    }
+    if payload.get("opened").and_then(|value| value.as_bool()).unwrap_or(false) {
+        return format!("Opened {agent}. That program returned before the work finished, so this is not a completed coding run. Do not tell the user the task is done.");
+    }
+    let code = payload.get("exitCode").and_then(|value| value.as_i64()).unwrap_or(-1);
+    let output = payload.get("output").and_then(|value| value.as_str()).unwrap_or("");
+    let verdict = if report_accepted(output, code, false) {
+        "Result accepted. Verify the summary against the changed files, then answer the user once."
+    } else {
+        "Result not accepted. Finish what is left, then answer the user. Do not ask permission to continue."
+    };
+    format!(
+        "CODING AGENT RETURNED\nagent: {agent}\nexit: {code}\n{verdict}\nThe bot was waiting. This is the reminder. Verify this result now, before you answer the user. Do not ask permission. Do not wait for the user to ask. Do not call assign_coding_agent again with the same task unless this result failed verification.\nChanged files:\n{files}\n{}\nIf the result is accepted and the checks passed, answer the user with what changed and what you verified. If it is not accepted, fix the cause or assign the remaining work once, then answer.",
+        completion_report(output)
+    )
+}
+
+/// A clean process exit is not enough when the agent reports the work blocked.
+pub fn report_accepted(output: &str, exit_code: i64, opened: bool) -> bool {
+    if opened || exit_code != 0 {
+        return false;
+    }
+    output.rsplit_once("CODING AGENT DONE").is_some_and(|(_, report)| {
+        report.lines().find(|line| !line.trim().is_empty()).is_some_and(|line| line.trim().eq_ignore_ascii_case("status: done"))
+    })
+}
+
+/// Wait for a coding agent, then hand the bot a reminder it can verify.
+/// The call blocks inside the bot turn, so the chat stays on this step until the agent exits.
+pub(crate) fn assign_coding_agent(
+    state: &AppState, bot: &str, requested: &str, task: &str, model: &str, stop: impl Fn() -> bool,
+    progress: impl Fn(&str, bool),
+) -> (String, Value, String) {
+    let result = (|| -> Result<_> {
+        if task.trim().is_empty() {
+            return Err(err("Assign a task before starting a coding agent."));
+        }
+        let conn = guard(state);
+        let cwd = project_dir(&db::settings_of(&conn)?.project_root)?;
+        let agents = coding_agents::catalog(&conn)?;
+        let agent = if requested.trim().is_empty() {
+            let saved = kv_get(&conn, "ide_agent")?.unwrap_or_default();
+            coding_agents::selected(&agents, &saved).ok_or_else(|| err("No coding agent is configured."))?
+        } else {
+            coding_agents::lookup(&agents, requested.trim())?
+        };
+        let (code, files, approval): (bool, bool, String) = conn.query_row(
+            "SELECT allow_code_exec, allow_file_write, approval_mode FROM bot_profiles WHERE id=?1",
+            [bot], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if !code || !files {
+            return Err(err("Coding agent handoffs require code and file-write permissions for this bot."));
+        }
+        drop(conn);
+        let req = DispatchRequest {
+            text: handoff_brief(&cwd.display().to_string(), task),
+            inject_context: false, auto_approve: approval == "auto", fast_context: false,
+            model: model.trim().into(), effort: String::new(), history_summary: String::new(),
+            attached_files: Vec::new(), selected_skills: Vec::new(),
+        };
+        let (_, payload) = dispatch(state, &cwd, agent, req, "", Some(ChatHandoff { bot, progress: &progress }), stop)?;
+        Ok((agent.id.clone(), agent.label.clone(), payload))
+    })();
+    match result {
+        Ok((id, label, payload)) => {
+            let note = handoff_reminder(&label, &payload, payload["error"].as_str().or_else(|| {
+                (payload["stopReason"] == "permission_denied").then_some("Agent permissions were declined. This bot's Approval Mode must be Auto Approve for actions that require ACP permission.")
+            }));
+            ("coding_agent".into(), slim_result(&id, &payload), note)
+        }
+        Err(error) => ("message".into(), json!({"failed": true, "exitCode": -1, "files": []}), error.0),
+    }
+}
+
+fn changed_paths(payload: &Value) -> Vec<String> {
+    payload
+        .get("changedFiles").or_else(|| payload.get("files"))
+        .and_then(|value| value.as_array())
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|file| file.as_str().map(str::to_string).or_else(|| file.get("path").and_then(|path| path.as_str()).map(str::to_string)))
+                .take(40)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn format_paths(payload: &Value) -> String {
+    let paths = changed_paths(payload);
+    if paths.is_empty() {
+        "(none listed)".into()
+    } else {
+        paths.iter().map(|path| format!("- {path}")).collect::<Vec<_>>().join("\n")
+    }
+}
+
+fn slim_result(agent: &str, payload: &Value) -> Value {
+    let exit_code = payload.get("exitCode").and_then(|value| value.as_i64()).unwrap_or(-1);
+    let opened = payload.get("opened").and_then(|value| value.as_bool()).unwrap_or(false);
+    let output = payload.get("output").and_then(|value| value.as_str()).unwrap_or("");
+    let accepted = report_accepted(output, exit_code, opened);
+    json!({
+        "agent": agent,
+        "runId": payload["runId"],
+        "stopReason": payload["stopReason"],
+        "exitCode": exit_code,
+        "opened": opened,
+        "accepted": accepted,
+        "failed": !accepted,
+        "files": changed_paths(payload),
+    })
+}
+
+fn completion_report(output: &str) -> String {
+    if let Some(index) = output.rfind("CODING AGENT DONE") {
+        return clip_chars(&output[index..], 3_500);
+    }
+    format!("Agent output (end):\n{}", tail_chars(output, 3_500))
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        out.push_str("\n… truncated");
+    }
+    out
+}
+
+fn tail_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(count - max).collect();
+    format!("…{tail}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1399,8 +1719,10 @@ mod tests {
         let plain = parse_dispatch_input("fix tests");
         assert_eq!(plain.text, "fix tests");
         assert!(plain.inject_context);
-        assert!(plain.auto_approve);
+        assert!(!plain.auto_approve);
         assert!(plain.fast_context);
+        assert!(!parse_dispatch_input(r#"{"__ronicDispatch":true,"text":"check files"}"#).auto_approve);
+        assert!(parse_dispatch_input(r#"{"__ronicDispatch":true,"text":"check files","autoApprove":true}"#).auto_approve);
         let env = parse_dispatch_input(r#"{"__ronicDispatch":true,"text":"refactor","injectContext":false,"autoApprove":false,"fastContext":false,"model":"haiku","effort":"low","attachedFiles":["src/a.ts"],"selectedSkills":["gravitas"]}"#);
         assert_eq!(env.text, "refactor");
         assert!(!env.inject_context);
@@ -1410,6 +1732,74 @@ mod tests {
         assert_eq!(env.effort, "low");
         assert_eq!(env.attached_files, vec!["src/a.ts"]);
         assert_eq!(env.selected_skills, vec!["gravitas"]);
+    }
+
+    #[test]
+    fn cancellation_and_permissions_only_reach_the_matching_run() {
+        let first = RunGuard::start("first", "cursor", Some("bot_a")).unwrap();
+        let (reply, decision) = mpsc::channel();
+        first.0.permissions.lock().unwrap().insert("bot-request".into(), reply);
+        assert!(!resolve_permission("first", "bot-request", true));
+        assert!(decision.try_recv().is_err());
+        assert!(RunGuard::start("second", "vscode", None).is_err());
+        assert_eq!(cancel_run("first", Some("bot_b")).1["cancelled"], false);
+        assert_eq!(cancel_run("first", None).1["cancelled"], false);
+        assert_eq!(cancel_run("first", Some("bot_a")).1["cancelled"], true);
+        assert!(first.0.cancelled.load(Ordering::Relaxed));
+        drop(first);
+        let second = RunGuard::start("second", "vscode", None).unwrap();
+        let (reply, decision) = mpsc::channel();
+        second.0.permissions.lock().unwrap().insert("request".into(), reply);
+        assert!(!resolve_permission("first", "request", true));
+        assert!(!resolve_permission("second", "wrong", true));
+        assert!(resolve_permission("second", "request", false));
+        assert!(!decision.try_recv().unwrap());
+        assert!(!resolve_permission("second", "request", true));
+        assert_eq!(cancel_run("first", None).1["cancelled"], false);
+        assert!(!second.0.cancelled.load(Ordering::Relaxed));
+        let (reply, decision) = mpsc::channel();
+        second.0.permissions.lock().unwrap().insert("pending".into(), reply);
+        assert_eq!(cancel_run("second", None).1["cancelled"], true);
+        assert!(!resolve_permission("second", "pending", true));
+        assert!(decision.try_recv().is_err());
+    }
+
+    #[test]
+    fn run_heartbeat_keeps_reporting_after_hours_of_silence() {
+        let last_beat = Cell::new(0);
+        let updates = std::cell::RefCell::new(Vec::new());
+        let progress = |detail: &str, _| updates.borrow_mut().push(detail.to_string());
+        let hours = 4 * 60 * 60;
+        for secs in [hours, hours + 1, hours + 15] {
+            run_heartbeat("Antigravity", Duration::from_secs(secs), None, &last_beat, &progress);
+        }
+        let updates = updates.into_inner();
+        assert_eq!(updates.len(), 2);
+        assert!(updates[0].contains("240m 00s elapsed · waiting for agent activity"));
+        assert!(updates[1].contains("240m 15s elapsed · waiting for agent activity"));
+    }
+
+    #[test]
+    fn run_heartbeat_reports_handoff_milestones() {
+        let last_beat = Cell::new(0);
+        let updates = std::cell::RefCell::new(Vec::new());
+        let progress = |detail: &str, milestone| updates.borrow_mut().push((detail.to_string(), milestone));
+        for secs in [0, 14, 15, 29, 120, 135, 540] {
+            let age = (secs == 540).then_some(Duration::from_secs(7));
+            run_heartbeat("Cursor", Duration::from_secs(secs), age, &last_beat, &progress);
+        }
+        let updates = updates.into_inner();
+        assert_eq!(updates.iter().map(|(_, milestone)| *milestone).collect::<Vec<_>>(), [false, true, false, true]);
+        assert!(updates[0].0.contains("waiting for agent activity"));
+        assert!(updates[3].0.contains("9m 00s elapsed · 7s since agent activity"));
+    }
+
+    #[test]
+    fn change_evidence_excludes_existing_dirty_files() {
+        let before = [json!({"path": "untouched", "diff": "old"}), json!({"path": "edited", "diff": "old"})];
+        let after = [before[0].clone(), json!({"path": "edited", "diff": "new"}), json!({"path": "new", "diff": "+"})];
+        assert_eq!(changed_since(&before, &after), ["edited", "new"]);
+        assert!(project_dir("").is_err());
     }
 
     #[test]
@@ -1429,6 +1819,46 @@ mod tests {
         assert_eq!(file_payload["content"], "export const ok = 1;\n");
         assert!(read_project_file(&dir, ".env").is_err());
         assert!(read_project_file(&dir, "../outside.txt").is_err());
+        assert!(write_project_file(&dir, "src/app.ts", "", true).is_err());
+        assert_eq!(fs::read_to_string(dir.join("src/app.ts")).unwrap(), "export const ok = 1;\n");
+        write_project_file(&dir, "src/new.txt", "", true).unwrap();
+        write_project_file(&dir, "src/new.txt", "  keep whitespace\n\n", false).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("src/new.txt")).unwrap(), "  keep whitespace\n\n");
+        fs::write(dir.join("src/hidden.txt"), "token=sample-value").unwrap();
+        assert_eq!(read_project_file(&dir, "src/hidden.txt").unwrap().1["readOnly"], true);
+        assert!(write_project_file(&dir, "src/hidden.txt", "redacted", false).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_brief_keeps_the_contract_and_the_user_request() {
+        let brief = handoff_brief(r"C:\Dev\Ronic Os", "fix the login bug");
+        assert!(brief.starts_with("Project: C:\\Dev\\Ronic Os\n"));
+        assert!(brief.contains("Do not commit or push."));
+        assert!(brief.contains("Do not leave the work untested."));
+        assert!(brief.contains("CODING AGENT DONE"));
+        assert!(brief.contains("Do not ask the user any questions."));
+        assert!(brief.contains("User's request (verbatim):\nfix the login bug"));
+        let long = format!("{}final requirement", "x".repeat(8_000));
+        assert!(handoff_brief("project", &long).ends_with("final requirement"));
+        let done = json!({"exitCode": 0, "files": [{"path": "src/a.rs"}], "output": "log\nCODING AGENT DONE\nstatus: done\nsummary: fixed login\nchecks: npm test 0\nfiles: src/a.rs\nmanual: none\n"});
+        let reminder = handoff_reminder("claude", &done, None);
+        assert!(reminder.starts_with("CODING AGENT RETURNED"));
+        assert!(reminder.contains("src/a.rs"));
+        assert!(reminder.contains("status: done"));
+        assert!(reminder.contains("Do not ask permission"));
+        let opened = handoff_reminder("cursor", &json!({"opened": true, "files": [{"path": "src/a.rs"}]}), None);
+        assert!(opened.contains("not a completed coding run"));
+        let timed_out = handoff_reminder("claude", &json!({"files": []}), Some("claude.exe exceeded 480s"));
+        assert!(timed_out.contains("exceeded 480s"));
+        assert!(timed_out.contains("Verify the project before you answer"));
+        assert!(report_accepted("CODING AGENT DONE\nstatus: done\n", 0, false));
+        assert!(!report_accepted("CODING AGENT DONE\nstatus: blocked\n", 0, false));
+        assert!(!report_accepted("done", 1, false));
+        assert!(!report_accepted("done", 0, true));
+        assert!(!report_accepted("done", 0, false));
+        let blocked = json!({"exitCode": 0, "opened": false, "files": [{"path": "src/a.rs"}], "output": "CODING AGENT DONE\nstatus: blocked\n"});
+        assert_eq!(slim_result("claude", &blocked)["accepted"], false);
+        assert!(handoff_reminder("claude", &blocked, None).contains("not accepted"));
     }
 }

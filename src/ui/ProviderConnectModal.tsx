@@ -134,6 +134,33 @@ export const PROVIDER_CONFIGS: ProviderConnectConfig[] = [
     keyHint: "Create a key in the DashScope console.",
   },
   {
+    id: "prov_nvidia",
+    name: "NVIDIA NIM",
+    tagline: "NIM-hosted models on build.nvidia.com",
+    methods: ["api_key"],
+    keyUrl: "https://build.nvidia.com",
+    keyPlaceholder: "nvapi-...",
+    keyHint: "Create a key in your NVIDIA account, then its NIM models appear here.",
+  },
+  {
+    id: "prov_tokenrouter",
+    name: "TokenRouter",
+    tagline: "OpenAI-compatible router",
+    methods: ["api_key"],
+    keyUrl: "https://tokenrouter.io",
+    keyPlaceholder: "sk-...",
+    keyHint: "Create a key in the TokenRouter console.",
+  },
+  {
+    id: "prov_bedrock",
+    name: "Bedrock",
+    tagline: "AWS Bedrock runtime",
+    methods: ["api_key"],
+    keyUrl: "https://console.aws.amazon.com/bedrock",
+    keyPlaceholder: "Bedrock API key",
+    keyHint: "Bedrock does not publish a model list. Paste a key, then add the model id with Add custom model in chat.",
+  },
+  {
     id: "prov_ollama",
     name: "Ollama",
     tagline: "Run open models locally, fully offline",
@@ -454,7 +481,7 @@ function ApiKeyPane({
           </a>
         ) : null}
       </div>
-      <p className="pcm-hint pcm-hint-dim">Stored encrypted in your local vault. Never sent to Ronic servers.</p>
+      <p className="pcm-hint pcm-hint-dim">Stored in your local vault. Never sent to Ronic servers.</p>
     </div>
   );
 }

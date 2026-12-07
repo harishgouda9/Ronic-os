@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { MiniFsEntry, MiniFsListing, MiniFsRead, ShellBoot, ShellState } from "./types";
 
 export function isTauri(): boolean {
@@ -14,7 +15,7 @@ function getBrowserBoot(botId?: string): ShellBoot {
       botId: id,
       botHandle: id.startsWith("@") ? id : `@${id}`,
       windowLabel: `ronic_mini_comp_${id}`,
-      chromeLabel: `ronic_mini_comp_${id}_chrome`,
+      chromeLabel: `ronic_botbrowser_${id}_chrome`,
       workspacePath: `~/.ronicos/bots/${id}/workspace`,
       memoryPath: `~/.ronicos/bots/${id}/memory`,
       sessionId: `mini-${id}`,
@@ -162,6 +163,13 @@ export const ipc = {
     };
   },
 
+  fsBytes: async (root: string, path: string, botId?: string): Promise<Uint8Array<ArrayBuffer>> => {
+    if (!isTauri()) throw new Error("media preview needs the desktop app");
+    const { invoke } = await import("@tauri-apps/api/core");
+    const raw = await invoke<ArrayBuffer>("mini_fs_bytes", { root, path, botId: botId ?? null });
+    return new Uint8Array(raw);
+  },
+
   fsRead: async (root: string, path: string, maxBytes?: number, wantBody?: boolean, botId?: string): Promise<MiniFsRead> => {
     if (isTauri()) {
       const { invoke } = await import("@tauri-apps/api/core");
@@ -258,6 +266,48 @@ export const ipc = {
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+/**
+ * Tracks whether the human has taken this bot's computer over, so the shell
+ * itself shows it — before this, only the studio did, and typing into the
+ * window looked like it was fighting the bot's driver.
+ */
+export function useHumanTakeover(botId: string | undefined): boolean {
+  const [takeover, setTakeover] = useState(false);
+  useEffect(() => {
+    if (!botId || !isTauri()) return;
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    void import("@tauri-apps/api/event").then(({ listen }) => {
+      if (!alive) return;
+      void listen<{ botId?: string; action?: string; instance?: { mode?: string } }>(
+        "ronic://mini-computer",
+        (event) => {
+          const payload = event.payload;
+          if (!alive || !payload || payload.botId !== botId) return;
+          if (payload.instance) {
+            // Every broadcast carries the registry entry, whose mode survives
+            // until the human hands the window back.
+            const mode = payload.instance.mode;
+            if (mode) setTakeover(mode === "human_takeover");
+          } else if (payload.action === "closed") {
+            // The close event carries no instance — clear the banner or it stays
+            // up on a computer that no longer exists.
+            setTakeover(false);
+          }
+        }
+      ).then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      });
+    });
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [botId]);
+  return takeover;
 }
 
 export function formatBytes(size: number): string {

@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { copyFileSync, existsSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { get as httpGet } from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -24,18 +24,26 @@ export function desktopBinaryName(platform = process.platform) {
 }
 
 export function isOurDevServer(html) {
-  return typeof html === "string" && html.includes("<title>Ronic OS</title>");
+  // The older Desktop checkout uses the same <title> and was being reused.
+  return typeof html === "string" && html.includes('name="ronic-app" content="ronicos"');
 }
 
-// The four states a dev launch can be in.
-//   port-taken      – another program owns 1420; we must not touch it.
-//   already-running – a live dev server AND a desktop window; reuse it.
-//   stale-server    – a live dev server but the window died; safe to relaunch.
-//   orphaned-window – the dev server is gone but an old desktop exe is still
-//                     up (it renders a permanent "can't reach this page").
-//                     The caller must kill that orphan before relaunching.
-export function devLaunchDecision({ portBusy, ours, appRunning }) {
+export function isForeignRonicServer(html) {
+  if (typeof html !== "string" || isOurDevServer(html)) return false;
+  return html.includes("<title>Ronic OS</title>") || html.includes("RonicWorkspace");
+}
+
+// The states a dev launch can be in.
+//   port-taken       – another program owns 1420; we must not touch it.
+//   replace-foreign  – an older Ronic checkout owns 1420; close it and start this one.
+//   already-running  – this checkout's dev server AND a desktop window; reuse it.
+//   stale-server     – this dev server is up but the window died; safe to relaunch.
+//   orphaned-window  – the dev server is gone but an old desktop exe is still
+//                      up (it renders a permanent "can't reach this page").
+//                      The caller must kill that orphan before relaunching.
+export function devLaunchDecision({ portBusy, ours, foreign = false, appRunning }) {
   if (!portBusy) return appRunning === true ? "orphaned-window" : "launch";
+  if (!ours && foreign) return "replace-foreign";
   if (!ours) return "port-taken";
   if (appRunning === false) return "stale-server";
   return "already-running";
@@ -165,6 +173,12 @@ function killPortProcess(port) {
   });
 }
 
+function rememberDevRoot(root) {
+  const home = path.join(process.env.USERPROFILE || process.env.HOME || homedir(), ".ronicos");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(path.join(home, "dev-root"), root, "utf8");
+}
+
 async function main() {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -172,13 +186,22 @@ async function main() {
   if (tauriArgs.length === 0) tauriArgs.push("dev");
 
   if (tauriArgs[0] === "dev") {
+    rememberDevRoot(root);
     const probe = await probeDevServer();
     const appRunning = await desktopAppRunning();
     const decision = devLaunchDecision({
       portBusy: probe.busy,
       ours: isOurDevServer(probe.html),
+      foreign: isForeignRonicServer(probe.html),
       appRunning,
     });
+    if (decision === "replace-foreign") {
+      console.log(`Port ${DEV_PORT} is an older Ronic checkout, so the window is showing that version.`);
+      console.log("Closing that window and its dev server so this Ronic OS can start...");
+      await killDesktopApp();
+      await killPortProcess(DEV_PORT);
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    }
     if (decision === "already-running") {
       await focusDesktopWindow();
       console.log("Ronic OS is already running. Its window was brought to the front.");

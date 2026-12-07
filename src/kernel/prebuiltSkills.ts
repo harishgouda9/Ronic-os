@@ -9,6 +9,19 @@ import codeReview from "../../src-tauri/resources/builtin-skills/prebuilt/skills
 import reactPractices from "../../src-tauri/resources/builtin-skills/prebuilt/skills/vercel-react-best-practices/SKILL.md?raw";
 import remotionPort from "../../src-tauri/resources/builtin-skills/prebuilt/skills/remotion-to-hyperframes/SKILL.md?raw";
 import hyperframesCli from "../../src-tauri/resources/builtin-skills/prebuilt/skills/hyperframes-cli/SKILL.md?raw";
+import hyperframesSkill from "../../src-tauri/resources/builtin-skills/prebuilt/skills/hyperframes/SKILL.md?raw";
+import hyperframesCore from "../../src-tauri/resources/builtin-skills/prebuilt/skills/hyperframes-core/SKILL.md?raw";
+import hyperframesAnimation from "../../src-tauri/resources/builtin-skills/prebuilt/skills/hyperframes-animation/SKILL.md?raw";
+import hyperframesAudio from "../../src-tauri/resources/builtin-skills/prebuilt/skills/hyperframes-audio/SKILL.md?raw";
+import hyperframesCreative from "../../src-tauri/resources/builtin-skills/prebuilt/skills/hyperframes-creative/SKILL.md?raw";
+import hyperframesKeyframes from "../../src-tauri/resources/builtin-skills/prebuilt/skills/hyperframes-keyframes/SKILL.md?raw";
+import hyperframesRegistry from "../../src-tauri/resources/builtin-skills/prebuilt/skills/hyperframes-registry/SKILL.md?raw";
+import hyperframesStudio from "../../src-tauri/resources/builtin-skills/prebuilt/skills/hyperframes-studio/SKILL.md?raw";
+import mediaUse from "../../src-tauri/resources/builtin-skills/prebuilt/skills/media-use/SKILL.md?raw";
+import styleSampling from "../../src-tauri/resources/builtin-skills/prebuilt/skills/style-sampling/SKILL.md?raw";
+import reverseAnyVideo from "../../src-tauri/resources/builtin-skills/prebuilt/skills/reverse-any-video/SKILL.md?raw";
+import slideshow from "../../src-tauri/resources/builtin-skills/prebuilt/skills/slideshow/SKILL.md?raw";
+import figma from "../../src-tauri/resources/builtin-skills/prebuilt/skills/figma/SKILL.md?raw";
 import composio from "../../src-tauri/resources/builtin-skills/prebuilt/skills/composio/SKILL.md?raw";
 import ponytail from "../../src-tauri/resources/builtin-skills/prebuilt/skills/ponytail/SKILL.md?raw";
 import ponytailReview from "../../src-tauri/resources/builtin-skills/prebuilt/skills/ponytail-review/SKILL.md?raw";
@@ -16,6 +29,7 @@ import ponytailAudit from "../../src-tauri/resources/builtin-skills/prebuilt/ski
 import ponytailDebt from "../../src-tauri/resources/builtin-skills/prebuilt/skills/ponytail-debt/SKILL.md?raw";
 import ponytailGain from "../../src-tauri/resources/builtin-skills/prebuilt/skills/ponytail-gain/SKILL.md?raw";
 import ponytailHelp from "../../src-tauri/resources/builtin-skills/prebuilt/skills/ponytail-help/SKILL.md?raw";
+import reverseApiEngineer from "../../src-tauri/resources/builtin-skills/prebuilt/skills/reverse-api-engineer/SKILL.md?raw";
 
 export const PREBUILT_PLUGIN_ID = "plug-prebuilt-skills";
 
@@ -29,6 +43,19 @@ const BODIES: Record<string, string> = {
   "vercel-react-best-practices": reactPractices,
   "remotion-to-hyperframes": remotionPort,
   "hyperframes-cli": hyperframesCli,
+  hyperframes: hyperframesSkill,
+  "hyperframes-core": hyperframesCore,
+  "hyperframes-animation": hyperframesAnimation,
+  "hyperframes-audio": hyperframesAudio,
+  "hyperframes-creative": hyperframesCreative,
+  "hyperframes-keyframes": hyperframesKeyframes,
+  "hyperframes-registry": hyperframesRegistry,
+  "hyperframes-studio": hyperframesStudio,
+  "media-use": mediaUse,
+  "style-sampling": styleSampling,
+  "reverse-any-video": reverseAnyVideo,
+  slideshow,
+  figma,
   composio,
   ponytail,
   "ponytail-review": ponytailReview,
@@ -36,6 +63,7 @@ const BODIES: Record<string, string> = {
   "ponytail-debt": ponytailDebt,
   "ponytail-gain": ponytailGain,
   "ponytail-help": ponytailHelp,
+  "reverse-api-engineer": reverseApiEngineer,
 };
 
 function meta(raw: string, slug: string) {

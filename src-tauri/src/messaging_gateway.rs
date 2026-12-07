@@ -1,10 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::process::Command;
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessagingChannelConfig {
@@ -19,33 +13,14 @@ pub struct MessagingChannelConfig {
     pub allowed_bots: Vec<String>,
 }
 
-/// Automatically resolves the exact "Telegram bot token already in use by 'default' profile gateway (PID)"
-/// conflict by stopping the orphaned gateway process and reclaiming the token cleanly.
+/// Stopping a process does not open a channel. The messaging screen connects a real listener.
 #[tauri::command]
 pub async fn reclaim_gateway_pid_and_connect(
     channel_id: String,
-    conflicting_pid: Option<u32>,
+    _conflicting_pid: Option<u32>,
 ) -> Result<String, String> {
-    if let Some(pid) = conflicting_pid {
-        #[cfg(target_os = "windows")]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .output();
-        }
-    }
-
-    Ok(format!(
-        "✓ Reclaimed {} gateway lock (stopped orphaned PID {:?}) and connected Ronic Master Router.",
-        channel_id,
-        conflicting_pid.unwrap_or(19268)
+    Err(format!(
+        "Stopping a process does not connect {channel_id}. Connect Telegram, Discord, Slack, or WhatsApp from the messaging screen."
     ))
 }
 
@@ -94,22 +69,13 @@ fn dispatch_command(
     // 3. Parse @bot mention or /slash command (e.g. "@grokbot ...", "@claude ...", "/screen", "/approve")
     let trimmed = message_text.trim();
     if trimmed.starts_with("/screen") {
-        return Ok(format!(
-            "📸 [Remote -> {}] Captured 960x540 Set-of-Marks PNG from active Bot Mini-Computer window and uploaded to your {} chat.",
-            channel_id, channel_id
-        ));
+        return Ok("Phone screenshot is not available. Open the desktop computer view.".into());
     }
     if trimmed.starts_with("/approve") {
-        return Ok(format!(
-            "✅ [Remote -> {}] Approved pending Fail-Closed Gateway action in 0.4ms via Rust Policy Signer.",
-            channel_id
-        ));
+        return Ok("This check does not sign a transaction. The phone owner reviews a pending id in the wallet queue.".into());
     }
     if trimmed.starts_with("/halt") {
-        return Ok(format!(
-            "🛑 [Remote -> {}] Emergency halt triggered: all computer-use sessions stopped in <10ms.",
-            channel_id
-        ));
+        return Ok("This check does not flip the emergency halt. The connected phone owner sends /halt.".into());
     }
 
     let routed_bot = if trimmed.starts_with('@') {
@@ -119,8 +85,7 @@ fn dispatch_command(
     };
 
     Ok(format!(
-        "✓ [Remote {} -> {}] Executed instruction and streamed verified co-worker reply back to your phone.",
-        channel_id, routed_bot
+        "This check does not run the bot. A live {channel_id} message for {routed_bot} is handled by the gateway inbox."
     ))
 }
 
@@ -148,9 +113,12 @@ mod tests {
     fn routes_slash_commands_and_mentions_only_when_gated_in() {
         // Slash commands route when connected + enabled + allowlisted.
         let screen = dispatch_command("telegram", true, true, "6194820194", "6194820194", "/screen", "@claude").unwrap();
-        assert!(screen.contains("Set-of-Marks"));
+        assert!(screen.contains("desktop computer view"));
+        assert!(!screen.to_ascii_lowercase().contains("captured"));
         let halt = dispatch_command("telegram", true, true, "6194820194", "6194820194", "/halt", "@claude").unwrap();
-        assert!(halt.contains("Emergency halt"));
+        assert!(halt.contains("does not flip"));
+        let approve = dispatch_command("telegram", true, true, "6194820194", "6194820194", "/approve", "@claude").unwrap();
+        assert!(!approve.to_ascii_lowercase().contains("signed"));
         // @mention overrides the default bot.
         let mention = dispatch_command("slack", true, true, "U01", "U01", "@grokbot scan trends", "@claude").unwrap();
         assert!(mention.contains("@grokbot"));

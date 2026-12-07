@@ -40,8 +40,8 @@ const {
   calculateBotSpendProgress,
 } = mod;
 
-test("CHAIN_META covers all 8 real production chains with proper currencies and rails", () => {
-  const chains = ["base", "ethereum", "solana", "arbitrum", "polygon", "hyperliquid", "stripe", "razorpay"];
+test("CHAIN_META covers the live networks, including the added wallets and the credit card", () => {
+  const chains = ["base", "ethereum", "solana", "arbitrum", "polygon", "optimism", "avalanche", "bsc", "hyperliquid", "stripe", "card", "razorpay"];
   for (const c of chains) {
     assert.ok(CHAIN_META[c], `Missing CHAIN_META for ${c}`);
     assert.ok(CHAIN_META[c].name.length > 0, `Missing name for ${c}`);
@@ -51,6 +51,11 @@ test("CHAIN_META covers all 8 real production chains with proper currencies and 
 
   assert.equal(CHAIN_META.base.currency, "USDC");
   assert.equal(CHAIN_META.solana.currency, "SOL");
+  assert.equal(CHAIN_META.optimism.railKey, "crypto_x402");
+  assert.equal(CHAIN_META.avalanche.currency, "AVAX");
+  assert.equal(CHAIN_META.bsc.currency, "BNB");
+  assert.equal(CHAIN_META.card.currency, "USD");
+  assert.equal(CHAIN_META.card.railKey, "stripe_card");
   assert.equal(CHAIN_META.razorpay.currency, "INR");
   assert.equal(CHAIN_META.hyperliquid.currency, "USDC");
 });
@@ -64,6 +69,11 @@ test("validateWalletAddress checks format for EVM, Solana, and UPI rails", () =>
 
   assert.equal(validateWalletAddress("razorpay", "merchant@upi").valid, true);
   assert.equal(validateWalletAddress("razorpay", "plain_text_invalid").valid, false);
+
+  assert.equal(validateWalletAddress("optimism", "0x847291a10F853B4A9C128d542A169cb4B63b45E0").valid, true);
+  assert.equal(validateWalletAddress("card", "").valid, true);
+  assert.equal(validateWalletAddress("card", "ic_1ABC").valid, true);
+  assert.equal(validateWalletAddress("card", "4242 4242 4242 4242").valid, false);
 });
 
 test("evaluatePolicyMovement halts spend when killswitch is engaged", () => {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-read-chat-media"
+description = "Enables the read_chat_media command without any pre-configured scope."
+commands.allow = ["read_chat_media"]
+
+[[permission]]
+identifier = "deny-read-chat-media"
+description = "Denies the read_chat_media command without any pre-configured scope."
+commands.deny = ["read_chat_media"]

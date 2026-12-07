@@ -12,7 +12,7 @@ fn patterns() -> &'static [Regex] {
             r"(?i)\bwhsec_[A-Za-z0-9]{8,}",
             r"(?i)\bgh[pousr]_[A-Za-z0-9]{20,}",
             r"(?i)\bbearer\s+[A-Za-z0-9\-_\.=]{8,}",
-            r#"(?i)(api[_-]?key|secret|token|password|seed)\s*[:=]\s*["']?[^\s"',]{6,}"#,
+            r#"(?i)(api[_-]?key|secret|token|password|seed)\s*["']?\s*[:=]\s*["']?[^\s"',]{6,}"#,
             // Cloud credential-file keys (AWS credentials, config) whose name
             // does not end in the generic keywords above.
             r#"(?i)(aws_access_key_id|aws_secret_access_key|aws_session_token|aws_security_token)\s*[:=]\s*["']?[^\s"',]{6,}"#,
@@ -32,6 +32,9 @@ pub fn redact(input: &str) -> String {
         out = pat
             .replace_all(&out, |caps: &regex::Captures| {
                 let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                if full.to_ascii_lowercase().starts_with("bearer") {
+                    return "bearer ***REDACTED***".to_string();
+                }
                 if let Some(idx) = full.find(':').or_else(|| full.find('=')) {
                     format!("{}***REDACTED***", &full[..=idx])
                 } else if let Some(prefix) = full.split('-').next() {
@@ -61,6 +64,11 @@ mod tests {
         assert!(!clean.contains("supersecretvalue"));
         assert!(!clean.contains("abcdefghijklmnop"));
         assert!(clean.contains("REDACTED"));
+        let bearer = redact("Authorization: bearer eyJhbGciOi.abc=defghijk");
+        assert!(!bearer.contains("eyJhbGciOi"));
+        assert!(!bearer.contains("defghijk"));
+        let json = redact(r#"{"api_key": "supersecretvalue"}"#);
+        assert!(!json.contains("supersecretvalue"));
     }
 
     #[test]

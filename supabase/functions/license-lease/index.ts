@@ -88,10 +88,12 @@ Deno.serve(async (req) => {
 
   // 3. Sign the lease. Field order is fixed and must match the Rust verifier
   // byte-for-byte; build the string explicitly instead of JSON.stringify.
-  const tier = license.status === "active" ? license.plan_tier : "free";
+  // past_due keeps the paid plan. canceled does not, and it does not keep extra seats.
+  const tier = license.status === "canceled" ? "free" : license.plan_tier;
+  const maxDevices = license.status === "active" || license.status === "past_due" ? license.max_devices : 1;
   const iat = Math.floor(Date.now() / 1000);
   const exp = iat + LEASE_DAYS * 86_400;
-  const lease = `{"user_id":"${user.id}","tier":"${tier}","hardware_hash":"${hardwareHash}","max_devices":${license.max_devices},"iat_unix":${iat},"exp_unix":${exp}}`;
+  const lease = `{"user_id":"${user.id}","tier":"${tier}","hardware_hash":"${hardwareHash}","max_devices":${maxDevices},"iat_unix":${iat},"exp_unix":${exp}}`;
 
   const jwkText = Deno.env.get("RONIC_ED25519_PRIVATE_KEY") ?? "";
   if (!jwkText) return json(req, 500, { error: "signing key not configured" });

@@ -11,8 +11,6 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-#[cfg(not(windows))]
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 const PROVIDER: &str = "prov_chatgpt";
@@ -337,12 +335,12 @@ fn store(state: &AppState, row: &Value, ready: bool) -> Result<()> {
     Ok(())
 }
 
-fn form_post(url: &str, fields: &[(&str, &str)]) -> Result<Value> {
+pub(crate) fn form_post(url: &str, fields: &[(&str, &str)]) -> Result<Value> {
     let (status, raw) = crate::agent::http_call(crate::agent::HttpJob {
         method: "POST",
         url: url.to_string(),
         bearer: None,
-        headers: Vec::new(),
+        headers: vec![("Accept".to_string(), "application/json".to_string())],
         json_body: None,
         form: Some(fields.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect()),
         limit: Duration::from_secs(20),
@@ -384,11 +382,15 @@ fn parse_sse(body: &str) -> std::result::Result<String, String> {
 }
 
 fn wait_callback(listener: &TcpListener) -> Result<String> {
+    wait_callback_labeled(listener, "ChatGPT")
+}
+
+pub(crate) fn wait_callback_labeled(listener: &TcpListener, label: &str) -> Result<String> {
     listener.set_nonblocking(true).map_err(|error| err(error.to_string()))?;
     let started = Instant::now();
     loop {
         if started.elapsed() > Duration::from_secs(180) {
-            return Err(err("ChatGPT sign-in timed out. Continue with ChatGPT again."));
+            return Err(err(format!("{label} sign-in timed out. Try again.")));
         }
         let mut stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -406,9 +408,9 @@ fn wait_callback(listener: &TcpListener) -> Result<String> {
         let path = line.split_whitespace().nth(1).unwrap_or("");
         let callback = path.contains("/auth/callback") || path.contains("code=") || path.contains("error=");
         let page = if callback {
-            "<!doctype html><meta charset=utf-8><title>Ronic OS</title><p>ChatGPT sign-in finished. Return to Ronic OS.</p>"
+            format!("<!doctype html><meta charset=utf-8><title>Ronic OS</title><p>{label} sign-in finished. Return to Ronic OS.</p>")
         } else {
-            "<!doctype html><meta charset=utf-8><title>Ronic OS</title><p>Waiting for ChatGPT.</p>"
+            format!("<!doctype html><meta charset=utf-8><title>Ronic OS</title><p>Waiting for {label}.</p>")
         };
         let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
         let _ = stream.write_all(response.as_bytes());
@@ -418,35 +420,14 @@ fn wait_callback(listener: &TcpListener) -> Result<String> {
     }
 }
 
-fn open_browser(url: &str) -> Result<()> {
+pub(crate) fn open_browser(url: &str) -> Result<()> {
     let url = url.trim();
     if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")) {
-        return Err(err("ChatGPT sign-in URL was rejected."));
+        return Err(err("The sign-in URL was rejected."));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        fn wide(value: &str) -> Vec<u16> {
-            std::ffi::OsStr::new(value).encode_wide().chain(std::iter::once(0)).collect()
-        }
-        let operation = wide("open");
-        let file = wide(url);
-        let code = unsafe { ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
-        if code <= 32 {
-            return Err(err(format!("could not open the ChatGPT sign-in page (Windows code {code}).")));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("xdg-open").arg(url).spawn().map_err(|error| err(format!("could not open the ChatGPT sign-in page: {error}")))?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-#[link(name = "shell32")]
-extern "system" {
-    fn ShellExecuteW(hwnd: *mut std::ffi::c_void, operation: *const u16, file: *const u16, parameters: *const u16, directory: *const u16, show: i32) -> isize;
+    // The system opener starts the browser outside this process. ShellExecuteW
+    // from here keeps it in the job, so the consent window never finishes opening.
+    crate::site_window::open_system_browser(url).map_err(|error| err(format!("could not open the sign-in page: {error}")))
 }
 
 fn host_id() -> Result<String> {
@@ -521,14 +502,14 @@ fn api_error(status: u16, body: &Value) -> String {
     if code.is_empty() { format!("HTTP {status}: {msg}") } else { format!("HTTP {status}: {code}") }
 }
 
-fn query_map(query: &str) -> std::collections::HashMap<String, String> {
+pub(crate) fn query_map(query: &str) -> std::collections::HashMap<String, String> {
     query.split('&').filter_map(|pair| {
         let (key, value) = pair.split_once('=')?;
         Some((decode(key), decode(value)))
     }).collect()
 }
 
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
         match byte {
@@ -561,7 +542,7 @@ fn decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn random_token(size: usize) -> Result<String> {
+pub(crate) fn random_token(size: usize) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(random_bytes(size)?))
 }
 

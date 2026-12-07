@@ -1,4 +1,62 @@
 use crate::models::{CustomModelProvider, WfNode};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+pub(crate) fn dependencies(nodes: &[WfNode], index: usize) -> &[String] {
+    nodes[index].depends_on.as_deref().unwrap_or_else(|| {
+        nodes[..index].last().map_or(&[], |previous| std::slice::from_ref(&previous.id))
+    })
+}
+
+pub(crate) fn execution_order(nodes: &[WfNode]) -> Result<Vec<usize>, String> {
+    if nodes.is_empty() {
+        return Err("workflow needs at least one node".into());
+    }
+    if nodes.len() > 200 {
+        return Err("workflow has too many steps (200 limit)".into());
+    }
+    let mut indices = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if node.id.trim().is_empty() || indices.insert(node.id.as_str(), index).is_some() {
+            return Err("every workflow step needs a unique id".into());
+        }
+        if node.latency_ms < 0 {
+            return Err("latency_ms must be non-negative".into());
+        }
+    }
+
+    let mut outgoing = vec![Vec::new(); nodes.len()];
+    let mut remaining = vec![0; nodes.len()];
+    let mut ready = BTreeSet::new();
+    for (index, node) in nodes.iter().enumerate() {
+        let mut seen = HashSet::new();
+        let inputs = dependencies(nodes, index);
+        for source in inputs {
+            let &parent = indices.get(source.as_str()).ok_or_else(|| format!("Step '{}' depends on missing step '{source}'.", node.id))?;
+            if !seen.insert(parent) {
+                return Err(format!("Step '{}' already depends on '{source}'.", node.id));
+            }
+            outgoing[parent].push(index);
+        }
+        remaining[index] = inputs.len();
+        if inputs.is_empty() {
+            ready.insert(index);
+        }
+    }
+    let mut order = Vec::with_capacity(nodes.len());
+    while let Some(index) = ready.pop_first() {
+        order.push(index);
+        for &next in &outgoing[index] {
+            remaining[next] -= 1;
+            if remaining[next] == 0 {
+                ready.insert(next);
+            }
+        }
+    }
+    if order.len() != nodes.len() {
+        return Err("Workflow connections must not form a cycle.".into());
+    }
+    Ok(order)
+}
 
 pub fn emit(id: &str, name: &str, status: &str, paused: Option<&str>, triggers: &[String], nodes: &[WfNode], checkpoint: &serde_json::Map<String, serde_json::Value>) -> String {
     let mut out = String::new();
@@ -22,6 +80,9 @@ pub fn emit(id: &str, name: &str, status: &str, paused: Option<&str>, triggers: 
         out.push_str(&format!("    status: {}\n", yaml_str(&n.status)));
         out.push_str(&format!("    latency_ms: {}\n", n.latency_ms));
         out.push_str(&format!("    prompt: {}\n", yaml_str(&n.prompt)));
+        if let Some(dependencies) = &n.depends_on {
+            out.push_str(&format!("    depends_on: {}\n", serde_json::json!(dependencies)));
+        }
         if let Some(skills) = n.skill_ids.as_ref().filter(|items| !items.is_empty()) {
             if let Ok(encoded) = serde_json::to_string(skills) {
                 out.push_str(&format!("    skills: {encoded}\n"));
@@ -171,6 +232,7 @@ pub fn parse(text: &str) -> Result<(String, String, String, Option<String>, Vec<
                     "status" => node.status = v,
                     "latency_ms" => node.latency_ms = v.parse().map_err(|_| "latency_ms must be a non-negative integer".to_string())?,
                     "prompt" => node.prompt = v,
+                    "depends_on" => node.depends_on = Some(serde_json::from_str(&v).map_err(|_| "depends_on must be a JSON string array".to_string())?),
                     "id" => node.id = v,
                     "skills" => {
                         let list: Vec<String> = serde_json::from_str(&v).map_err(|_| "skills must be a JSON string array".to_string())?;
@@ -216,19 +278,8 @@ pub fn parse(text: &str) -> Result<(String, String, String, Option<String>, Vec<
     if name.is_empty() {
         name = id.clone();
     }
-    if nodes.len() > 200 {
-        return Err("workflow has too many steps (200 limit)".into());
-    }
-    let mut ids = std::collections::HashSet::new();
-    for node in &nodes {
-        if node.id.trim().is_empty() || !ids.insert(node.id.as_str()) {
-            return Err("every workflow step needs a unique id".into());
-        }
-        if node.latency_ms < 0 {
-            return Err("latency_ms must be non-negative".into());
-        }
-    }
-    if paused.as_ref().is_some_and(|node_id| !ids.contains(node_id.as_str())) {
+    execution_order(&nodes)?;
+    if paused.as_ref().is_some_and(|node_id| !nodes.iter().any(|node| &node.id == node_id)) {
         return Err("paused_at must refer to a workflow step".into());
     }
     Ok((id, name, status, paused, triggers, nodes, checkpoint))
@@ -309,5 +360,32 @@ mod tests {
         let yaml = "id: wf_1\nname: Test\nnodes:\n  - id: node_1\n  - id: node_1\n";
         assert!(parse(yaml).unwrap_err().contains("unique"));
         assert!(parse("id: wf_1\nname: Test\nnodes:\n  - id: node_1\npaused_at: missing\n").is_err());
+    }
+
+    #[test]
+    fn connections_choose_a_stable_order_and_round_trip_explicit_roots() {
+        let node = |id: &str, parents: &[&str]| WfNode {
+            id: id.into(),
+            depends_on: Some(parents.iter().map(|id| (*id).into()).collect()),
+            ..Default::default()
+        };
+        let mut nodes = vec![node("join", &["one", "two"]), node("two", &[]), node("one", &[])];
+        assert_eq!(execution_order(&nodes).unwrap(), [1, 2, 0]);
+        let yaml = emit("wf", "Branches", "idle", None, &[], &nodes, &Default::default());
+        let (_, _, _, _, _, restored, _) = parse(&yaml).unwrap();
+        assert_eq!(restored[1].depends_on, Some(vec![]));
+        assert_eq!(execution_order(&restored).unwrap(), [1, 2, 0]);
+
+        nodes[1].depends_on = Some(vec!["join".into()]);
+        assert!(execution_order(&nodes).unwrap_err().contains("cycle"));
+        nodes[1].depends_on = Some(vec!["missing".into()]);
+        assert!(execution_order(&nodes).unwrap_err().contains("missing step"));
+        nodes[1].depends_on = Some(vec!["one".into(), "one".into()]);
+        assert!(execution_order(&nodes).unwrap_err().contains("already depends"));
+
+        for node in &mut nodes {
+            node.depends_on = None;
+        }
+        assert_eq!(execution_order(&nodes).unwrap(), [0, 1, 2]);
     }
 }

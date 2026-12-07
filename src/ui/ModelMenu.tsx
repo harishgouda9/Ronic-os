@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import type { ChatModel, ChatProviderLink, Effort } from "../kernel/liveChat";
+import { isLocalEndpoint, type ChatModel, type ChatProviderLink, type Effort } from "../kernel/liveChat";
 import { GROUP_ORDER, groupsFor } from "../kernel/modelPrefs";
 import { Check, ChevronRight, Pencil, Plus, RefreshCw, Search, Star } from "lucide-react";
 import { ProviderAuth, ProviderState } from "./ProviderAuth";
@@ -26,6 +26,19 @@ const EFFORTS: { id: Effort; label: string }[] = [
 type MenuItem =
   | { id: string; kind: "group"; title: string }
   | { id: string; kind: "model"; model: ChatModel };
+
+export type MenuProvider = { id: string; name: string; hasSecret?: boolean; endpoint?: string; local?: boolean };
+
+export type CustomModelDraft = {
+  label: string;
+  upstreamModel: string;
+  providerId: string;
+  group: string;
+  secret: string;
+  endpoint: string;
+  providerName: string;
+  createProvider: boolean;
+};
 
 export function ModelMenu({
   open,
@@ -62,7 +75,7 @@ export function ModelMenu({
   status: string;
   mode: "list" | "add" | "edit";
   refreshing: boolean;
-  providers: { id: string; name: string }[];
+  providers: MenuProvider[];
   links: ChatProviderLink[];
   onClose: () => void;
   onSelect: (id: string) => void;
@@ -70,13 +83,13 @@ export function ModelMenu({
   onStar: (id: string) => void;
   onRefresh: () => void;
   onMode: (mode: "list" | "add" | "edit") => void;
-  onCreate: (draft: { label: string; upstreamModel: string; providerId: string }) => void;
+  onCreate: (draft: CustomModelDraft) => Promise<boolean> | boolean;
   onSaveEdit: (id: string, patch: { label: string; upstreamModel: string }) => void;
   onHide: (id: string) => void;
   onSignIn: (siteId: string) => void;
   onOpenKeys: (url: string) => void;
   onContinueChatGpt: () => void;
-  onSaveKey: (id: string, secret: string) => void;
+  onSaveKey: (id: string, secret: string) => Promise<void> | void;
   focusGroup: string;
   focusTick: number;
 }) {
@@ -107,8 +120,24 @@ export function ModelMenu({
     return rows.filter((row) => row.title.toLowerCase().includes(needle) || row.models.length > 0);
   }, [groups, links, query]);
 
+  // A key saved in another screen, or a first fetch that failed, leaves the
+  // list empty with no reason to reload. Retry once per open while a provider
+  // is ready and nothing is cached.
+  const autoRefreshed = useRef(false);
+  useEffect(() => {
+    if (!open) {
+      autoRefreshed.current = false;
+      return;
+    }
+    if (autoRefreshed.current || models.length > 0 || refreshing) return;
+    if (!links.some((link) => link.ready)) return;
+    autoRefreshed.current = true;
+    onRefresh();
+  }, [open, models.length, refreshing, links, onRefresh]);
+
   function toggleGroup(title: string) {
-    setCollapsed((prev) => ({ ...prev, [title]: !(prev[title] ?? true) }));
+    const defaultShut = (sections.find((section) => section.title === title)?.models.length ?? 0) === 0;
+    setCollapsed((prev) => ({ ...prev, [title]: !(prev[title] ?? defaultShut) }));
   }
 
   // Flat list of the options currently in the DOM, in visual order — the
@@ -118,7 +147,7 @@ export function ModelMenu({
     const items: MenuItem[] = [];
     for (const section of sections) {
       items.push({ id: `ronic-mm-g-${section.title}`, kind: "group", title: section.title });
-      const shut = !query && (collapsed[section.title] ?? true);
+      const shut = !query && (collapsed[section.title] ?? section.models.length === 0);
       if (!shut) for (const model of section.models) items.push({ id: `ronic-mm-m-${model.id}`, kind: "model", model });
     }
     return items;
@@ -201,7 +230,7 @@ export function ModelMenu({
           aria-label="Search models"
           placeholder="Search models"
           value={query}
-          autoFocus
+          autoFocus={mode === "list"}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "ArrowDown") { event.preventDefault(); moveActive(1); }
@@ -220,18 +249,14 @@ export function ModelMenu({
         />
       </div>
       <div className="model-scroll" id="ronic-model-list" role="listbox" aria-label="Models by provider">
-        {mode === "add" ? (
-          providers.length === 0
-            ? <p className="muted">Add an API key on a provider card, or start Ollama, before adding a model.</p>
-            : <CustomForm providers={providers} onCreate={onCreate} onCancel={() => onMode("list")} />
-        ) : null}
+        {mode === "add" ? <CustomForm providers={providers} onCreate={onCreate} onCancel={() => onMode("list")} /> : null}
         {mode === "edit" ? (
           models.length === 0
             ? <p className="muted">No connected models to edit.</p>
             : <EditList models={models} onSave={onSaveEdit} onHide={onHide} />
         ) : null}
         {mode === "list" ? sections.map((section) => {
-          const shut = !query && (collapsed[section.title] ?? true);
+          const shut = !query && (collapsed[section.title] ?? section.models.length === 0);
           const groupId = `ronic-mm-g-${section.title}`;
           return (
             <section key={section.title} role="presentation">
@@ -245,7 +270,7 @@ export function ModelMenu({
                 onClick={() => { setActiveId(groupId); toggleGroup(section.title); }}
               >
                 <span className="provider-avatar" aria-hidden="true" style={{ "--h": `${hueOf(section.title)}` } as CSSProperties}>{section.title.slice(0, 1)}</span>
-                <span className="provider-name">{section.title}</span>
+                <span className="provider-name">{section.title}{section.models.length ? ` · ${section.models.length}` : ""}</span>
                 {section.link ? <ProviderState link={section.link} /> : null}
                 <ChevronRight size={14} aria-hidden="true" className={`model-chev ${shut ? "" : "open"}`} />
               </button>
@@ -295,8 +320,18 @@ export function ModelMenu({
                   </div>
                 );
               })}
-              {!shut && section.link && (section.models.length === 0 || !section.link.ready || manageGroup === section.title) ? (
+              {!shut && section.link && (!section.link.ready || manageGroup === section.title) ? (
                 <ProviderAuth link={section.link} onSignIn={onSignIn} onOpenKeys={onOpenKeys} onContinueChatGpt={onContinueChatGpt} onSaveKey={onSaveKey} />
+              ) : null}
+              {!shut && section.link && section.link.ready && section.models.length === 0 ? (
+                <div className="provider-auth">
+                  <p className="muted">Key stored, but {section.link.name} listed no models. Add a model id with Add custom model, or replace the key.</p>
+                  {!section.link.local && section.link.id ? (
+                    <div className="row-actions">
+                      <button type="button" className="btn ghost small" onClick={() => setManageGroup(section.title)}>Replace key</button>
+                    </div>
+                  ) : null}
+                </div>
               ) : null}
               {!shut && section.link && section.link.ready && !section.link.local && section.models.length > 0 && manageGroup !== section.title ? (
                 <div className="provider-auth">
@@ -330,22 +365,69 @@ export function ModelMenu({
   );
 }
 
-function CustomForm({ providers, onCreate, onCancel }: { providers: { id: string; name: string }[]; onCreate: (draft: { label: string; upstreamModel: string; providerId: string }) => void; onCancel: () => void }) {
+function CustomForm({ providers, onCreate, onCancel }: { providers: MenuProvider[]; onCreate: (draft: CustomModelDraft) => Promise<boolean> | boolean; onCancel: () => void }) {
   const [label, setLabel] = useState("");
   const [upstreamModel, setUpstream] = useState("");
-  const [providerId, setProviderId] = useState(providers[0]?.id ?? "prov_openrouter");
+  const [providerId, setProviderId] = useState(providers[0]?.id ?? "__new__");
+  const [endpoint, setEndpoint] = useState("");
+  const [secret, setSecret] = useState("");
+  const [providerName, setProviderName] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const creating = providerId === "__new__";
+  const selected = providers.find((provider) => provider.id === providerId);
+  const local = creating ? isLocalEndpoint(endpoint) : Boolean(selected?.local || isLocalEndpoint(selected?.endpoint ?? ""));
+  const needsKey = !local && (creating || !selected?.hasSecret);
+  const idOk = upstreamModel.trim().length > 0 && !/\s/.test(upstreamModel);
+  const canSave = label.trim().length > 0 && idOk && (!creating || providerName.trim().length > 0) && (!creating || endpoint.trim().length > 0) && (!needsKey || secret.trim().length > 0);
+  async function submit() {
+    if (!canSave || saving) return;
+    setSaving(true);
+    setError("");
+    try {
+      const ok = await onCreate({
+        label: label.trim(),
+        upstreamModel: upstreamModel.trim(),
+        providerId: creating ? "" : providerId,
+        group: creating ? providerName.trim() : (selected?.name ?? "Custom"),
+        secret: secret.trim(),
+        endpoint: creating ? endpoint.trim() : (selected?.endpoint ?? ""),
+        providerName: creating ? providerName.trim() : (selected?.name ?? ""),
+        createProvider: creating,
+      });
+      if (ok === false) setError("Couldn't save that model. Check the key and base URL.");
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : "Couldn't save that model.");
+    } finally {
+      setSaving(false);
+    }
+  }
   return (
     <div className="model-form">
-      <label className="field"><span>Name</span><input className="input" value={label} aria-label="Model name" onChange={(event) => setLabel(event.target.value)} /></label>
-      <label className="field"><span>Model id</span><input className="input" value={upstreamModel} placeholder="the provider's model id" aria-label="Provider model id" onChange={(event) => setUpstream(event.target.value)} /></label>
+      <p className="muted">A custom model needs the provider's model id. A new endpoint also needs its base URL and, unless it runs on this computer, an API key.</p>
+      <label className="field"><span>Name</span><input className="input" value={label} aria-label="Model name" autoFocus onChange={(event) => setLabel(event.target.value)} /></label>
+      <label className="field"><span>Model id</span><input className="input mono" value={upstreamModel} placeholder="provider model id, no spaces" aria-label="Provider model id" onChange={(event) => setUpstream(event.target.value)} /></label>
       <label className="field">
         <span>Provider</span>
-        <select className="select" value={providerId} onChange={(event) => setProviderId(event.target.value)}>
-          {providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
+        <select className="select" value={providerId} aria-label="Provider" onChange={(event) => { setProviderId(event.target.value); setError(""); }}>
+          {providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}{provider.hasSecret || provider.local ? "" : " · needs a key"}</option>)}
+          <option value="__new__">New OpenAI-compatible endpoint…</option>
         </select>
       </label>
+      {creating ? (
+        <>
+          <label className="field"><span>Provider name</span><input className="input" value={providerName} aria-label="Provider name" placeholder="LM Studio, vLLM, my API" onChange={(event) => setProviderName(event.target.value)} /></label>
+          <label className="field"><span>Base URL</span><input className="input mono" value={endpoint} aria-label="API base URL" placeholder="http://127.0.0.1:1234/v1" onChange={(event) => setEndpoint(event.target.value)} /></label>
+        </>
+      ) : selected?.endpoint ? <p className="muted">Sends to {selected.endpoint}</p> : null}
+      <label className="field">
+        <span>{selected?.hasSecret && !creating ? "Replace API key" : "API key"}{local ? " (optional on this computer)" : ""}</span>
+        <input className="input" type="password" value={secret} aria-label="API key" autoComplete="off" placeholder={selected?.hasSecret && !creating ? "Stored. Paste a new key to replace it." : local ? "Leave blank if the server has no key" : "Paste a key"} onChange={(event) => setSecret(event.target.value)} />
+      </label>
+      {upstreamModel.trim() && !idOk ? <p className="muted" role="alert">The model id cannot contain spaces.</p> : null}
+      {error ? <p className="muted" role="alert">{error}</p> : null}
       <div className="row-actions">
-        <button type="button" className="btn small" disabled={!label.trim() || !upstreamModel.trim()} onClick={() => onCreate({ label, upstreamModel, providerId })}>Save model</button>
+        <button type="button" className="btn small" disabled={!canSave || saving} onClick={() => void submit()}>{saving ? "Saving…" : "Save and use"}</button>
         <button type="button" className="btn ghost small" onClick={onCancel}>Cancel</button>
       </div>
     </div>

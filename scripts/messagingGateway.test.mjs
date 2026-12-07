@@ -3,7 +3,7 @@
 // the security + UX behavior for every scenario a user can trigger from the UI.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -14,12 +14,14 @@ const outDir = mkdtempSync(path.join(tmpdir(), "ronic-gateway-"));
 
 const compile = spawnSync(
   process.execPath,
-  [path.join(root, "node_modules", "typescript", "bin", "tsc"), "--target", "ES2022", "--module", "ES2022", "--moduleResolution", "bundler", "--lib", "ES2022,DOM", "--strict", "--skipLibCheck", path.join(root, "src", "kernel", "messagingGateway.ts"), "--outDir", outDir],
+  [path.join(root, "node_modules", "typescript", "bin", "tsc"), "--target", "ES2022", "--module", "ES2022", "--moduleResolution", "bundler", "--lib", "ES2022,DOM", "--strict", "--skipLibCheck", path.join(root, "src", "kernel", "messagingGateway.ts"), path.join(root, "src", "kernel", "replyContract.ts"), "--outDir", outDir],
   { encoding: "utf8" },
 );
 assert.equal(compile.status, 0, compile.stdout + compile.stderr);
 
-const mod = await import(pathToFileURL(path.join(outDir, "messagingGateway.js")).href);
+const emitted = path.join(outDir, "messagingGateway.js");
+writeFileSync(emitted, readFileSync(emitted, "utf8").replace('from "./replyContract"', 'from "./replyContract.js"'));
+const mod = await import(pathToFileURL(emitted).href);
 process.on("exit", () => rmSync(outDir, { recursive: true, force: true }));
 
 const baseChannel = {
@@ -33,22 +35,6 @@ const baseChannel = {
   routableBots: ["@claude"],
 };
 
-test("push alert buttons match the trigger event", () => {
-  const wallet = mod.pushButtonsForEvent("wallet_approval_gate");
-  assert.deepEqual(wallet.map((b) => b.callbackActionId), [
-    "approve_tx_901",
-    "reject_tx_901",
-    "view_pip_screenshot",
-  ]);
-  const sentinel = mod.pushButtonsForEvent("sentinel_incident");
-  assert.deepEqual(sentinel.map((b) => b.callbackActionId), [
-    "view_pip_screenshot",
-    "ack_sentinel_supabase",
-  ]);
-  const done = mod.pushButtonsForEvent("task_completed");
-  assert.deepEqual(done.map((b) => b.callbackActionId), ["view_pip_screenshot"]);
-});
-
 test("push alerts are only sendable when connected and enabled", () => {
   assert.equal(mod.canSendPush({ status: "connected", enabled: true }), true);
   assert.equal(mod.canSendPush({ status: "connected", enabled: false }), false);
@@ -56,7 +42,7 @@ test("push alerts are only sendable when connected and enabled", () => {
   assert.equal(mod.canSendPush({ status: "pid_conflict", enabled: true }), false);
 });
 
-test("reclaim clears the PID conflict and connects in one step", () => {
+test("reclaim clears the PID conflict and does not mark the channel connected", () => {
   const conflicted = {
     ...baseChannel,
     status: "pid_conflict",
@@ -64,34 +50,36 @@ test("reclaim clears the PID conflict and connects in one step", () => {
     conflictError: "token locked by orphaned gateway",
   };
   const reclaimed = mod.applyReclaim(conflicted);
-  assert.equal(reclaimed.status, "connected");
-  assert.equal(reclaimed.enabled, true);
+  assert.equal(reclaimed.status, "disconnected");
+  assert.equal(reclaimed.enabled, false);
   assert.equal(reclaimed.conflictPid, undefined);
   assert.equal(reclaimed.conflictError, undefined);
-  // Original object untouched (React state immutability).
   assert.equal(conflicted.status, "pid_conflict");
+  assert.equal(mod.canSendPush(reclaimed), false);
 });
 
-test("connect fills missing credentials from the draft, disconnect blocks", () => {
+test("saving a draft does not mark the channel connected, and a live session can be stopped", () => {
   const draft = { token: "8790...oC30", ownerId: "6194820194" };
-  const connected = mod.applyToggleConnect(baseChannel, draft);
-  assert.equal(connected.status, "connected");
-  assert.equal(connected.enabled, true);
-  assert.equal(connected.botTokenMasked, "8790...oC30");
-  assert.equal(connected.ownerUserId, "6194820194");
+  const stored = mod.applyToggleConnect(baseChannel, draft);
+  assert.equal(stored.status, "disconnected");
+  assert.equal(stored.enabled, false);
+  assert.equal(stored.botTokenMasked, "8790...oC30");
+  assert.equal(stored.ownerUserId, "6194820194");
 
-  const disconnected = mod.applyToggleConnect(connected, draft);
+  const live = { ...stored, status: "connected", enabled: true };
+  const disconnected = mod.applyToggleConnect(live, draft);
   assert.equal(disconnected.status, "disconnected");
   assert.equal(disconnected.enabled, false);
   assert.equal(mod.canSendPush(disconnected), false);
   assert.equal(mod.localCommandVerdict(disconnected), "blocked");
 });
 
-test("connect keeps existing credentials over the draft", () => {
+test("a stored token is kept when the draft is typed again", () => {
   const configured = { ...baseChannel, botTokenMasked: "saved-token", ownerUserId: "saved-owner" };
-  const connected = mod.applyToggleConnect(configured, { token: "typed", ownerId: "typed" });
-  assert.equal(connected.botTokenMasked, "saved-token");
-  assert.equal(connected.ownerUserId, "saved-owner");
+  const stored = mod.applyToggleConnect(configured, { token: "typed", ownerId: "typed" });
+  assert.equal(stored.botTokenMasked, "saved-token");
+  assert.equal(stored.ownerUserId, "saved-owner");
+  assert.equal(stored.status, "disconnected");
 });
 
 test("saved credentials survive a reload and a blank form clears them", () => {
@@ -151,9 +139,10 @@ test("routable bot pills toggle on and off", () => {
   assert.deepEqual(removed.routableBots, ["@grokbot"]);
 });
 
-test("command simulator verdict enforces the only-if-connected rule", () => {
+test("a send is allowed only while the listener is connected", () => {
   assert.equal(mod.localCommandVerdict({ status: "connected", enabled: true }), "executed");
   assert.equal(mod.localCommandVerdict({ status: "disconnected", enabled: false }), "blocked");
+  assert.equal(mod.localCommandVerdict({ status: "connecting", enabled: false }), "blocked");
   assert.equal(mod.localCommandVerdict({ status: "pid_conflict", enabled: true }), "blocked");
   assert.equal(mod.localCommandVerdict({ status: "error", enabled: true }), "blocked");
 });
@@ -162,8 +151,8 @@ test("liveStateToStatus maps backend states to UI statuses", () => {
   assert.equal(mod.liveStateToStatus("Connected"), "connected");
   assert.equal(mod.liveStateToStatus("Error"), "error");
   assert.equal(mod.liveStateToStatus("Disconnected"), "disconnected");
-  assert.equal(mod.liveStateToStatus("Validating"), "disconnected");
-  assert.equal(mod.liveStateToStatus("Connecting"), "disconnected");
+  assert.equal(mod.liveStateToStatus("Validating"), "connecting");
+  assert.equal(mod.liveStateToStatus("Connecting"), "connecting");
   assert.equal(mod.liveStateToStatus("AwaitingQrScan"), "disconnected");
 });
 
@@ -231,15 +220,16 @@ test("extra credentials stay optional and only known ones change the connection"
     ownerId: "",
     extras: [{ id: "c", label: "Cloud API token", value: "EAAB" }],
   };
-  assert.equal(mod.connectTokenFor("whatsapp", cloudOnly), "EAAB");
+  assert.equal(mod.connectTokenFor("whatsapp", cloudOnly), "");
   assert.equal(mod.connectTokenFor("telegram", cloudOnly), "");
   assert.equal(mod.channelUsesQrPairing("whatsapp"), true);
+  assert.equal(mod.channelUsesQrPairing("signal"), false);
   assert.equal(mod.channelUsesQrPairing("telegram"), false);
-  assert.equal(mod.pairingUri("whatsapp", "abc", "192.168.1.20:47321"), "http://192.168.1.20:47321/pair?channel=whatsapp&code=abc");
-  assert.equal(mod.pairingUri("whatsapp", "abc").includes("ronic://"), false);
   const instructions = mod.whatsappLinkInstructions();
   assert.match(instructions, /Linked devices/);
   assert.match(instructions, /Link a device/);
+  assert.match(instructions, /chat with yourself/);
+  assert.match(instructions, /no WhatsApp bot/);
   assert.equal(instructions.includes("does not log in"), false);
   assert.equal(instructions.includes("http://"), false);
 });
@@ -252,6 +242,11 @@ test("a live Connected listener enables the channel", () => {
   assert.equal(waiting.status, "disconnected");
   assert.equal(waiting.enabled, false);
   assert.equal(mod.canSendPush(waiting), false);
+  const opening = mod.syncChannelFromLive(waiting, { state: "Connecting", error: "socket closed" });
+  assert.equal(opening.status, "connecting");
+  assert.equal(opening.enabled, false);
+  assert.equal(opening.conflictError, "socket closed");
+  assert.equal(mod.canSendPush(opening), false);
   const live = mod.syncChannelFromLive(waiting, { state: "Connected", error: null });
   assert.equal(live.status, "connected");
   assert.equal(live.enabled, true);
@@ -269,6 +264,8 @@ test("the first telegram sender is adopted and an @username matches that id", ()
   assert.equal(again.adoptedOwnerId, null);
   const named = mod.decideInboundAccess(["@harish_g_9449"], "8512444167", "Hari (@harish_g_9449)");
   assert.equal(named.ok, true);
+  const forged = mod.decideInboundAccess(["@harish_g_9449"], "999", "@harish_g_9449 (@notowner)");
+  assert.equal(forged.ok, false);
   assert.equal(named.adoptedOwnerId, null);
   const stranger = mod.decideInboundAccess(["8512444167"], "999", "Other (@nope)");
   assert.equal(stranger.ok, false);
@@ -333,8 +330,7 @@ test("one routable bot receives a message that names nobody", () => {
   assert.match(many.reason, /No default bot/);
 });
 
-test("full simulated flow: reclaim → configure → route → push → disconnect", () => {
-  // 1. Telegram starts in PID conflict (matches the shipped demo state).
+test("a conflict is cleared, a bot can be routed, and a send waits for a real connection", () => {
   let ch = {
     ...baseChannel,
     status: "pid_conflict",
@@ -346,23 +342,19 @@ test("full simulated flow: reclaim → configure → route → push → disconne
   assert.equal(mod.canSendPush(ch), false);
   assert.equal(mod.localCommandVerdict(ch), "blocked");
 
-  // 2. One-click reclaim connects it.
   ch = mod.applyReclaim(ch);
-  assert.equal(ch.status, "connected");
-  assert.equal(mod.canSendPush(ch), true);
+  assert.equal(ch.status, "disconnected");
+  assert.equal(mod.canSendPush(ch), false);
 
-  // 3. Owner routes an extra bot and changes the default.
   ch = mod.toggleRoutableBot(ch, "@dots");
   ch = { ...ch, defaultBot: "@dots" };
   assert.ok(ch.routableBots.includes("@dots"));
 
-  // 4. Push alert with wallet-gate buttons is now sendable.
-  const buttons = mod.pushButtonsForEvent("wallet_approval_gate");
-  assert.equal(buttons.length, 3);
+  ch = mod.syncChannelFromLive(ch, { state: "Connected", error: null });
   assert.equal(mod.canSendPush(ch), true);
 
-  // 5. Disconnect blocks everything again.
   ch = mod.applyToggleConnect(ch, { token: "", ownerId: "" });
+  assert.equal(ch.status, "disconnected");
   assert.equal(mod.canSendPush(ch), false);
   assert.equal(mod.localCommandVerdict(ch), "blocked");
 });
@@ -380,9 +372,9 @@ test("a gateway turn replies with the new assistant text only", () => {
   assert.equal(mod.gatewayAssistantReply(steps, "", before), "");
 });
 
-test("telegram replies are split and markdown-safe", () => {
+test("telegram replies are split and markdown-safe, and whatsapp accepts a reply", () => {
   assert.equal(mod.channelAcceptsReply("telegram"), true);
-  assert.equal(mod.channelAcceptsReply("whatsapp"), false);
+  assert.equal(mod.channelAcceptsReply("whatsapp"), true);
   const chunks = mod.outboundChannelChunks("telegram", "use _this_ *model*");
   assert.equal(chunks.length, 1);
   assert.equal(chunks[0], "use \\_this\\_ \\*model\\*");
@@ -390,4 +382,9 @@ test("telegram replies are split and markdown-safe", () => {
   const parts = mod.outboundChannelChunks("telegram", long);
   assert.ok(parts.length >= 2);
   assert.ok(parts.every((part) => part.length <= 4096));
+  // WhatsApp tables become lists
+  const table = "| Name | Role |\n| --- | --- |\n| Alice | Dev |";
+  const waChunks = mod.outboundChannelChunks("whatsapp", table);
+  assert.ok(waChunks[0].includes("•"));
+  assert.equal(waChunks[0].includes("| --- |"), false);
 });

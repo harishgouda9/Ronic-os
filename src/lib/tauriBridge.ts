@@ -195,9 +195,9 @@ export type ListedModel = {
   group: string;
 };
 
-export async function listProviderModels(): Promise<{ models: ListedModel[]; notes: string[] }> {
-  if (!isTauriRuntime()) return { models: [], notes: ["No API keys are stored. Models show up after you paste a key on a provider card."] };
-  return await invoke<{ models: ListedModel[]; notes: string[] }>("list_provider_models");
+export async function listProviderModels(): Promise<{ models: ListedModel[]; notes: string[]; keyed: string[] }> {
+  if (!isTauriRuntime()) return { models: [], notes: ["No API keys are stored. Models show up after you paste a key on a provider card."], keyed: [] };
+  return await invoke<{ models: ListedModel[]; notes: string[]; keyed: string[] }>("list_provider_models");
 }
 
 export async function bridgeStatus(): Promise<BridgeStatus> {

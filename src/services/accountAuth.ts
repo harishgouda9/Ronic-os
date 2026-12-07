@@ -42,3 +42,8 @@ export function classifySignup(input: {
   if (!input.hasSession) return { status: "confirm_email" };
   return { status: "signed_in" };
 }
+
+/** Implicit hash tokens are accepted only after this app asked for a recovery email. */
+export function sessionCallbackAllowed(expectedUntilMs: number | null, nowMs: number): boolean {
+  return expectedUntilMs != null && Number.isFinite(expectedUntilMs) && nowMs < expectedUntilMs;
+}

@@ -1,11 +1,14 @@
 //! Shared setup for Claude, ChatGPT, and the other site windows.
 //!
-//! Google and Apple reject WebView2 ("this browser or app may not be secure").
+//! Google, Apple, and the ChatGPT, Claude, and Grok account pages reject WebView2.
 //! Those pages always open in Edge, then Chrome, on this site's EBWebView folder.
 //! The panel never loads that sign-in. It closes first, because both cannot use
-//! the folder at once, and opens again when the browser releases it. OpenAI
-//! sign-in stays in the panel. The user's everyday browser profile is never used.
+//! the folder at once, and opens again when the browser releases it. Keeping the
+//! authorize step in the panel is what left the window stuck halfway open.
+//! The user's everyday browser profile is never used.
 //! Folder generation p2 leaves a profile that only rendered a blank page behind.
+//! Marketplace connectors do not lend their folder to Edge. That folder comes
+//! back as a blank window titled "Ronic OS", and a website login is not a connection.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tauri::webview::{NewWindowFeatures, NewWindowResponse, WebviewBuilder};
-use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Monitor, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use url::Url;
 
 const SHELL_SCRIPT: &str = include_str!("site_shell.js");
@@ -33,6 +36,42 @@ static RESTORE_AT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 fn sign_ins() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
     static MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn pages() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
+    static MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Last ordinary https page for this window. Sign-in hosts are not stored.
+fn remember_page(label: &str, url: &Url) {
+    if label.is_empty() || url_is_blank(url) || url.scheme() != "https" || embedded_auth_blocked(url) {
+        return;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return;
+    }
+    let text = url.to_string();
+    if text.len() > 2000 {
+        return;
+    }
+    let mut map = pages();
+    if map.len() > 64 && !map.contains_key(label) {
+        map.clear();
+    }
+    map.insert(label.to_string(), text);
+}
+
+fn remembered_page(label: &str) -> String {
+    pages().get(label).cloned().unwrap_or_default()
+}
+
+/// Where the window should reopen after Edge or Chrome finishes sign-in.
+fn page_to_return(label: &str, explicit: &str, url: &Url) -> String {
+    if !embedded_auth_blocked(url) {
+        remember_page(label, url);
+    }
+    if explicit.is_empty() { remembered_page(label) } else { explicit.to_string() }
 }
 
 fn suppress_auth_map() -> std::sync::MutexGuard<'static, HashMap<String, Instant>> {
@@ -63,6 +102,32 @@ pub fn profile_dir(home: &Path, label: &str) -> PathBuf {
         safe.push_str("site");
     }
     home.join("webapps").join("browser").join(format!("{safe}-{PROFILE_STAMP}"))
+}
+
+/// Dock panels share their WebView2 folder with Edge so the site cookie can return.
+/// A marketplace harness must not. Edge leaves a profile WebView2 paints as a blank "Ronic OS" window.
+pub(crate) fn shares_sign_in_profile(label: &str) -> bool {
+    label.starts_with("webapp_")
+}
+
+/// Chat and model consoles stay in a panel. A marketplace key page does not.
+pub(crate) fn page_stays_in_panel(url: &Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches("www.").trim_end_matches('.').to_ascii_lowercase();
+    const IDS: &[&str] = &[
+        "chatgpt", "claude", "gemini", "grok", "openrouter", "deepseek", "qwen", "tokenrouter", "bedrock", "nvidia", "meta", "mistral", "perplexity", "groq", "together", "cohere", "copilot",
+    ];
+    IDS.iter().any(|id| {
+        webapp_home(&format!("webapp_{id}"))
+            .and_then(|home| Url::parse(home).ok())
+            .and_then(|home| home.host_str().map(|value| value.trim_start_matches("www.").eq_ignore_ascii_case(&host)))
+            .unwrap_or(false)
+    })
 }
 
 pub fn webapp_home(label: &str) -> Option<&'static str> {
@@ -120,11 +185,13 @@ where
             if steer_local_authorize(&nav_app, &nav_label, url) {
                 return false;
             }
-            !block_embedded_auth(&nav_app, &nav_label, &nav_profile, url, "")
+            let home = page_to_return(&nav_label, "", url);
+            !block_embedded_auth(&nav_app, &nav_label, &nav_profile, url, &home)
         })
         .on_new_window(move |url, features| {
             let owner = app.get_webview_window(&popup_owner);
-            open_auth_popup(&app, owner.as_ref(), url, features, popup_profile.clone(), popup_owner.clone(), String::new())
+            let home = remembered_page(&popup_owner);
+            open_auth_popup(&app, owner.as_ref(), url, features, popup_profile.clone(), popup_owner.clone(), home)
         })
 }
 
@@ -148,7 +215,8 @@ pub fn site_child<R: Runtime>(builder: WebviewBuilder<R>, profile: PathBuf, app:
             if steer_local_authorize(&nav_app, &nav_label, url) {
                 return false;
             }
-            !block_embedded_auth(&nav_app, &nav_label, &nav_profile, url, &nav_home)
+            let home = page_to_return(&nav_label, &nav_home, url);
+            !block_embedded_auth(&nav_app, &nav_label, &nav_profile, url, &home)
         })
         .on_new_window(move |url, features| {
             let owner = popup_app.get_webview_window("main");
@@ -172,6 +240,45 @@ pub fn prepare_sign_in<R: Runtime>(webview: &tauri::Webview<R>, reload_auth: boo
     }
 }
 
+/// Client width, height, and top-left for a connector window.
+/// The title bar is outside the client size. Leaving it out of the work area
+/// is what hid the button at the bottom under the taskbar.
+pub(crate) fn frame_in_work_area(area_x: f64, area_y: f64, area_w: f64, area_h: f64) -> (f64, f64, f64, f64) {
+    let title = 48.0;
+    let margin = 12.0;
+    let width = 1140.0_f64.min((area_w - margin * 2.0).max(1.0));
+    let height = 800.0_f64.min((area_h - title - margin * 2.0).max(1.0));
+    let x = area_x + ((area_w - width) / 2.0).max(0.0);
+    let y = area_y + margin;
+    (width, height, x, y)
+}
+
+fn frame_on(monitor: &Monitor) -> (f64, f64, f64, f64) {
+    let scale = monitor.scale_factor().max(1.0);
+    let work = monitor.work_area();
+    frame_in_work_area(
+        work.position.x as f64 / scale,
+        work.position.y as f64 / scale,
+        work.size.width as f64 / scale,
+        work.size.height as f64 / scale,
+    )
+}
+
+pub(crate) fn connector_frame<R: Runtime>(app: &AppHandle<R>) -> (f64, f64, f64, f64) {
+    match app.primary_monitor().ok().flatten() {
+        Some(monitor) => frame_on(&monitor),
+        None => (1140.0, 800.0, 80.0, 48.0),
+    }
+}
+
+/// Pull an already-open connector window back above the taskbar.
+pub(crate) fn place_connector_window<R: Runtime>(window: &WebviewWindow<R>) {
+    let frame = window.current_monitor().ok().flatten().map(|monitor| frame_on(&monitor)).unwrap_or_else(|| connector_frame(window.app_handle()));
+    let (width, height, x, y) = frame;
+    let _ = window.set_size(LogicalSize::new(width, height));
+    let _ = window.set_position(LogicalPosition::new(x, y));
+}
+
 /// Open a site in the real browser. Google accepts that sign-in; it rejects the
 /// same page inside WebView2. The call does not read or copy browser cookies.
 pub fn open_system_browser(url: &str) -> Result<(), String> {
@@ -181,9 +288,10 @@ pub fn open_system_browser(url: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        // ShellExecuteW keeps the query string intact. The default browser is
-        // first. Edge is only the fallback when that open fails.
-        if shell_open(url).is_ok() {
+        // explorer.exe starts the browser outside this process's job.
+        // ShellExecuteW on the URL keeps Edge or Chrome in the job, so the
+        // consent window stays stuck and never finishes opening.
+        if open_url_shortcut(url).is_ok() {
             return Ok(());
         }
         let edge = format!("microsoft-edge:{url}");
@@ -208,17 +316,17 @@ fn open_auth_popup<R: Runtime>(
     child_label: String,
     home_url: String,
 ) -> NewWindowResponse<R> {
-    // Google and Apple reject this webview. Open them in Chrome or Edge on
-    // this same profile. OpenAI and the site's own login page stay here.
+    // Identity and plan consent reject this webview. Open them in Chrome or
+    // Edge on this same profile. A denied popup is what left sign-in stuck.
     if steer_local_authorize(app, &child_label, &url) {
         return NewWindowResponse::Deny;
     }
     if embedded_auth_blocked(&url) {
-        if !child_label.is_empty() {
+        if shares_sign_in_profile(&child_label) {
             let name = sign_in_name(&child_label);
             schedule_browser_sign_in(app.clone(), child_label, profile, url.to_string(), home_url, name);
         } else {
-            let _ = hand_off_embedded_auth(&url);
+            hand_off_connector(app, &child_label, &url);
         }
         return NewWindowResponse::Deny;
     }
@@ -260,10 +368,10 @@ fn open_auth_popup<R: Runtime>(
             // A popup that starts blank and then goes to Google would otherwise
             // paint the rejection page. Same profile handoff as the panel.
             if embedded_auth_blocked(&next) {
-                if !nav_child.is_empty() && !auth_suppressed(&nav_child) {
+                if shares_sign_in_profile(&nav_child) && !auth_suppressed(&nav_child) {
                     schedule_browser_sign_in(nav_app.clone(), nav_child.clone(), nav_profile.clone(), next.to_string(), nav_home.clone(), sign_in_name(&nav_child));
-                } else if nav_child.is_empty() {
-                    let _ = hand_off_embedded_auth(&next);
+                } else {
+                    hand_off_connector(&nav_app, &nav_child, &next);
                 }
                 return false;
             }
@@ -432,15 +540,12 @@ pub fn recover_blank_webapps<R: Runtime>(app: &AppHandle<R>) {
 }
 
 /// Login that has to finish in the panel's own profile.
-/// Google and Apple are not included. WebView2 cannot complete those.
+/// Account and plan consent is not included. WebView2 cannot complete those.
 fn panel_login(url: &Url) -> bool {
     if url.scheme() != "https" || embedded_auth_blocked(url) {
         return false;
     }
     let host = url.host_str().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
-    if host == "auth.openai.com" || host.ends_with(".auth.openai.com") {
-        return true;
-    }
     let path = url.path().to_ascii_lowercase();
     let auth_path = path.starts_with("/auth")
         || path.contains("/login")
@@ -451,16 +556,7 @@ fn panel_login(url: &Url) -> bool {
     if !auth_path {
         return false;
     }
-    host == "openai.com"
-        || host.ends_with(".openai.com")
-        || host == "chatgpt.com"
-        || host.ends_with(".chatgpt.com")
-        || host == "chat.openai.com"
-        || host == "claude.ai"
-        || host.ends_with(".claude.ai")
-        || host == "gemini.google.com"
-        || host == "grok.com"
-        || host.ends_with(".grok.com")
+    host == "openai.com" || host.ends_with(".openai.com") || host == "gemini.google.com"
 }
 
 fn google_accounts_host(host: &str) -> bool {
@@ -474,6 +570,14 @@ fn google_accounts_host(host: &str) -> bool {
         ["co", label] | ["com", label] => cc(label),
         _ => false,
     }
+}
+
+fn github_sign_in(host: &str, path: &str) -> bool {
+    if host != "github.com" && host != "www.github.com" {
+        return false;
+    }
+    let path = path.to_ascii_lowercase();
+    path == "/login" || path.starts_with("/login/") || path == "/session" || path.starts_with("/session/") || path.starts_with("/sessions/")
 }
 
 pub(crate) fn embedded_auth_blocked(url: &Url) -> bool {
@@ -492,6 +596,52 @@ pub(crate) fn embedded_auth_blocked(url: &Url) -> bool {
         || host.ends_with(".idmsa.apple.com")
         || host.ends_with(".accounts.google.com")
         || google_accounts_host(&host)
+        || host == "login.live.com"
+        || host == "login.microsoftonline.com"
+        || host.ends_with(".login.microsoftonline.com")
+        || host == "login.composio.dev"
+        || github_sign_in(&host, url.path())
+        || account_sign_in(url)
+}
+
+/// ChatGPT, Claude, and Grok account or plan consent.
+/// The site opens this as its own window. Loading it here cancels that window,
+/// so sign-in stops on the first screen and the account page never appears.
+fn account_sign_in(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+    if host == "auth.openai.com"
+        || host.ends_with(".auth.openai.com")
+        || host == "accounts.x.ai"
+        || host.ends_with(".accounts.x.ai")
+        || host == "auth.x.ai"
+        || host.ends_with(".auth.x.ai")
+    {
+        return true;
+    }
+    let path = url.path().to_ascii_lowercase();
+    let consent = path.starts_with("/auth")
+        || path.contains("/login")
+        || path.contains("/signin")
+        || path.contains("/sign-in")
+        || path.contains("/oauth")
+        || path.contains("/authorize");
+    if !consent {
+        return false;
+    }
+    host == "chatgpt.com"
+        || host.ends_with(".chatgpt.com")
+        || host == "chat.openai.com"
+        || host == "claude.ai"
+        || host.ends_with(".claude.ai")
+        || host == "claude.com"
+        || host.ends_with(".claude.com")
+        || host == "grok.com"
+        || host.ends_with(".grok.com")
+        || host == "x.com"
+        || host == "www.x.com"
+        || host.ends_with(".x.com")
+        || host == "twitter.com"
+        || host.ends_with(".twitter.com")
 }
 
 fn allowed_browser_url(url: &str) -> bool {
@@ -503,6 +653,33 @@ fn allowed_browser_url(url: &str) -> bool {
         "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
         _ => false,
     }
+}
+
+fn shortcut_body(url: &str) -> Result<String, String> {
+    if url.is_empty() || url.len() > 8000 || url.chars().any(|ch| ch == '"' || ch.is_control()) {
+        return Err("that page cannot be opened from here".into());
+    }
+    Ok(format!("[InternetShortcut]\r\nURL={url}\r\n"))
+}
+
+/// A .url file keeps `&` and `%3A` intact. explorer.exe opens it outside the job.
+/// Passing the address itself to explorer.exe makes Explorer open a folder for each `&`.
+#[cfg(windows)]
+pub(crate) fn open_url_shortcut(url: &str) -> Result<(), String> {
+    let body = shortcut_body(url)?;
+    let n = POPUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("ronic-open-{}-{n}.url", std::process::id()));
+    std::fs::write(&path, &body).map_err(|error| error.to_string())?;
+    let spawned = std::process::Command::new("explorer.exe").arg(&path).spawn().is_ok();
+    if !spawned {
+        let _ = std::fs::remove_file(&path);
+        return Err("could not open the browser".into());
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(20));
+        let _ = std::fs::remove_file(path);
+    });
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -811,10 +988,35 @@ fn block_embedded_auth<R: Runtime>(app: &AppHandle<R>, label: &str, profile: &Pa
     if !embedded_auth_blocked(url) {
         return false;
     }
+    // A harness that lends its folder to Edge is restored as a blank "Ronic OS" window.
+    if !shares_sign_in_profile(label) {
+        hand_off_connector(app, label, url);
+        return true;
+    }
     if !auth_suppressed(label) {
         schedule_browser_sign_in(app.clone(), label.to_string(), profile.to_path_buf(), url.to_string(), home_url.to_string(), sign_in_name(label));
     }
     true
+}
+
+/// Open the real browser and close the connector. Do not point Edge at this WebView2 folder.
+fn hand_off_connector<R: Runtime>(app: &AppHandle<R>, label: &str, url: &Url) {
+    if label.is_empty() {
+        let _ = hand_off_embedded_auth(url);
+        return;
+    }
+    if auth_suppressed(label) {
+        return;
+    }
+    suppress_auth(label, Duration::from_secs(8));
+    let target = url.to_string();
+    let label = label.to_string();
+    let app = app.clone();
+    std::thread::spawn(move || {
+        close_profile_views(&app, &label);
+        let _ = open_system_browser(&target);
+        tell_sign_in(&app, &label, "Sign-in opened in your browser. A website login does not connect the app. Press Sign in and approve the account page.");
+    });
 }
 
 /// Close the panel and finish Google or Apple sign-in in Chrome or Edge.
@@ -1006,6 +1208,7 @@ fn close_profile_views<R: Runtime>(app: &AppHandle<R>, label: &str) {
 
 fn restore_panel<R: Runtime>(app: &AppHandle<R>, label: &str, home_url: &str) {
     if !label.starts_with("webapp_") || !crate::workspace_apps::panel_wanted(label) {
+        reopen_labeled_window(app, label, home_url);
         return;
     }
     let Some(id) = label.strip_prefix("webapp_") else {
@@ -1015,6 +1218,18 @@ fn restore_panel<R: Runtime>(app: &AppHandle<R>, label: &str, home_url: &str) {
     let home = crate::util::product_home();
     let url = if home_url.is_empty() { None } else { Some(home_url) };
     let _ = crate::workspace_apps::show(app, &home, id, bounds, true, url, None);
+}
+
+/// Marketplace connectors are not dock panels. Rebuilding one on the folder
+/// Edge just wrote is the blank window titled "Ronic OS".
+fn reopen_labeled_window<R: Runtime>(app: &AppHandle<R>, label: &str, _home_url: &str) {
+    if shares_sign_in_profile(label) || (!label.starts_with("harness_") && !label.starts_with("ronic_webapp_")) {
+        return;
+    }
+    if let Some(existing) = app.get_webview_window(label) {
+        let _ = existing.close();
+    }
+    tell_sign_in(app, label, "The browser closed. A website login does not connect the app. Press Sign in and approve the account page.");
 }
 
 fn browser_candidates() -> Vec<(PathBuf, &'static str)> {
@@ -1183,10 +1398,10 @@ mod tests {
         let grok = Url::parse("https://grok.com/login").unwrap();
         assert!(embedded_auth_blocked(&google));
         assert!(!panel_login(&google));
-        assert!(!embedded_auth_blocked(&claude));
-        assert!(!embedded_auth_blocked(&grok));
-        assert!(panel_login(&claude));
-        assert!(panel_login(&grok));
+        assert!(embedded_auth_blocked(&claude));
+        assert!(embedded_auth_blocked(&grok));
+        assert!(!panel_login(&claude));
+        assert!(!panel_login(&grok));
         assert!(embedded_auth_blocked(&Url::parse("https://accounts.google.co.uk/ServiceLogin?continue=https%3A%2F%2Fwww.youtube.com%2F").unwrap()));
         assert!(embedded_auth_blocked(&Url::parse("https://accounts.google.com.au/").unwrap()));
         assert!(embedded_auth_blocked(&Url::parse("https://accounts.google.de/").unwrap()));
@@ -1204,15 +1419,52 @@ mod tests {
         assert!(!panel_login(&Url::parse("https://accounts.youtube.com/").unwrap()));
         assert!(!panel_login(&Url::parse("https://appleid.apple.com/auth/authorize").unwrap()));
         assert!(!panel_login(&Url::parse("https://accounts.google.com.").unwrap()));
-        assert!(!embedded_auth_blocked(&Url::parse("https://auth.openai.com/authorize").unwrap()));
-        assert!(panel_login(&Url::parse("https://auth.openai.com/authorize").unwrap()));
-        assert!(panel_login(&Url::parse("https://chatgpt.com/auth/login").unwrap()));
+        assert!(embedded_auth_blocked(&Url::parse("https://auth.openai.com/authorize").unwrap()));
+        assert!(!panel_login(&Url::parse("https://auth.openai.com/authorize").unwrap()));
+        assert!(embedded_auth_blocked(&Url::parse("https://chatgpt.com/auth/login").unwrap()));
+        assert!(!panel_login(&Url::parse("https://chatgpt.com/auth/login").unwrap()));
+        assert!(embedded_auth_blocked(&Url::parse("https://accounts.x.ai/sign-in").unwrap()));
+        assert!(embedded_auth_blocked(&Url::parse("https://claude.ai/oauth/authorize?client_id=x").unwrap()));
+        assert!(!embedded_auth_blocked(&Url::parse("https://chatgpt.com/").unwrap()));
+        assert!(!embedded_auth_blocked(&Url::parse("https://claude.ai/").unwrap()));
+        assert!(!embedded_auth_blocked(&Url::parse("https://grok.com/").unwrap()));
         assert!(!panel_login(&Url::parse("https://chatgpt.com/").unwrap()));
         assert!(!panel_login(&Url::parse("about:blank").unwrap()));
         assert!(!panel_login(&Url::parse("https://example.com/login").unwrap()));
         assert!(!embedded_auth_blocked(&Url::parse("https://chatgpt.com/").unwrap()));
-        assert!(!embedded_auth_blocked(&Url::parse("https://claude.ai/login").unwrap()));
+        assert!(embedded_auth_blocked(&Url::parse("https://claude.ai/login").unwrap()));
         assert!(!embedded_auth_blocked(&Url::parse("https://myaccount.google.com/").unwrap()));
+        assert!(embedded_auth_blocked(&Url::parse("https://github.com/login/oauth/authorize?client_id=abc").unwrap()));
+        assert!(embedded_auth_blocked(&Url::parse("https://www.github.com/login").unwrap()));
+        assert!(embedded_auth_blocked(&Url::parse("https://login.composio.dev/").unwrap()));
+        assert!(embedded_auth_blocked(&Url::parse("https://login.microsoftonline.com/common/oauth2/v2.0/authorize").unwrap()));
+        assert!(embedded_auth_blocked(&Url::parse("https://login.live.com/oauth20_authorize.srf").unwrap()));
+        assert!(!embedded_auth_blocked(&Url::parse("https://github.com/ronico/ronic").unwrap()));
+        assert!(!embedded_auth_blocked(&Url::parse("https://github.com.evil.com/login").unwrap()));
+        assert!(!embedded_auth_blocked(&Url::parse("https://dashboard.composio.dev/").unwrap()));
+        let label = format!("harness_return_{}", std::process::id());
+        let dash = Url::parse("https://supabase.com/dashboard/project/_/settings/api").unwrap();
+        assert_eq!(page_to_return(&label, "", &dash), dash.to_string());
+        let github = Url::parse("https://github.com/login").unwrap();
+        assert_eq!(page_to_return(&label, "", &github), dash.to_string());
+        assert_eq!(page_to_return(&label, "https://chatgpt.com/", &github), "https://chatgpt.com/");
+        pages().remove(&label);
+    }
+
+    #[test]
+    fn connector_window_stays_above_the_taskbar() {
+        let (width, height, x, y) = frame_in_work_area(0.0, 0.0, 1920.0, 1080.0);
+        assert_eq!((width, height), (1140.0, 800.0));
+        assert!(y + height + 48.0 <= 1080.0);
+        assert!(x >= 0.0 && x + width <= 1920.0);
+        let (width, height, x, y) = frame_in_work_area(0.0, 0.0, 1280.0, 720.0);
+        assert!(height < 800.0);
+        assert!(y + height + 48.0 <= 720.0, "{y} + {height} spills under a 720 work area");
+        assert!(x >= 0.0 && x + width <= 1280.0);
+        let (width, height, _, y) = frame_in_work_area(0.0, 40.0, 1366.0, 728.0);
+        assert!(y >= 40.0);
+        assert!(y + height + 48.0 <= 40.0 + 728.0);
+        assert!(width <= 1366.0);
     }
 
     #[test]
@@ -1276,7 +1528,11 @@ mod tests {
         assert!(browser_launch_script(&browser, &dir, "https://accounts.google.com/a\nb").is_err());
         assert!(browser_launch_script(&browser, &PathBuf::from(r"C:\Users\haris\AppData\Local\Google\Chrome\User Data"), url).is_err());
         assert!(browser_launch_script(&browser, &dir, "https://chatgpt.com/").is_err());
-        assert!(browser_launch_script(&browser, &dir, "https://auth.openai.com/authorize").is_err());
+        assert!(browser_launch_script(&browser, &dir, "https://auth.openai.com/authorize?client_id=x&redirect_uri=https%3A%2F%2Fchatgpt.com%2F").unwrap().contains("https%3A%2F%2Fchatgpt.com%2F"));
+        assert!(browser_launch_script(&browser, &dir, "https://accounts.x.ai/sign-in").unwrap().contains("accounts.x.ai/sign-in"));
+        assert!(browser_launch_script(&browser, &dir, "https://claude.ai/login").unwrap().contains("claude.ai/login"));
+        assert!(browser_launch_script(&browser, &dir, "https://github.com/login?return_to=https%3A%2F%2Fgithub.com%2F").unwrap().contains("github.com/login"));
+        assert!(browser_launch_script(&browser, &dir, "https://github.com/ronico/ronic").is_err());
     }
 
     #[test]
@@ -1288,9 +1544,32 @@ mod tests {
         let chrome = found.iter().position(|(_, name)| *name == "Chrome").unwrap();
         assert!(found[..chrome].iter().all(|(_, name)| *name == "Edge"));
         assert!(found[chrome].0.ends_with("chrome.exe"));
+        let consent = "https://auth.openai.com/api/accounts/authorize?client_id=x&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fauth%2Fcallback";
+        let body = shortcut_body(consent).unwrap();
+        assert!(body.starts_with("[InternetShortcut]\r\nURL="));
+        assert!(body.contains("client_id=x&redirect_uri="));
+        assert!(body.contains("http%3A%2F%2F127.0.0.1"));
+        assert!(shortcut_body("https://auth.openai.com/a\"b").is_err());
         let dir = PathBuf::from(r"C:\Users\haris\.ronicos\webapps\browser\webapp_custom_abc-p2\EBWebView");
         assert_eq!(profile_lock_token(&dir).as_deref(), Some("webapp_custom_abc-p2"));
         assert!(profile_lock_token(&PathBuf::from(r"C:\Users\haris\AppData\Local\Google\Chrome\User Data")).is_none());
         assert!(profile_lock_token(&PathBuf::from(r"C:\temp\EBWebView")).is_none());
+    }
+
+    #[test]
+    fn marketplace_sign_in_does_not_come_back_as_a_blank_window() {
+        let sentry = Url::parse("https://sentry.io/settings/account/api/auth-tokens/").unwrap();
+        let supabase = Url::parse("https://supabase.com/dashboard/project/_/settings/api").unwrap();
+        let chatgpt = Url::parse("https://chatgpt.com/").unwrap();
+        assert!(!page_stays_in_panel(&sentry));
+        assert!(!page_stays_in_panel(&supabase));
+        assert!(!page_stays_in_panel(&Url::parse("https://mcp.sentry.dev/mcp").unwrap()));
+        assert!(page_stays_in_panel(&chatgpt));
+        assert!(page_stays_in_panel(&Url::parse("https://www.perplexity.ai/").unwrap()));
+        assert!(!shares_sign_in_profile("harness_mcp-sentry"));
+        assert!(!shares_sign_in_profile("harness_mcp-supabase"));
+        assert!(!shares_sign_in_profile("ronic_webapp_sentry"));
+        assert!(!shares_sign_in_profile(""));
+        assert!(shares_sign_in_profile("webapp_chatgpt"));
     }
 }

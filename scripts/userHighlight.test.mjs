@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { faceHue, lightUserHighlight } from "../src/ui/userHighlight.ts";
+import fs from "node:fs";
 
-test("a profile color becomes a light wash of itself", () => {
-  assert.deepEqual(lightUserHighlight("#dc2626", "spidy"), { bg: "#fae1e1", border: "#f4baba" });
-  assert.deepEqual(lightUserHighlight("#16a34a", "spidy"), { bg: "#def2e6", border: "#b4e2c5" });
-  assert.deepEqual(lightUserHighlight("#2563eb", "spidy"), { bg: "#e0e9fc", border: "#b9cdf9" });
-  assert.deepEqual(lightUserHighlight("#000000", "spidy"), { bg: "#dbdbdb", border: "#adadad" });
-});
-
-test("no saved color follows the face hue for that bot", () => {
-  assert.equal(faceHue("a"), 97);
-  assert.deepEqual(lightUserHighlight("", "a"), { bg: "hsl(97 75% 90%)", border: "hsl(97 48% 78%)" });
-  assert.notEqual(lightUserHighlight("", "a").bg, lightUserHighlight("", "spidy").bg);
+test("user query highlight stays cool gray for every bot", () => {
+  const css = fs.readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const light = css.slice(css.indexOf(":root {"), css.indexOf(':root[data-theme="dark"]'));
+  const dark = css.slice(css.indexOf(':root[data-theme="dark"]'), css.indexOf(':root[data-theme="contrast"]'));
+  for (const block of [light, dark]) {
+    assert.match(block, /--user-bg:\s*#CBCBCB/);
+    assert.match(block, /--user-border:\s*#B0B0B0/);
+    assert.match(block, /--user-ink:\s*#111111/);
+  }
+  const chat = fs.readFileSync(new URL("../src/screens/chat.tsx", import.meta.url), "utf8");
+  assert.equal(chat.includes("lightUserHighlight"), false);
+  assert.equal(chat.includes("userHighlight"), false);
 });

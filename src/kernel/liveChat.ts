@@ -200,17 +200,21 @@ export const DOWNLOADS: WebApp[] = [
 const secrets = new Map<string, string>();
 
 const TOOLS = [
-  { type: "function", function: { name: "list_memory", description: "List workspace memories as short structured markdown cards.", parameters: { type: "object", properties: {} } } },
-  { type: "function", function: { name: "search_memory", description: "Search memory titles and body text. Each hit is a short structured markdown card.", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } } },
+  { type: "function", function: { name: "list_memory", description: "List workspace and bot memories as short structured markdown cards.", parameters: { type: "object", properties: {} } } },
+  { type: "function", function: { name: "search_memory", description: "Hybrid keyword + semantic search over active memory titles, body text, and graph links.", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } } },
+  { type: "function", function: { name: "read_memory", description: "Read the full unclipped text and 1-hop graph links of one memory by id or title.", parameters: { type: "object", properties: { id: { type: "string" }, title: { type: "string" } } } } },
   { type: "function", function: { name: "save_memory", description: "Save or update a memory on the Memory screen. The same title, or an id from list_memory, updates that note and keeps its vault, file, scope, and graph links. The save rewrites a structured markdown sheet. Edit with this tool, not by rewriting the file.", parameters: { type: "object", properties: { title: { type: "string" }, content: { type: "string" }, id: { type: "string" } }, required: ["title", "content"] } } },
+  { type: "function", function: { name: "forget_memory", description: "Invalidate and remove an outdated or incorrect memory by id or title from active recall.", parameters: { type: "object", properties: { id: { type: "string" }, title: { type: "string" } } } } },
   { type: "function", function: { name: "curate_memory", description: "Add, replace, or remove one short always-on fact. target is user (1375 chars), memory (2200 chars), or bot (this bot, 1800 chars). action is add, replace, or remove. replace and remove need oldText. A write over the cap is refused.", parameters: { type: "object", properties: { target: { type: "string" }, action: { type: "string" }, content: { type: "string" }, oldText: { type: "string" } }, required: ["target", "action"] } } },
   { type: "function", function: { name: "update_memory_graph", description: "Add, change, or remove one graph link on an existing memory without rewriting the note. relation defaults to RELATES. remove=true deletes that link.", parameters: { type: "object", properties: { title: { type: "string" }, id: { type: "string" }, target: { type: "string" }, relation: { type: "string" }, remove: { type: "boolean" } }, required: ["target"] } } },
+  { type: "function", function: { name: "read_memory_graph", description: "Inspect outgoing and incoming knowledge-graph links and excerpts for an entity or memory title.", parameters: { type: "object", properties: { entity: { type: "string" } }, required: ["entity"] } } },
   { type: "function", function: { name: "list_skills", description: "List the skill index for this profile.", parameters: { type: "object", properties: {} } } },
   { type: "function", function: { name: "load_skill", description: "Load one SKILL.md playbook for this turn.", parameters: { type: "object", properties: { slug: { type: "string" } }, required: ["slug"] } } },
   { type: "function", function: { name: "load_skill_file", description: "Load one supporting reference or script as text.", parameters: { type: "object", properties: { slug: { type: "string" }, path: { type: "string" } }, required: ["slug", "path"] } } },
   { type: "function", function: { name: "skill_manage", description: "Propose a SKILL.md. A person approves the write.", parameters: { type: "object", properties: { slug: { type: "string" }, description: { type: "string" }, body: { type: "string" } }, required: ["slug", "body"] } } },
   { type: "function", function: { name: "list_providers", description: "List providers and their status.", parameters: { type: "object", properties: {} } } },
   { type: "function", function: { name: "list_threads", description: "List chat tasks.", parameters: { type: "object", properties: {} } } },
+  { type: "function", function: { name: "send_message", description: "Post a concise progress update (mode='update') while working on a multi-step or background task, or send your final answer (mode='final').", parameters: { type: "object", properties: { text: { type: "string" }, mode: { type: "string", enum: ["update", "final"] } }, required: ["text"] } } },
 ];
 
 export function rememberSecret(providerId: string, secret: string) {
@@ -221,6 +225,16 @@ export function rememberSecret(providerId: string, secret: string) {
     sessionStorage.setItem(`ronic.secret.${providerId}`, value);
   } catch {
     /* private mode can reject storage; the in-memory copy still serves this page */
+  }
+}
+
+export function forgetSecret(providerId: string) {
+  if (!providerId) return;
+  secrets.delete(providerId);
+  try {
+    sessionStorage.removeItem(`ronic.secret.${providerId}`);
+  } catch {
+    /* private mode can reject storage; the in-memory copy is already gone */
   }
 }
 
@@ -255,7 +269,38 @@ export function ollamaModel(name: string): ChatModel {
 export function routeFor(providerId: string) {
   const found = PROVIDER_ROUTES.find((item) => item.providerId === providerId);
   if (found) return { kind: found.kind, previewBase: found.previewBase, group: found.group, name: found.name };
-  return { kind: "openai" as const, previewBase: "/proxy/openai/v1", group: "Custom", name: "Custom" };
+  return { kind: "openai" as const, previewBase: "", group: "Custom", name: "Custom" };
+}
+
+export function isLocalEndpoint(endpoint: string) {
+  const raw = endpoint.trim();
+  if (!raw) return false;
+  const withScheme = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
+  try {
+    const host = new URL(withScheme).hostname.replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0" || host === "::1";
+  } catch {
+    return raw.startsWith("localhost") || raw.startsWith("127.0.0.1");
+  }
+}
+
+export function customProviderLink(provider: { id: string; name: string; endpoint: string; hasSecret: boolean }): ChatProviderLink {
+  const local = isLocalEndpoint(provider.endpoint);
+  const name = provider.name.trim() || "Custom";
+  return {
+    id: provider.id,
+    name,
+    group: name,
+    siteId: "",
+    detail: local
+      ? "Local OpenAI-compatible server. A key is optional. Add the model id if the server lists none."
+      : "Custom OpenAI-compatible API. Paste the key and base URL. This chat sends to that endpoint.",
+    siteOnly: false,
+    local,
+    ready: local || provider.hasSecret,
+    connect: local ? "local" : "key",
+    keyUrl: "",
+  };
 }
 
 export function probeModel(providerId: string, label: string): ChatModel | null {
@@ -345,6 +390,7 @@ async function once(model: ChatModel, messages: ChatMessage[], effort: Effort, w
   if (model.kind === "anthropic") return anthropic(model, key, messages, effort, withTools);
   if (model.kind === "gemini") return gemini(model, key, messages, effort, withTools);
   if (model.kind === "bedrock") return bedrock(model, key, messages, effort);
+  if (!model.previewBase) throw new Error(`${model.label} uses its own endpoint. Send from the desktop app so the key stays on this computer.`);
   return openai(model, key, messages, effort, withTools);
 }
 
@@ -462,7 +508,7 @@ function geminiToolCalls(parts: unknown): ToolCall[] {
   });
 }
 
-function toGemini(messages: ChatMessage[]) {
+export function toGemini(messages: ChatMessage[]) {
   const system = messages.filter((item) => item.role === "system").map((item) => item.content).join("\n\n");
   const contents: { role: string; parts: unknown[] }[] = [];
   for (const message of messages) {
@@ -498,7 +544,9 @@ function toGemini(messages: ChatMessage[]) {
     if (last && last.role === item.role) last.parts.push(...item.parts);
     else merged.push({ role: item.role, parts: [...item.parts] });
   }
-  if (merged.length && merged[0].role !== "user") merged.unshift({ role: "user", parts: [{ text: "." }] });
+  if (merged.length && merged[0].role !== "user") {
+    merged.unshift({ role: "user", parts: [{ text: "Earlier conversation context is provided in the system instructions. Continue from the conversation below:" }] });
+  }
   return { system, contents: merged };
 }
 
@@ -561,7 +609,7 @@ function wireMessage(message: ChatMessage) {
   return { role: message.role, content: message.content };
 }
 
-function toAnthropic(messages: ChatMessage[]) {
+export function toAnthropic(messages: ChatMessage[]) {
   const system = messages.filter((item) => item.role === "system").map((item) => item.content).join("\n\n");
   const out: { role: string; content: unknown }[] = [];
   for (const message of messages) {
@@ -584,7 +632,16 @@ function toAnthropic(messages: ChatMessage[]) {
       out.push({ role: "assistant", content });
       continue;
     }
-    out.push({ role: message.role === "assistant" ? "assistant" : "user", content: message.content });
+    const role = message.role === "assistant" ? "assistant" : "user";
+    const last = out[out.length - 1];
+    if (last && last.role === role && typeof last.content === "string") {
+      last.content = `${last.content}\n\n${message.content}`;
+      continue;
+    }
+    out.push({ role, content: message.content });
+  }
+  if (!out.length || out[0].role !== "user") {
+    out.unshift({ role: "user", content: "Earlier conversation context is provided in the system instructions. Continue from the conversation below:" });
   }
   return { system, messages: out };
 }

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -293,6 +294,8 @@ pub struct DesktopBit {
     pub kind: String,
     pub label: String,
     pub target: String,
+    #[serde(default)]
+    pub icon: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,6 +392,8 @@ pub struct WfNode {
     pub status: String,
     pub latency_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_model_provider: Option<CustomModelProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_ids: Option<Vec<String>>,
@@ -416,6 +421,10 @@ pub struct Workflow {
     pub updated_at: i64,
     pub schedule_enabled: bool,
     pub last_fired_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hook_secret: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hook_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -483,9 +492,10 @@ pub struct Position {
     pub open: bool,
 }
 
-/// One routed quant order from the two-layer pipeline (LLM signal → Rust
-/// WebSocket router). Status: FILLED / SIMULATED (signed), WORKING (held for
-/// human approval), REJECTED (policy or circuit breaker).
+/// One quant signal recorded on the policy ledger. `FILLED` and `SIMULATED`
+/// mean the ledger accepted the spend. `WORKING` is held for approval.
+/// `REJECTED` is a policy or circuit-breaker refusal. None of these is an
+/// exchange fill.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuantOrder {
@@ -801,6 +811,9 @@ pub struct Snapshot {
     pub bot_groups: Vec<BotGroup>,
     #[serde(default)]
     pub chief_bot_id: String,
+    /// None until the team canvas is saved. An empty map means every line was cleared.
+    #[serde(default)]
+    pub team_reports: Option<HashMap<String, String>>,
     #[serde(default)]
     pub delegation_contracts: Vec<DelegationContract>,
     #[serde(default)]

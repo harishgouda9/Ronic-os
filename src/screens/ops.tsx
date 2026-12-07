@@ -56,6 +56,7 @@ import {
   signInWithBrowser,
   signOut,
   signUp,
+  resendConfirmationEmail,
   subscribeCloud,
   updatePassword,
   type RonicUserProfile,
@@ -171,10 +172,11 @@ ${m.contentMarkdown}
 }
 
 type TunnelInfo = {
-  installed: boolean;
+  binaryPresent: boolean;
   running: boolean;
+  edgeOk: boolean;
   publicUrl: string;
-  token: string;
+  publicMcpUrl: string;
   note: string;
 };
 
@@ -240,10 +242,11 @@ export function ProfileScreen() {
 
   // Cloud Tunnel state
   const [tunnel, setTunnel] = useState<TunnelInfo>({
-    installed: false,
+    binaryPresent: false,
     running: false,
+    edgeOk: false,
     publicUrl: "",
-    token: "",
+    publicMcpUrl: "",
     note: "",
   });
   const [tunnelBusy, setTunnelBusy] = useState(false);
@@ -643,7 +646,7 @@ export function ProfileScreen() {
             return;
           }
           if (result.status === "confirm_email") {
-            setAuthSuccess("Account created. Open the confirmation link in that email. It comes back into Ronic OS.");
+            setAuthSuccess("Check your inbox for confirmation: We sent a verification link to your email. Click it to activate your account and return to Ronic OS.");
             setAuthPassword("");
             return;
           }
@@ -1886,17 +1889,17 @@ export function ProfileScreen() {
                 {tunnel.running ? (
                   <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200/80 space-y-3">
                     <div>
-                      <div className="text-[11px] font-semibold text-slate-500 mb-1">Public Tunnel Endpoint</div>
+                      <div className="text-[11px] font-semibold text-slate-500 mb-1">MCP Connector URL</div>
                       <div className="flex items-center gap-2">
                         <input
                           type="text"
                           readOnly
-                          value={tunnel.publicUrl}
+                          value={tunnel.publicMcpUrl || tunnel.publicUrl}
                           className="flex-1 px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-800"
                         />
                         <button
                           type="button"
-                          onClick={() => copyToClipboard(tunnel.publicUrl, "tunnelUrl")}
+                          onClick={() => copyToClipboard(tunnel.publicMcpUrl || tunnel.publicUrl, "tunnelUrl")}
                           className="px-3 py-1.5 text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-white border border-zinc-700/50 rounded-lg flex items-center gap-1.5 cursor-pointer active:scale-95"
                         >
                           {copiedKey === "tunnelUrl" ? <Check size={13} /> : <Copy size={13} />}
@@ -1905,27 +1908,11 @@ export function ProfileScreen() {
                       </div>
                     </div>
 
-                    {tunnel.token && (
-                      <div>
-                        <div className="text-[11px] font-semibold text-slate-500 mb-1">Bridge Security Token</div>
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="password"
-                            readOnly
-                            value={tunnel.token}
-                            className="flex-1 px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-800"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => copyToClipboard(tunnel.token, "tunnelToken")}
-                            className="px-3 py-1.5 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer active:scale-95"
-                          >
-                            {copiedKey === "tunnelToken" ? <Check size={13} /> : <Copy size={13} />}
-                            <span>Copy Token</span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
+                    {!tunnel.edgeOk ? (
+                      <p className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                        The stable www.ronicos.com door is not answering for this computer, so this is the tunnel's direct address. It works in ChatGPT and Claude but changes when the tunnel restarts.
+                      </p>
+                    ) : null}
 
                     <div className="flex items-center justify-between pt-1">
                       <span className="text-[11px] text-slate-500">{tunnel.note || "Tunnel traffic encrypted end-to-end"}</span>
@@ -1945,7 +1932,7 @@ export function ProfileScreen() {
                       Starting the relay generates a temporary public domain so web apps, remote coworkers, and webhooks can safely interface with this host.
                     </p>
                     <div className="flex items-center gap-2 shrink-0">
-                      {!tunnel.installed && (
+                      {!tunnel.binaryPresent && (
                         <button
                           type="button"
                           disabled={tunnelBusy}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-shop-decide"
+description = "Enables the shop_decide command without any pre-configured scope."
+commands.allow = ["shop_decide"]
+
+[[permission]]
+identifier = "deny-shop-decide"
+description = "Denies the shop_decide command without any pre-configured scope."
+commands.deny = ["shop_decide"]

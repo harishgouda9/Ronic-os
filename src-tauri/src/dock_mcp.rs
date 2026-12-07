@@ -205,14 +205,14 @@ fn connect_desktop(id: &str) -> Result<Value, String> {
     }))
 }
 
-struct Connector {
+pub(crate) struct Connector {
     dock_id: &'static str,
-    title: &'static str,
-    url: &'static str,
-    note: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) url: &'static str,
+    pub(crate) note: &'static str,
 }
 
-fn web_connector(id: &str) -> Result<Connector, String> {
+pub(crate) fn web_connector(id: &str) -> Result<Connector, String> {
     let key = web_key(id);
     match key {
         "chatgpt" => Ok(Connector {
@@ -230,10 +230,15 @@ fn web_connector(id: &str) -> Result<Connector, String> {
         "grok" => Ok(Connector {
             dock_id: "grok",
             title: "Grok",
-            url: "https://grok.com/settings",
-            note: "A site login is not an MCP connection. If custom MCP apps are on this account, paste the public MCP URL on this settings page.",
+            url: "https://grok.com/connectors",
+            note: "In Grok, open Connect Apps and select Add a custom connector. Paste the public MCP URL and approve the matching request in Ronic OS.",
         }),
-        "gemini" => Err("Gemini web has no custom MCP connector for consumer accounts. Use the Gemini CLI, or point any MCP client at the tunnel URL. Code Mode can still open and read the Gemini page with ronic.apps.web.".into()),
+        "gemini" => Ok(Connector {
+            dock_id: "gemini",
+            title: "Gemini",
+            url: "https://gemini.google.com/extensions",
+            note: "In Gemini, open Settings → Connected Apps → Add a custom app. Paste the public MCP URL and approve the matching request in Ronic OS.",
+        }),
         _ if id.trim().is_empty() => Err("Name the Dock web app to connect.".into()),
         _ => Err(format!("{id} does not speak MCP. Open it in the Dock for a normal site session. Code Mode can read it with ronic.apps.web after it is open.")),
     }
@@ -253,7 +258,8 @@ fn desktop_key(id: &str) -> &'static str {
     match norm(id).as_str() {
         "cursor" | "cursor-ide" => "cursor",
         "vscode" | "vs-code" | "vscode-ide" | "code" => "vscode",
-        "claude-code" | "claude-cli" | "claudecode" | "claude-desktop" => "claude-code",
+        "claude-code" | "claude-cli" | "claudecode" => "claude-code",
+        "claude-desktop" => "claude-desktop",
         "gemini-cli" | "agy" | "agy-cli" => "gemini-cli",
         "ollama" => "ollama",
         "obsidian" => "obsidian",
@@ -272,7 +278,7 @@ fn click_web(app: Option<&AppHandle>, id: &str, args: &Value) -> Result<Value, S
         let fresh = computer_subsystem::agent_drive_workspace_webapp(app, DOCK_BOT, opt_id(id), "click", Some(node.id), None, None).map_err(|error| error.0)?;
         return Ok(hit_value(&fresh));
     }
-    let control = arg_i64(args, &["id", "node"]).filter(|value| (1..=240).contains(value));
+    let control = arg_i64(args, &["id", "node"]).filter(|value| computer_subsystem::BROWSER_CONTROL_IDS.contains(value));
     let Some(control) = control else {
         return Err("Pick a control id from a read, or pass match text.".into());
     };
@@ -282,7 +288,7 @@ fn click_web(app: Option<&AppHandle>, id: &str, args: &Value) -> Result<Value, S
 
 fn type_web(app: Option<&AppHandle>, id: &str, args: &Value) -> Result<Value, String> {
     let app = need_app(app)?;
-    let control = arg_i64(args, &["id", "node"]).filter(|value| (1..=240).contains(value));
+    let control = arg_i64(args, &["id", "node"]).filter(|value| computer_subsystem::BROWSER_CONTROL_IDS.contains(value));
     let Some(control) = control else {
         return Err("Pick an input id from a read.".into());
     };
@@ -302,11 +308,16 @@ fn hit_value(hit: &MiniWindowHit) -> Value {
             "label": clip(&node.label, 160),
         })
     }).collect();
+    let mut text = clip(hit.text.trim(), 4000).to_string();
+    if let Some(more) = computer_subsystem::read_more_note(hit.text_next, hit.text_len, hit.control_next, hit.control_count) {
+        text.push('\n');
+        text.push_str(&more);
+    }
     json!({
         "ok": true,
         "url": hit.url,
         "title": hit.title,
-        "text": clip(hit.text.trim(), 4000),
+        "text": text,
         "note": hit.note,
         "nodes": nodes,
     })
@@ -376,8 +387,7 @@ fn code_mode_line() -> String {
 }
 
 fn tunnel_line() -> String {
-    let token = std::fs::read_to_string(product_home().join("bridge-token")).unwrap_or_default();
-    let status = crate::tunnel::status(token.trim());
+    let status = crate::tunnel::status();
     if status.public_mcp_url.trim().is_empty() {
         "The public tunnel is not running, so this site cannot fetch MCP from the internet yet. Start the tunnel, then paste its MCP URL into the connector page.".into()
     } else {
@@ -450,7 +460,6 @@ pub async fn connect_dock_app(app: AppHandle, id: String, kind: String) -> Resul
     // Web harnesses fetch MCP from the public internet. Start the tunnel
     // before the connector page opens so the note can include its URL.
     let tunnel_error = if tool == "workspace_webapp" {
-        crate::mcp_oauth::arm_consent();
         match tauri::async_runtime::spawn_blocking(crate::tunnel::start).await {
             Ok(Ok(_)) => String::new(),
             Ok(Err(error)) => error,
@@ -499,10 +508,13 @@ mod tests {
     }
 
     #[test]
-    fn gemini_web_has_no_mcp_connector() {
-        let error = drive(None, None, "workspace_webapp", &json!({ "action": "connect", "app": "gemini" })).unwrap_err();
-        assert!(error.contains("Gemini"), "{error}");
-        assert!(!error.to_ascii_lowercase().contains("completed"), "{error}");
+    fn dock_and_mesh_use_the_provider_connector_pages() {
+        for id in ["gemini", "gemini_web"] {
+            assert_eq!(web_connector(id).unwrap().url, "https://gemini.google.com/extensions");
+        }
+        for id in ["grok", "grok_web"] {
+            assert_eq!(web_connector(id).unwrap().url, "https://grok.com/connectors");
+        }
     }
 
     #[test]

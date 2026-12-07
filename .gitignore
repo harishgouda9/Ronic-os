@@ -17,3 +17,6 @@ src-tauri/gen
 
 .env
 .env.local
+
+.vercel
+.env*

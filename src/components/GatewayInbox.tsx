@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { invokeRaw, isTauri } from "../api";
-import { inboundChiefAction } from "../kernel/chiefDelegation";
+import { inboundChiefAction, inboundPhoneControl } from "../kernel/chiefDelegation";
 import { runGatewayTurn } from "../kernel/gatewayTurn";
 import {
   allowOwner,
@@ -104,6 +104,24 @@ export function GatewayInbox() {
           if (stopped) return;
           const name = channelName(msg.channel_id);
           note(`[${name} ← ${msg.sender_display || msg.sender_id}] ${msg.text}`);
+          const trimmedEarly = msg.text.trim();
+          const phone = inboundPhoneControl(trimmedEarly);
+          if (phone) {
+            try {
+              const res = await runRef.current("handle_phone_control", {
+                channelId: msg.channel_id,
+                senderId: msg.sender_id,
+                senderDisplay: msg.sender_display,
+                chatId: msg.chat_id,
+                text: phone.text,
+              });
+              note(res?.toast || useRonic.getState().toast || "Phone control did not run.");
+            } catch (error) {
+              const reason = error instanceof Error ? error.message : String(error);
+              note(`[${name}] ${reason}`);
+            }
+            continue;
+          }
           const access = inboundAccess(msg.channel_id, owners.get(msg.channel_id) ?? "", msg.sender_id, msg.sender_display || "");
           if (access.ok && access.adoptedOwnerId) {
             owners.set(msg.channel_id, access.adoptedOwnerId);

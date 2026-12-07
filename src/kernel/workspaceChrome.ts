@@ -8,12 +8,16 @@ export type ModelMeta = { id: string; providerId: string; upstreamModel: string 
 
 export type ParsedSchedule =
   | { kind: "every"; ms: number; label: string }
-  | { kind: "daily"; minutes: number; label: string };
+  | { kind: "daily"; minutes: number; label: string }
+  | { kind: "dow"; minutes: number; days: number[]; label: string }
+  | { kind: "once"; ms: number; label: string };
 
 export const SCHEDULES = [
   { id: "15m", label: "Every 15 minutes", value: "every 15m" },
   { id: "1h", label: "Every hour", value: "every 1h" },
   { id: "daily", label: "Every day at 8:00 AM", value: "daily 08:00" },
+  { id: "weekdays", label: "Weekdays at 8:00 AM", value: "dow 08:00 1,2,3,4,5" },
+  { id: "once", label: "Once in 2 hours", value: "once 2h" },
 ] as const;
 
 function readMap(key: string): Record<string, number> {
@@ -32,6 +36,17 @@ function readMap(key: string): Record<string, number> {
 
 function writeMap(key: string, value: Record<string, number>) {
   localStorage.setItem(key, JSON.stringify(value));
+}
+
+/** Turn a duration in milliseconds into "38s" or "1m 4s". */
+export function formatLatency(ms: number) {
+  const n = Math.max(0, Math.round(Number(ms) || 0));
+  if (n < 1000) return "<1s";
+  const total = Math.round(n / 1000);
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
 }
 
 export function ago(ms: number, now = Date.now()) {
@@ -170,6 +185,26 @@ export function parseSchedule(raw: string): ParsedSchedule | null {
     if (suffix === "am" && hour === 12) hour = 0;
     return { kind: "daily", minutes: hour * 60 + minute, label: `Every day at ${clockLabel(hour, minute)}` };
   }
+  const dow = /^dow\s+(\d{1,2}):(\d{2})\s+([0-6](?:,[0-6])*)$/i.exec(text);
+  if (dow) {
+    const hour = Number(dow[1]);
+    const minute = Number(dow[2]);
+    const days = dow[3].split(",").map(Number);
+    if (hour > 23 || minute > 59 || days.some((day) => day > 6)) return null;
+    const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const weekdays = days.length === 5 && days.every((day, index) => day === index + 1);
+    const label = weekdays ? `Weekdays at ${clockLabel(hour, minute)}` : `${days.map((day) => names[day]).join(", ")} at ${clockLabel(hour, minute)}`;
+    return { kind: "dow", minutes: hour * 60 + minute, days, label };
+  }
+  const once = /^once\s+(\d+)\s*(m|h)$/i.exec(text);
+  if (once) {
+    const count = Number(once[1]);
+    if (!Number.isInteger(count) || count < 1 || count > 24 * 14) return null;
+    const hours = once[2].toLowerCase() === "h";
+    const ms = hours ? count * 3_600_000 : count * 60_000;
+    const label = hours ? `Once in ${count} hour${count === 1 ? "" : "s"}` : `Once in ${count} minute${count === 1 ? "" : "s"}`;
+    return { kind: "once", ms, label };
+  }
   return null;
 }
 
@@ -180,6 +215,26 @@ export function scheduleLabel(raw: string) {
 export function nextRun(schedule: ParsedSchedule, savedAt: number, lastFired: number, now: number) {
   if (schedule.kind === "every") {
     return Math.max(savedAt, lastFired) + schedule.ms;
+  }
+  if (schedule.kind === "once") {
+    // A shared last-fired time must not eat a one-shot that has not arrived.
+    const slot = savedAt + schedule.ms;
+    return lastFired >= slot ? Number.MAX_SAFE_INTEGER : slot;
+  }
+  if (schedule.kind === "dow") {
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    const armed = new Date(savedAt);
+    armed.setHours(0, 0, 0, 0);
+    let day = Math.max(start.getTime() - 8 * 86_400_000, armed.getTime());
+    const end = start.getTime() + 8 * 86_400_000;
+    for (; day <= end; day += 86_400_000) {
+      const slot = day + schedule.minutes * 60_000;
+      if (!schedule.days.includes(new Date(day + 12 * 3_600_000).getDay())) continue;
+      if (slot < savedAt || lastFired >= slot) continue;
+      return slot;
+    }
+    return end;
   }
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);

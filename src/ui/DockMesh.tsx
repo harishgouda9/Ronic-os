@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { invokeRaw, isTauri } from "../api";
 
+import { McpApprovals } from "./McpApprovals";
+
 type MeshLite = {
   codeModeOn: boolean;
   mcpEndpoint: string;
@@ -9,12 +11,13 @@ type MeshLite = {
 
 type TunnelLite = {
   running: boolean;
+  edgeOk?: boolean;
   publicMcpUrl: string;
   note: string;
 };
 
-const WEB_MCP = new Set(["chatgpt", "claude", "grok"]);
-const DESK_MCP = new Set(["cursor", "vscode", "claude-code"]);
+const WEB_MCP = new Set(["chatgpt", "claude", "gemini", "grok"]);
+const DESK_MCP = new Set(["cursor", "vscode", "claude-code", "claude-desktop", "gemini-cli"]);
 
 export function dockSpeaksMcp(kind: "web" | "desktop", id: string) {
   return kind === "web" ? WEB_MCP.has(id) : DESK_MCP.has(id);
@@ -71,7 +74,7 @@ export function DockMesh({ side }: { side: "web" | "desktop" }) {
         const tunnel = await invokeRaw<TunnelLite>("mesh_tunnel_start");
         setNote(
           tunnel.publicMcpUrl
-            ? `Web apps do not speak MCP on localhost. Paste this URL into ChatGPT, Claude, or Grok connector settings: ${tunnel.publicMcpUrl}`
+            ? `Paste this URL into the app’s MCP connector settings and approve the matching code here: ${tunnel.publicMcpUrl}`
             : tunnel.note || "The public tunnel did not start. Web apps cannot fetch MCP until it has a public URL.",
         );
       }
@@ -84,17 +87,18 @@ export function DockMesh({ side }: { side: "web" | "desktop" }) {
 
   const where = endpoint ? endpoint.replace("http://127.0.0.1", "localhost") : "";
   const hint = side === "web"
-    ? "MCP on ChatGPT, Claude, or Grok opens that site's connector. A login is not an MCP connection. Code Mode drives an open tile with ronic.apps.web."
+    ? "Open the MCP settings for ChatGPT, Claude, Gemini, or Grok. Paste the public MCP URL there, then approve the matching code here."
     : "Connect MCP writes Cursor, VS Code, and Claude Code. Obsidian and Ollama do not speak MCP. Code Mode drives these apps with ronic.apps.desktop.";
 
   return (
     <div className="dock-mesh">
       <div className="between">
-        <span className="muted" title={endpoint || "MCP bridge"}>{codeOn ? "Code Mode on" : "Code Mode off"}{where ? ` · ${where}` : ""}</span>
+        <span className="muted" title={endpoint || "MCP bridge"}>{codeOn ? "Code Mode on" : "Code Mode off"}{side === "desktop" && where ? ` · ${where}` : ""}</span>
         <button type="button" className="btn ghost small" disabled={!desktop || busy} onClick={() => void connectSide()}>
           {busy ? "Working…" : side === "desktop" ? "Connect MCP" : "MCP URL"}
         </button>
       </div>
+      {side === "web" && desktop && <McpApprovals onMessage={setNote} />}
       <p className="muted">{note || hint}</p>
     </div>
   );

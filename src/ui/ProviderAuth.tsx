@@ -13,15 +13,26 @@ export function ProviderState({ link }: { link: ChatProviderLink }) {
   return <Pill kind={state.kind}>{state.label}</Pill>;
 }
 
-export function ProviderAuth({ link, onSignIn, onOpenKeys, onContinueChatGpt, onSaveKey }: { link: ChatProviderLink; onSignIn: (siteId: string) => void; onOpenKeys: (url: string) => void; onContinueChatGpt: () => void; onSaveKey: (id: string, secret: string) => void }) {
+export function ProviderAuth({ link, onSignIn, onOpenKeys, onContinueChatGpt, onSaveKey }: { link: ChatProviderLink; onSignIn: (siteId: string) => void; onOpenKeys: (url: string) => void; onContinueChatGpt: () => void; onSaveKey: (id: string, secret: string) => Promise<void> | void }) {
   const [secret, setSecret] = useState("");
   const [sent, setSent] = useState(false);
-  function save() {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  async function save() {
     const value = secret.trim();
-    if (!link.id || !value) return;
-    onSaveKey(link.id, value);
-    setSecret("");
-    setSent(true);
+    if (!link.id || !value || saving) return;
+    setSaving(true);
+    setError("");
+    setSent(false);
+    try {
+      await onSaveKey(link.id, value);
+      setSecret("");
+      setSent(true);
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : "Couldn't save that key. Try again.");
+    } finally {
+      setSaving(false);
+    }
   }
   return (
     <div className="provider-auth">
@@ -36,7 +47,7 @@ export function ProviderAuth({ link, onSignIn, onOpenKeys, onContinueChatGpt, on
             value={secret}
             placeholder="Paste a key"
             autoComplete="off"
-            onChange={(event) => { setSecret(event.target.value); setSent(false); }}
+            onChange={(event) => { setSecret(event.target.value); setSent(false); setError(""); }}
             onKeyDown={(event) => {
               if (event.key === "Enter") {
                 event.preventDefault();
@@ -49,8 +60,9 @@ export function ProviderAuth({ link, onSignIn, onOpenKeys, onContinueChatGpt, on
       <div className="row-actions">
         {link.connect === "site" && link.siteId ? <button type="button" className="btn ghost small" onClick={() => onSignIn(link.siteId)}>Open the site</button> : null}
         {link.connect === "key" && link.keyUrl ? <button type="button" className="btn ghost small" onClick={() => onOpenKeys(link.keyUrl)}>Open API keys</button> : null}
-        {link.id && !link.local ? <button type="button" className="btn small" disabled={secret.trim().length === 0} onClick={save}>Save key</button> : null}
+        {link.id && !link.local ? <button type="button" className="btn small" disabled={saving || secret.trim().length === 0} onClick={() => void save()}>{saving ? "Saving…" : "Save key"}</button> : null}
       </div>
+      {error ? <p className="muted" role="alert">{error}</p> : null}
       {sent ? <p className="muted">Key saved. Its models load into this chat — open Select a model to use one.</p> : null}
     </div>
   );

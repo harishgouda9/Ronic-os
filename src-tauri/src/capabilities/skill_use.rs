@@ -162,6 +162,10 @@ fn owned_here(skill: &Skill, profile_id: &str) -> bool {
 }
 
 fn named(skill: &Skill, words: &[String]) -> bool {
+    // Saying "hyperframes" is not a subject. phrase_needed loads it once the video has one.
+    if video_skill(skill) {
+        return false;
+    }
     let leaf = skill.slug.rsplit(':').next().unwrap_or(skill.slug.as_str());
     for name in [skill.slug.as_str(), skill.title.as_str(), skill.slash_command.trim_start_matches('/'), leaf] {
         let name = name.trim().to_lowercase();
@@ -226,6 +230,11 @@ fn plugin_line(plugin: &PluginPackage) -> String {
 }
 
 fn phrase_needed(skill: &Skill, prompt: &str) -> bool {
+    // A named video tool with no topic must not load the render playbook.
+    // The turn asks for a topic first. Naming the tool is not a subject.
+    if video_skill(skill) {
+        return video_request(prompt) && video_has_subject(prompt);
+    }
     // shortcut: verbatim text, or two shared words of length 4 or more, upgrade when a real paraphrase should match
     let text = prompt.to_lowercase();
     let title = skill.title.trim().to_lowercase();
@@ -238,6 +247,32 @@ fn phrase_needed(skill: &Skill, prompt: &str) -> bool {
     }
     let prompt_words = words(prompt);
     (!title.is_empty() && word_overlap(&title, &prompt_words)) || (!description.is_empty() && word_overlap(&description, &prompt_words))
+}
+
+fn video_skill(skill: &Skill) -> bool {
+    skill.slug.rsplit(':').next().unwrap_or(skill.slug.as_str()).eq_ignore_ascii_case("hyperframes")
+}
+
+/// "make a video" / "generate an mp4" jobs that should load HyperFrames.
+pub fn video_request(prompt: &str) -> bool {
+    let words = words(prompt);
+    let media = words.iter().any(|word| matches!(word.as_str(), "video" | "videos" | "mp4" | "film" | "hyperframes" | "hyperframe"));
+    let act = words.iter().any(|word| matches!(word.as_str(), "make" | "generate" | "create" | "render" | "animate" | "produce" | "build"));
+    media && act
+}
+
+/// The request names what the video is about. "create a video using hyperframes" does not.
+pub fn video_has_subject(prompt: &str) -> bool {
+    const DROP: &[&str] = &[
+        "make", "generate", "create", "render", "animate", "produce", "build", "video", "videos", "mp4", "film", "films", "clip", "clips", "hyperframes", "hyperframe", "using", "with", "please", "about", "the", "and", "for", "from", "use", "used", "second", "seconds", "minute", "minutes", "draft", "short", "long", "can", "you", "your", "me", "my", "our", "a", "an", "to", "of", "in", "on", "it", "this", "that", "want", "need", "just", "new", "one", "some", "file", "files",
+    ];
+    words(prompt).iter().any(|word| {
+        if word.len() < 3 || DROP.contains(&word.as_str()) {
+            return false;
+        }
+        let bare = word.trim_end_matches('s');
+        !bare.is_empty() && !bare.chars().all(|ch| ch.is_ascii_digit())
+    })
 }
 
 fn word_overlap(hay: &str, prompt_words: &[String]) -> bool {
@@ -418,5 +453,41 @@ mod tests {
         needing.requires_tools = vec!["scan_ledger".into(), "scan_ledger".into(), "propose_diff".into()];
         let tools = required_tools("Ship the pull request for the branch", &[&needing], &[], "bot_a");
         assert_eq!(tools, vec!["scan_ledger".to_string(), "propose_diff".to_string()]);
+    }
+
+    #[test]
+    fn a_video_job_loads_the_hyperframes_playbook() {
+        let hf = skill(
+            "sk-hf",
+            "prebuilt-skills:hyperframes",
+            "plugin",
+            "",
+            "plug-prebuilt",
+            "hyperframes",
+            "Read first to generate, create, make, edit, animate or render any video with HyperFrames",
+            "RONIC-LINT-LOOP",
+        );
+        let core = skill(
+            "sk-core",
+            "prebuilt-skills:hyperframes-core",
+            "plugin",
+            "",
+            "plug-prebuilt",
+            "hyperframes-core",
+            "The HyperFrames composition contract",
+            "CORE-BODY",
+        );
+        let skills = [&hf, &core];
+        let hit = playbook("make a 10 second video about the launch", &skills, &[], "bot_a").unwrap();
+        assert!(hit.contains("RONIC-LINT-LOOP"), "{hit}");
+        assert!(!hit.contains("CORE-BODY"), "{hit}");
+        assert!(playbook("watch this youtube video", &skills, &[], "bot_a").is_none());
+        assert!(playbook("create a video using hyperframes", &skills, &[], "bot_a").is_none());
+        assert!(video_request("generate an mp4 of the demo"));
+        assert!(!video_request("the video is already playing"));
+        assert!(video_has_subject("make a 10 second video about the launch"));
+        assert!(video_has_subject("generate an mp4 of the demo"));
+        assert!(!video_has_subject("create a video using hyperframes"));
+        assert!(!video_has_subject("make a 10s video"));
     }
 }

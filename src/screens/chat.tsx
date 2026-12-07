@@ -1,16 +1,14 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 
-import { AlertCircle, Brain, Check, ChevronDown, ChevronLeft, ChevronUp, ClipboardCopy, Copy, Download, Eye, EyeOff, FileText, Folder, Globe, Image, Minimize2, Minus, Plus, RefreshCw, Reply, Sparkles, Square, Terminal as TerminalIcon, X } from "lucide-react";
+import { AlertCircle, Brain, Check, ChevronDown, ChevronLeft, ChevronUp, ClipboardCopy, Copy, Download, Eye, EyeOff, FileText, Folder, Globe, Image, Minimize2, Minus, Plus, RefreshCw, Reply, RotateCcw, Sparkles, Square, Terminal as TerminalIcon, X } from "lucide-react";
 
-import ReactMarkdown from "react-markdown";
+import { MarkdownBody } from "../ui/MediaMessage";
 
-import remarkGfm from "remark-gfm";
-
-import { isTauri, pickPaths, saveExportedFile } from "../api";
+import { invokeRaw, isTauri, pickPaths, saveExportedFile } from "../api";
 
 import { clipName, customAsWebApp, newCustomId, readCustomApps, readHiddenApps, validWebUrl, writeCustomApps, writeHiddenApps, type CustomApp } from "../kernel/customApps";
 
-import { chatProviderLinks, DOWNLOADS, hasStoredSecret, WEB_APPS, type ChatModel, type WebApp } from "../kernel/liveChat";
+import { chatProviderLinks, customProviderLink, DOWNLOADS, hasStoredSecret, isLocalEndpoint, PROVIDER_ROUTES, WEB_APPS, type ChatModel, type WebApp } from "../kernel/liveChat";
 
 import { addCustom, assignBotModel, catalog, effortFor, EFFORT_OPTIONS, hideModel, keepBotModel, loadConnectedModels, modelClaimedBy, modelForBot, readBotModels, saveEdit, setEffort, starIds, toggleStar } from "../kernel/modelPrefs";
 
@@ -36,21 +34,22 @@ import { ModelMenu } from "../ui/ModelMenu";
 
 import { BotFace, botName, botPresence, BotModelPick, ComputerDock, CoworkerSidebar, GatewayCard, HandoffLine, MODES, modeLabel, ProfileSlide } from "../ui/BotCoworkers";
 import { McpConnectCard } from "../ui/McpConnectCard";
-import { lightUserHighlight } from "../ui/userHighlight";
+
 
 import { Harness2PipelineCard, SuperchargeControl } from "../components/Harness2Studio";
 
 import { ChoiceSelect } from "../ui/ChoiceSelect";
 
-import { markSeen, oneLine, readTabs, rememberModel, safePageUrl, writeTabs } from "../kernel/workspaceChrome";
+import { formatLatency, markSeen, oneLine, readTabs, rememberModel, safePageUrl, writeTabs } from "../kernel/workspaceChrome";
 
 import { LiveBrowser } from "../ui/LiveBrowser";
+import { ShopCard } from "../ui/ShopCard";
 
 import { MicButton } from "../ui/MicButton";
 
 import { ScheduledJobs } from "../ui/ScheduledJobs";
 
-import { PluginSide } from "../ui/PluginSide";
+import { PluginRailMark, PluginSide } from "../ui/PluginSide";
 
 import { sidePlugins } from "../kernel/pluginScreen";
 
@@ -178,6 +177,7 @@ function chunkTurnSteps(steps: Step[]): TurnChunk[] {
 
     const isProcess =
       step.actionType !== "mcp_connect" &&
+      step.actionType !== "shop_pick" &&
       (step.actionType === "harness2_pipeline" ||
         step.actionType === "thinking" ||
         step.role === "tool" ||
@@ -303,79 +303,63 @@ function errorText(error: unknown) {
 
 
 export function ApprovalModeControl() {
-
-  const mode = useRonic((s) => s.approvalMode);
-
-  const setMode = useRonic((s) => s.setApprovalMode);
-
   const snap = useRonic((s) => s.snap);
-
+  const storeMode = useRonic((s) => s.approvalMode);
+  const setMode = useRonic((s) => s.setApprovalMode);
   const run = useRonic((s) => s.run);
+  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState<"auto" | "ask" | "manual" | "outcome" | null>(null);
+  const profile = snap?.profiles.find((p) => p.id === snap.activeProfileId);
+  const mode = pending || profile?.approvalMode || storeMode || "ask";
 
+  useEffect(() => {
+    setPending(null);
+    if (profile?.approvalMode) setMode(profile.approvalMode);
+  }, [profile?.id, profile?.approvalMode, setMode]);
 
-
-  const handleSelect = async (nextMode: "auto" | "ask" | "manual") => {
-
+  const handleSelect = async (nextMode: "auto" | "ask" | "manual" | "outcome") => {
+    if (saving || nextMode === mode) return;
+    setPending(nextMode);
     setMode(nextMode);
-
-    const profile = snap?.profiles.find((p) => p.id === snap.activeProfileId);
-
-    if (profile && profile.approvalMode !== nextMode) {
-
-      await run("save_profile", {
-
-        profile: {
-
-          ...profile,
-
-          approvalMode: nextMode,
-
-          requireApprovalExternal: nextMode !== "auto",
-
-          requireApprovalWallet: nextMode !== "auto",
-
-        },
-
-      });
-
+    if (!profile) {
+      setPending(null);
+      return;
     }
-
+    setSaving(true);
+    try {
+      await run("save_profile", {
+        profile: {
+          ...profile,
+          approvalMode: nextMode,
+          requireApprovalExternal: nextMode !== "auto",
+          requireApprovalWallet: nextMode !== "auto",
+        },
+      });
+    } finally {
+      setSaving(false);
+      setPending(null);
+    }
   };
 
-
-
   return (
-
     <ChoiceSelect
-
       compact
-
       menu="up"
-
+      label="Approve"
       ariaLabel="Approval mode"
-
       title="How much this bot does before it checks with you"
-
       value={mode}
-
       tone={mode}
-
+      disabled={saving}
       options={[
-
         { value: "auto", label: "Auto", hint: "Researches, plans, and builds. Pauses only for critical steps or credentials." },
-
         { value: "ask", label: "Ask", hint: "Checks with you before external actions and wallet spend." },
-
         { value: "manual", label: "Manual", hint: "Holds every step for you to confirm." },
-
+        { value: "outcome", label: "Outcome", hint: "One yes covers the named job. Payments and new accounts still pause." },
       ]}
-
-      onChange={(next) => void handleSelect(next as "auto" | "ask" | "manual")}
-
+      onChange={(next) => void handleSelect(next as "auto" | "ask" | "manual" | "outcome")}
     />
-
   );
-
 }
 
 
@@ -446,7 +430,7 @@ export function Chat() {
 
   const [screenDockTab, setScreenDockTab] = useState<"computer" | "browser">("computer");
 
-  const accessBotIdRef = useRef("");
+  const [computerOn, setComputerOn] = useState<Record<string, boolean>>({});
 
   const [plusOpen, setPlusOpen] = useState(false);
 
@@ -476,15 +460,18 @@ export function Chat() {
 
   useEffect(() => {
     if (!isTauri()) return;
-    const onComputer = (event: { detail?: { botId?: string; action?: string } }) => {
-      const detail = event.detail;
-      if (detail?.action !== "reveal" || detail.botId !== accessBotIdRef.current) return;
-      setScreenDockTab("computer");
-      previewPane.restore();
-      setScreenMode("preview");
-    };
     let unlisten: (() => void) | undefined;
-    void import("@tauri-apps/api/event").then(({ listen }) => listen("ronic://mini-computer", onComputer as any)).then((stop) => { unlisten = stop; }).catch(() => {});
+    void import("@tauri-apps/api/event").then(({ listen }) => listen<{
+      action?: string;
+      botId?: string;
+      shell?: { tabs?: { url?: string }[] };
+    }>("ronic://mini-computer", (event) => {
+      const payload = event.payload;
+      const botId = payload?.botId;
+      if (!botId || !payload.shell) return;
+      const on = Boolean(payload.shell.tabs?.some((tab) => /^https?:\/\//i.test(tab.url || "")));
+      setComputerOn((current) => current[botId] === on ? current : { ...current, [botId]: on });
+    })).then((stop) => { unlisten = stop; }).catch(() => {});
     return () => unlisten?.();
   }, []);
 
@@ -527,6 +514,7 @@ export function Chat() {
   const [openTabs, setOpenTabs] = useState<string[]>(readTabs);
 
   const [browserOpen, setBrowserOpen] = useState(false);
+  const [pageOpen, setPageOpen] = useState({ url: "", n: 0 });
 
   const [jobsOpen, setJobsOpen] = useState(false);
 
@@ -552,6 +540,38 @@ export function Chat() {
   const [showScrollBottom, setShowScrollBottom] = useState(false);
 
   const isScrolledUpRef = useRef(false);
+  const restorePage = useRef(pagePane.restore);
+  restorePage.current = pagePane.restore;
+  const restorePreview = useRef(previewPane.restore);
+  restorePreview.current = previewPane.restore;
+
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const url = safePageUrl((event as CustomEvent<{ url?: string }>).detail?.url ?? "");
+      if (!url) return;
+      restorePage.current();
+      setBrowserOpen(true);
+      setPageOpen((prev) => ({ url, n: prev.n + 1 }));
+    };
+    window.addEventListener("ronic-open-page", onOpen);
+    return () => window.removeEventListener("ronic-open-page", onOpen);
+  }, []);
+
+  useEffect(() => {
+    const onMiniOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ botId?: string }>).detail;
+      if (detail?.botId) setInspectedId(detail.botId);
+      setScreenDockTab("computer");
+      restorePreview.current();
+      setScreenMode((mode) => (mode === "closed" ? "preview" : mode));
+    };
+    window.addEventListener("ronic-mini-computer-open", onMiniOpen);
+    return () => window.removeEventListener("ronic-mini-computer-open", onMiniOpen);
+  }, []);
+
+  useEffect(() => {
+    setInspectedId("");
+  }, [snap.activeProfileId, snap.activeThreadId]);
 
 
 
@@ -719,6 +739,10 @@ export function Chat() {
 
   const sending = useRef(false);
 
+  const stopAsked = useRef(false);
+
+  const holdQueue = useRef(false);
+
   const seenGen = useRef(generation);
 
   if (seenGen.current !== generation) {
@@ -741,13 +765,13 @@ export function Chat() {
 
   const activeGroup = thread?.targetType === "bot_group" ? snap.botGroups.find((item) => item.id === thread.groupId) : undefined;
 
-  const inspected = snap.profiles.find((item) => item.id === inspectedId) ?? profile;
+  const groupLead = activeGroup ? snap.profiles.find((item) => item.id === (activeGroup.leadBotId || activeGroup.memberBotIds[0])) : undefined;
 
-  const accessBot = inspected && (!activeGroup || activeGroup.memberBotIds.includes(inspected.id)) ? inspected : profile;
+  const inspected = snap.profiles.find((item) => item.id === inspectedId) ?? groupLead ?? profile;
 
-  accessBotIdRef.current = accessBot?.id ?? "";
-
-  const userTint = accessBot ? lightUserHighlight(accessBot.avatarColor, accessBot.id) : null;
+  const accessBot = activeGroup
+    ? (inspected && activeGroup.memberBotIds.includes(inspected.id) ? inspected : (groupLead ?? profile))
+    : profile;
 
   const tasks = snap.threads.filter((item) => activeGroup ? item.groupId === activeGroup.id : item.targetType !== "bot_group" && item.botProfileId === (profile?.id ?? ""));
 
@@ -786,22 +810,34 @@ export function Chat() {
 
 
   const isWorking = Boolean(
-
     sending.current ||
-
     pending === "send_message" ||
-
     pending === "run_routine" ||
-
     pending === "resolve_gateway" ||
-
     deskBusy !== null ||
-
     busy ||
-
-    Boolean(snap.turnActivity && snap.turnActivity.trim().length > 0)
-
+    Boolean(snap.turnActivity && snap.turnActivity.trim().length > 0),
   );
+
+  const backgroundStatus = useMemo(() => {
+    const activeBots = snap.profiles.filter(
+      (p) => p.runStatus === "running" || p.statusLine.startsWith("Working · "),
+    );
+    const activeWfs = (snap.workflowRuns ?? []).filter((w) => w.status === "running");
+    if (activeBots.length > 0) {
+      const first = activeBots[0];
+      const name = first.displayName || first.handle;
+      const extra = activeBots.length > 1 ? ` (+${activeBots.length - 1})` : "";
+      const detail = first.statusLine.replace(/^Working · /, "").trim();
+      return `${name}${extra}: ${detail || "working"}`;
+    }
+    if (activeWfs.length > 0) {
+      return `Workflow running (${activeWfs.length})`;
+    }
+    return "";
+  }, [snap.profiles, snap.workflowRuns]);
+
+  const turnLive = pending === "send_message" || pending === "run_routine" || Boolean(snap.turnActivity && snap.turnActivity.trim().length > 0);
 
 
 
@@ -832,6 +868,17 @@ export function Chat() {
 
     setPrompt((prev) => (prev.trim() ? `${quote}${prev}` : quote));
 
+    setTimeout(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(textareaRef.current.value.length, textareaRef.current.value.length);
+      }
+    }, 40);
+  }, []);
+
+  const handleRestore = useCallback((content: string) => {
+    const text = cleanUserMessage(content).trim() || content.trim();
+    setPrompt(text);
     setTimeout(() => {
       if (textareaRef.current) {
         textareaRef.current.focus();
@@ -886,6 +933,10 @@ export function Chat() {
 
   }, [snap.turnActivity, snap.steps, snap.activeThreadId]);
 
+  const computerDriving = /Opening the page|Reading the page|Clicking a control|Writing the prompt|Waiting for the page|Scrolling the page|Looking for a control|Driving the mini computer|Working in the browser/.test(snap.turnActivity ?? "");
+
+  const computerInUse = computerDriving || Boolean(accessBot && computerOn[accessBot.id]);
+
 
 
   const keyedIds = snap.providers.filter((item) => item.hasSecret || hasStoredSecret(item.id)).map((item) => item.id);
@@ -900,9 +951,31 @@ export function Chat() {
 
   const addedDesk = customApps.filter((item) => item.kind === "desktop").map(customAsWebApp);
 
-  const links = chatProviderLinks((id) => id === "prov_ollama" ? ollamaReady : keyedIds.includes(id));
+  const links = useMemo(() => {
+    const base = chatProviderLinks((id) => id === "prov_ollama" ? ollamaReady : keyedIds.includes(id));
+    const known = new Set(PROVIDER_ROUTES.map((route) => route.providerId));
+    const extra = snap.providers
+      .filter((provider) => provider.providerType === "byok_api" && provider.isActive && !known.has(provider.id))
+      .map((provider) => customProviderLink({
+        id: provider.id,
+        name: provider.name,
+        endpoint: provider.binaryOrEndpoint,
+        hasSecret: provider.hasSecret || hasStoredSecret(provider.id),
+      }));
+    return [...base, ...extra];
+  }, [ollamaReady, keyedKey, snap.providers]);
 
-  const menuProviders = links.filter((link) => link.id && !link.siteOnly).map((link) => ({ id: link.id, name: link.name }));
+  const menuProviders = links.filter((link) => link.id && !link.siteOnly).map((link) => {
+    const provider = snap.providers.find((item) => item.id === link.id);
+    const endpoint = provider?.binaryOrEndpoint ?? "";
+    return {
+      id: link.id,
+      name: link.name,
+      hasSecret: Boolean(provider?.hasSecret) || hasStoredSecret(link.id),
+      endpoint,
+      local: link.local || isLocalEndpoint(endpoint),
+    };
+  });
 
   const profileBot = snap.profiles.find((item) => item.id === profileBotId);
 
@@ -998,7 +1071,7 @@ export function Chat() {
 
       const result = await loadConnectedModels(ids);
 
-      const next = catalog(ids, result.ollama);
+      const next = catalog(result.keyed, result.ollama);
 
       setOllamaReady(result.ollama);
 
@@ -1029,6 +1102,23 @@ export function Chat() {
   }
 
 
+
+  async function saveProviderKey(id: string, secret: string) {
+    const result = await run("set_provider_secret", { id, secret });
+    if (!result) throw new Error(useRonic.getState().toast || "Couldn't save that key. Unlock the vault or try again.");
+    setMenuStatus("Key saved. Loading its models…");
+    try {
+      const fresh = await loadConnectedModels(keyedIds);
+      const next = catalog(fresh.keyed, fresh.ollama);
+      setOllamaReady(fresh.ollama);
+      setModels(next);
+      setModelsReady(true);
+      setMenuStatus(fresh.notes.join(" "));
+      setModelId((current) => keepBotModel(accessBot?.id ?? "", current, next.map((item) => item.id)));
+    } catch (error) {
+      setMenuStatus(errorText(error));
+    }
+  }
 
   // The [keyedKey] effect below loads the model list on mount with the full
 
@@ -1066,7 +1156,7 @@ export function Chat() {
 
     void loadConnectedModels(ids).then((result) => {
 
-      const next = catalog(ids, result.ollama);
+      const next = catalog(result.keyed, result.ollama);
 
       setOllamaReady(result.ollama);
 
@@ -1146,7 +1236,7 @@ export function Chat() {
 
       const current = modelIdRef.current;
 
-      if (current && models.some((item) => item.id === current) && !modelClaimedBy(readBotModels(), current, botId)) {
+      if (current && models.some((item) => item.id === current)) {
 
         assignBotModel(botId, current);
 
@@ -1184,6 +1274,16 @@ export function Chat() {
 
     if (focus) sessionStorage.removeItem("ronic.focusHarness");
 
+    const site = sessionStorage.getItem("ronic.openWebApp");
+
+    if (site) {
+
+      sessionStorage.removeItem("ronic.openWebApp");
+
+      openProviderSite(site);
+
+    }
+
     const ids = keyedKey.length ? keyedKey.split("|") : [];
 
     let gone = false;
@@ -1192,7 +1292,7 @@ export function Chat() {
 
       if (gone) return;
 
-      const next = catalog(ids, result.ollama);
+      const next = catalog(result.keyed, result.ollama);
 
       setOllamaReady(result.ollama);
 
@@ -1225,6 +1325,8 @@ export function Chat() {
       if (!gone) {
 
         setModelsReady(true);
+
+        setModels((current) => current.length ? current : catalog(ids, false));
 
         setMenuStatus(errorText(error));
 
@@ -1994,6 +2096,38 @@ export function Chat() {
 
 
 
+  async function stopReply() {
+
+    if (stopAsked.current) return;
+
+    stopAsked.current = true;
+
+    try {
+
+      // The send command still owns the queue, so stop goes straight to the kernel.
+
+      if (isTauri()) await invokeRaw("stop_turn");
+
+      useRonic.setState({ toast: "Stopped." });
+
+    } catch (err: unknown) {
+
+      stopAsked.current = false;
+
+      const msg = err instanceof Error ? err.message : String(err);
+
+      setChatError(msg || "Could not stop the reply");
+
+      return;
+
+    }
+
+    if (!sending.current) stopAsked.current = false;
+
+  }
+
+
+
   async function send(customText?: string, customFiles?: string[], forceSend?: boolean) {
 
     let text = (typeof customText === "string" ? customText : prompt).trim();
@@ -2146,7 +2280,21 @@ export function Chat() {
 
       sending.current = false;
 
-      // Process queued messages after current one completes
+      if (stopAsked.current) {
+
+        stopAsked.current = false;
+
+        holdQueue.current = true;
+
+        window.setTimeout(() => {
+
+          holdQueue.current = false;
+
+        }, 0);
+
+        return;
+
+      }
 
       processQueue();
 
@@ -2177,6 +2325,8 @@ export function Chat() {
 
 
   useEffect(() => {
+
+    if (holdQueue.current || stopAsked.current) return;
 
     if (!busy && !sending.current && messageQueue.length > 0) {
 
@@ -2228,11 +2378,7 @@ export function Chat() {
 
     if (botId) {
 
-      const released = id ? modelClaimedBy(readBotModels(), id, botId) : "";
-
       assignBotModel(botId, id);
-
-      if (released) setMenuStatus("That model was on another bot. It is only on this bot now.");
 
     }
 
@@ -2358,6 +2504,24 @@ export function Chat() {
 
           <div className="chat-tabs" data-chat-tabs>
 
+            <div
+
+              className="chat-tab-scroll"
+
+              onWheel={(event) => {
+
+                const el = event.currentTarget;
+
+                if (el.scrollWidth <= el.clientWidth) return;
+
+                if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+
+                el.scrollLeft += event.deltaY;
+
+              }}
+
+            >
+
             {openTabs.filter((id) => snap.threads.some((item) => item.id === id)).map((id) => {
 
               const item = snap.threads.find((threadItem) => threadItem.id === id);
@@ -2379,6 +2543,8 @@ export function Chat() {
               );
 
             })}
+
+            </div>
 
             <button type="button" className="chat-tab-add" aria-label="New chat" disabled={busy || snap.profiles.length === 0} onClick={() => void run("create_thread", { title: "" })}><Plus size={14} /></button>
 
@@ -2470,6 +2636,18 @@ export function Chat() {
 
               )}
 
+              {!isWorking && backgroundStatus ? (
+
+                <span className="live-working-badge" title={backgroundStatus}>
+
+                  <span className="live-pulse-dot" />
+
+                  <span>{backgroundStatus}</span>
+
+                </span>
+
+              ) : null}
+
             </div>
 
             {activeGroup ? (
@@ -2552,11 +2730,11 @@ export function Chat() {
 
               type="button"
 
-              className={`screen-btn ${screenMode !== "closed" || accessBot?.takeover ? "on" : ""}`}
+              className={`screen-btn ${screenMode !== "closed" || accessBot?.takeover ? "on" : ""} ${computerInUse ? "live" : ""}`}
 
-              title={accessBot?.takeover ? "Open their mini computer. They are waiting for you." : "Open mini computer"}
+              title={computerInUse ? `${botName(accessBot)} is using their computer` : accessBot?.takeover ? "Open their mini computer. They are waiting for you." : "Open mini computer"}
 
-              aria-label={accessBot?.takeover ? "Open their mini computer; they are waiting for you" : "Open mini computer"}
+              aria-label={computerInUse ? `${botName(accessBot)} is using their computer` : accessBot?.takeover ? "Open their mini computer; they are waiting for you" : "Open mini computer"}
 
               onClick={() => {
 
@@ -2592,7 +2770,7 @@ export function Chat() {
 
           </div>
 
-          <div className="pane-b transcript" ref={transcriptRef} onScroll={handleTranscriptScroll} style={userTint ? { ["--user-bg" as string]: userTint.bg, ["--user-border" as string]: userTint.border, ["--user-ink" as string]: "#111111" } : undefined}>
+          <div className="pane-b transcript" ref={transcriptRef} onScroll={handleTranscriptScroll}>
 
             {snap.skillProposals.filter((item) => item.profileId === profile?.id && item.status === "pending").map((proposal) => (
 
@@ -2672,7 +2850,7 @@ export function Chat() {
 
                     ) : (
 
-                      <StepView key={step.id} step={step} userRequestedPdf={turnAskedPdf} onReply={handleReply} />
+                      <StepView key={step.id} step={step} userRequestedPdf={turnAskedPdf} onReply={handleReply} onRestore={handleRestore} />
 
                     );
 
@@ -3086,6 +3264,28 @@ export function Chat() {
 
                   <MicButton disabled={busy} onText={(text) => setPrompt((value) => value.trim() ? `${value.trim()} ${text}` : text)} onError={(message) => setChatError(message)} />
 
+                  {turnLive ? (
+
+                    <button
+
+                      type="button"
+
+                      className="stop-turn-btn"
+
+                      aria-label="Stop"
+
+                      title="Stop the reply"
+
+                      onClick={() => void stopReply()}
+
+                    >
+
+                      <Square size={11} fill="currentColor" />
+
+                    </button>
+
+                  ) : null}
+
                   {isWorking && (
 
                     <button
@@ -3200,7 +3400,7 @@ export function Chat() {
 
               stars={stars}
 
-              status={menuStatus}
+              status={menuStatus || (!modelsReady ? "Loading models…" : "")}
 
               mode={menuMode}
 
@@ -3226,7 +3426,7 @@ export function Chat() {
 
                 void loadConnectedModels(ids).then((result) => {
 
-                  const next = catalog(ids, result.ollama);
+                  const next = catalog(result.keyed, result.ollama);
 
                   setOllamaReady(result.ollama);
 
@@ -3246,21 +3446,99 @@ export function Chat() {
 
               onMode={setMenuMode}
 
-              onCreate={(draft) => {
+              onCreate={async (draft) => {
 
-                const created = addCustom(draft);
+                let providerId = draft.providerId;
 
-                const next = catalog(keyedIds, ollamaReady);
+                if (draft.createProvider) {
 
-                setModels(next);
+                  const slug = draft.providerName.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
 
-                if (next.some((item) => item.id === created.id)) chooseModel(created.id);
+                  providerId = `prov_${slug || Date.now().toString(16)}`;
 
-                if (thread) void run("set_thread_model", { threadId: thread.id, providerId: created.providerId, model: created.upstreamModel });
+                  if (snap.providers.some((item) => item.id === providerId)) providerId = `${providerId}_${Date.now().toString(16)}`;
+
+                  const saved = await run("add_provider", {
+
+                    id: providerId,
+
+                    name: draft.providerName,
+
+                    providerType: "byok_api",
+
+                    binaryOrEndpoint: draft.endpoint,
+
+                    apiKey: draft.secret || undefined,
+
+                  });
+
+                  if (!saved) {
+
+                    setMenuStatus(useRonic.getState().toast || "Couldn't save that provider.");
+
+                    return false;
+
+                  }
+
+                } else if (draft.secret) {
+
+                  try {
+
+                    await saveProviderKey(providerId, draft.secret);
+
+                  } catch (error) {
+
+                    setMenuStatus(errorText(error));
+
+                    return false;
+
+                  }
+
+                }
+
+                const created = addCustom({ label: draft.label, upstreamModel: draft.upstreamModel, providerId, group: draft.group });
+
+                try {
+
+                  const result = await loadConnectedModels(keyedIds);
+
+                  const next = catalog(result.keyed, result.ollama);
+
+                  setOllamaReady(result.ollama);
+
+                  setModels(next);
+
+                  setModelsReady(true);
+
+                  setMenuStatus(result.notes.join(" ") || `Added ${created.label}.`);
+
+                  if (next.some((item) => item.id === created.id)) {
+
+                    if (accessBot) assignBotModel(accessBot.id, created.id);
+
+                    setModelId(created.id);
+
+                    try { localStorage.setItem(MODEL_KEY, created.id); } catch { /* the menu still uses the in-memory choice */ }
+
+                    if (thread) void run("set_thread_model", { threadId: thread.id, providerId, model: created.upstreamModel });
+
+                    setMenuStatus(`Added ${created.label}. Sending uses ${created.upstreamModel}.`);
+
+                  } else {
+
+                    setMenuStatus(`${created.label} is saved. It appears after that provider has a key.`);
+
+                  }
+
+                } catch (error) {
+
+                  setMenuStatus(errorText(error));
+
+                }
 
                 setMenuMode("list");
 
-                setMenuStatus(next.some((item) => item.id === created.id) ? `Added ${created.label}. Sending uses ${created.upstreamModel}.` : `${created.label} is saved. It appears after that provider has a key.`);
+                return true;
 
               }}
 
@@ -3298,15 +3576,7 @@ export function Chat() {
 
               focusTick={focusTick}
 
-              onSaveKey={(id, secret) => {
-
-                void run("set_provider_secret", { id, secret }).then((result) => {
-
-                  if (result?.toast) setMenuStatus(result.toast);
-
-                });
-
-              }}
+              onSaveKey={saveProviderKey}
 
             />
 
@@ -3334,7 +3604,7 @@ export function Chat() {
 
               onContinueChatGpt={continueChatGpt}
 
-              onSaveKey={(id, secret) => { void run("set_provider_secret", { id, secret }); }}
+              onSaveKey={saveProviderKey}
 
               ollamaReady={ollamaReady}
 
@@ -3461,6 +3731,10 @@ export function Chat() {
             <LiveBrowser
 
               botName={talkTo}
+
+              openUrl={pageOpen.url}
+
+              openNonce={pageOpen.n}
 
               onClose={() => setBrowserOpen(false)}
 
@@ -3598,7 +3872,7 @@ export function Chat() {
 
                   void loadConnectedModels(ids).then((result) => {
 
-                    const next = catalog(ids, result.ollama);
+                    const next = catalog(result.keyed, result.ollama);
 
                     setOllamaReady(result.ollama);
 
@@ -3608,7 +3882,7 @@ export function Chat() {
 
                     setModelId((current) => keepBotModel(accessBot?.id ?? "", current, next.map((item) => item.id)));
 
-                  });
+                  }).catch((error) => setMenuStatus(errorText(error)));
 
                 }}
 
@@ -3868,7 +4142,7 @@ export function Chat() {
 
           {screens.map((plugin) => plugin.id === openScreen?.id ? null : (
             <button key={plugin.id} type="button" className="plugin-reveal" title={plugin.desktop.find((bit) => bit.kind === "pane")?.label || plugin.name} aria-label={plugin.name} onClick={() => setPluginOpen(plugin.id)}>
-              {(plugin.desktop.find((bit) => bit.kind === "pane")?.label || plugin.name).trim().slice(0, 1).toUpperCase() || "P"}
+              <PluginRailMark plugin={plugin} />
             </button>
           ))}
 
@@ -4365,121 +4639,66 @@ const ProcessStepsCollapse = memo(function ProcessStepsCollapse({ steps }: { ste
 
 
   return (
-
     <div className={`process-collapse-card ${open ? "open" : ""}`}>
-
       <div
-
         className="process-collapse-header"
-
         onClick={() => setOpen((prev) => !prev)}
-
         role="button"
-
         tabIndex={0}
-
+        aria-expanded={open}
+        title={open ? "Hide details" : "View full thinking & tool details"}
         onKeyDown={(e) => {
-
           if (e.key === "Enter" || e.key === " ") {
-
             e.preventDefault();
-
             setOpen((prev) => !prev);
-
           }
-
         }}
-
       >
-
         <div className="process-collapse-left">
-
-          <Brain size={15} className="process-icon" />
-
-          <strong className="process-title">{title}</strong>
-
+          <Brain size={12} className="process-icon" />
+          <span className="process-title">{title}</span>
           {previewNames.length > 0 && (
-
             <div className="process-tool-pills">
-
               {previewNames.map((name) => (
-
                 <span key={name} className="process-tool-pill">
-
                   {name}
-
                 </span>
-
               ))}
-
               {remainingCount > 0 && (
-
-                <span className="process-tool-pill">+{remainingCount} more</span>
-
+                <span className="process-tool-pill">+{remainingCount}</span>
               )}
-
             </div>
-
           )}
-
           <span className="process-count">
-
-            ({steps.length} {steps.length === 1 ? "step" : "steps"})
-
+            ({steps.length})
           </span>
-
           {hasPendingDiff && (
-
             <span className="process-diff-badge">Diff pending approval</span>
-
           )}
-
         </div>
-
         <button
-
           type="button"
-
           className="process-open-btn"
-
           onClick={(e) => {
-
             e.stopPropagation();
-
             setOpen((prev) => !prev);
-
           }}
-
           aria-expanded={open}
-
+          aria-label={open ? "Hide details" : "Read full description"}
+          title={open ? "Hide details" : "Read full description"}
         >
-
-          <span>{open ? "Hide full" : "Open full"}</span>
-
-          {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-
+          {open ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
         </button>
-
       </div>
 
-
-
       {open && (
-
         <div className="process-collapse-body">
-
           {steps.map((step) => (
-
             <StepView key={step.id} step={step} />
-
           ))}
-
         </div>
-
       )}
-
     </div>
-
   );
 
 });
@@ -4508,23 +4727,26 @@ const StepView = memo(function StepView({
   step,
   userRequestedPdf,
   onReply,
+  onRestore,
 }: {
   step: Step;
   userRequestedPdf?: boolean;
   onReply?: (content: string, modelUsed?: string) => void;
+  onRestore?: (content: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation();
+    const text = step.role === "user" ? (cleanUserMessage(step.contentMarkdown) || step.contentMarkdown) : step.contentMarkdown;
     try {
-      await navigator.clipboard.writeText(step.contentMarkdown);
+      await navigator.clipboard.writeText(text);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch (err) {
       console.error("Failed to copy:", err);
     }
-  }, [step.contentMarkdown]);
+  }, [step.contentMarkdown, step.role]);
 
   if (step.actionType === "harness2_pipeline") {
 
@@ -4563,24 +4785,45 @@ const StepView = memo(function StepView({
   }
 
   if (step.role === "user") {
-
     const cleanContent = cleanUserMessage(step.contentMarkdown);
-
+    const text = cleanContent || step.contentMarkdown;
     return (
-
       <article className="step user turn-user">
-
-        <p className="step-copy">{cleanContent || step.contentMarkdown}</p>
-
+        <p className="step-copy">{text}</p>
+        <div className="assistant-hover-actions" role="toolbar" aria-label="Message actions">
+          <button
+            type="button"
+            className={`assistant-action-btn ${copied ? "copied" : ""}`}
+            onClick={handleCopy}
+            title="Copy message"
+            aria-label="Copy message"
+          >
+            {copied ? <Check size={11} className="text-emerald-500" /> : <Copy size={11} />}
+            <span>{copied ? "Copied" : "Copy"}</span>
+          </button>
+          {onRestore ? (
+            <button
+              type="button"
+              className="assistant-action-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onRestore(text);
+              }}
+              title="Put this back in the composer"
+              aria-label="Revert message"
+            >
+              <RotateCcw size={11} />
+              <span>Revert</span>
+            </button>
+          ) : null}
+        </div>
       </article>
-
     );
-
   }
 
   if (step.role === "tool") {
 
-    const card = step.actionType === "code_diff" || step.actionType === "pty_terminal" || step.actionType === "cdp_browser" || step.actionType === "browser_inspect" || step.actionType === "wallet_tx";
+    const card = step.actionType === "code_diff" || step.actionType === "pty_terminal" || step.actionType === "cdp_browser" || step.actionType === "browser_inspect" || step.actionType === "wallet_tx" || step.actionType === "shop_pick";
 
     if (card) {
 
@@ -4590,9 +4833,9 @@ const StepView = memo(function StepView({
 
           <div className="between">
 
-            <strong>{step.modelUsed || "Tool"}</strong>
+            <strong>{step.actionType === "shop_pick" ? "Product" : (step.modelUsed || "Tool")}</strong>
 
-            <span className="faint">{step.executionLatencyMs ? `${step.executionLatencyMs} ms` : ""}</span>
+            <span className="faint">{step.executionLatencyMs ? formatLatency(step.executionLatencyMs) : ""}</span>
 
           </div>
 
@@ -4605,27 +4848,31 @@ const StepView = memo(function StepView({
     }
 
     return (
-
-      <details className="tool-card">
-
-        <summary>{toolSummary(step)}</summary>
-
-        <p className="step-copy">{step.contentMarkdown}</p>
-
-        {Object.keys(step.actionPayload).length > 0 ? <pre className="pre">{JSON.stringify(step.actionPayload, null, 2)}</pre> : null}
-
+      <details className="tool-status-line">
+        <summary className="tool-status-summary">
+          <span className="tool-status-name">{step.modelUsed || "tool"}</span>
+          <span className="tool-status-sep">·</span>
+          <span className="tool-status-desc">{step.contentMarkdown ? step.contentMarkdown.split("\n")[0].slice(0, 90) : toolSummary(step)}</span>
+          {step.executionLatencyMs ? <span className="tool-status-latency">{formatLatency(step.executionLatencyMs)}</span> : null}
+        </summary>
+        <div className="tool-status-details">
+          {step.contentMarkdown ? <p className="step-copy">{step.contentMarkdown}</p> : null}
+          {Object.keys(step.actionPayload).length > 0 ? <pre className="pre">{JSON.stringify(step.actionPayload, null, 2)}</pre> : null}
+        </div>
       </details>
-
     );
 
   }
 
       return (
-    <article className="step assistant-response relative group">
+    <article className={step.actionPayload?.progressUpdate === true ? "step assistant-response progress-update relative group" : "step assistant-response relative group"}>
       <div className="between">
-        <strong>{botHeaderLabel(step.modelUsed)}</strong>
+        <div>
+          <strong>{botHeaderLabel(step.modelUsed)}</strong>
+          {step.actionPayload?.progressUpdate === true ? <span className="progress-update-badge">Update</span> : null}
+        </div>
         <div className="flex items-center gap-2">
-          <span className="faint">{step.executionLatencyMs ? `${step.executionLatencyMs} ms` : ""}</span>
+          <span className="faint">{step.executionLatencyMs ? formatLatency(step.executionLatencyMs) : ""}</span>
           <div className="assistant-hover-actions" role="toolbar" aria-label="Response actions">
             <button
               type="button"
@@ -4656,6 +4903,23 @@ const StepView = memo(function StepView({
         </div>
       </div>
       <MarkdownResponse content={step.contentMarkdown} userRequestedPdf={userRequestedPdf} />
+      {Array.isArray((step.actionPayload as Record<string, unknown>)?.choices) &&
+      ((step.actionPayload as Record<string, unknown>).choices as string[]).length > 0 ? (
+        <div className="flex flex-wrap gap-2 mt-3 pt-2 border-t border-slate-200/50 dark:border-slate-800/50">
+          {((step.actionPayload as Record<string, unknown>).choices as string[]).map((choice: string, idx: number) => (
+            <button
+              key={idx}
+              type="button"
+              className="px-3 py-1.5 text-xs font-medium rounded-lg bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors cursor-pointer text-left shadow-sm"
+              onClick={() => {
+                if (onReply) onReply(choice);
+              }}
+            >
+              {choice}
+            </button>
+          ))}
+        </div>
+      ) : null}
     </article>
   );
 
@@ -4923,11 +5187,7 @@ li { margin: 5px 0; }
 
       <div className="markdown-content">
 
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>
-
-          {sanitized}
-
-        </ReactMarkdown>
+        <MarkdownBody text={sanitized} />
 
       </div>
 
@@ -5093,11 +5353,7 @@ li { margin: 5px 0; }
 
               <div className="pdf-reader-sheet">
 
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>
-
-                  {sanitized}
-
-                </ReactMarkdown>
+                <MarkdownBody text={sanitized} />
 
               </div>
 
@@ -5148,6 +5404,8 @@ const ToolBody = memo(function ToolBody({ step }: { step: Step }) {
     return <Pill kind={tone(String(step.actionPayload.note ?? step.contentMarkdown))}>{String(step.actionPayload.note ?? step.contentMarkdown)}</Pill>;
 
   }
+
+  if (step.actionType === "shop_pick") return <ShopCard stepId={step.id} payload={step.actionPayload} />;
 
   return null;
 
@@ -5213,6 +5471,7 @@ export function Profiles() {
   const [query, setQuery] = useState("");
 
   const profile = draft && draft.id === active?.id ? draft : active;
+  const backToTeam = useRonic((s) => s.profileBack) === "team";
 
   function edit(next: BotProfile) {
     setDraft(next);
@@ -5232,10 +5491,15 @@ export function Profiles() {
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => go("chat")}
+              onClick={() => {
+                if (draft && JSON.stringify(draft) !== JSON.stringify(active)) {
+                  void run("save_profile", { profile: draft });
+                }
+                go(backToTeam ? "team" : "chat");
+              }}
               className="text-slate-500 hover:text-slate-800 hover:bg-slate-100 px-3 py-1.5 rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
             >
-              <ChevronLeft size={16} /> Back to Chat
+              <ChevronLeft size={16} /> {backToTeam ? "Back to Team" : "Back to Chat"}
             </button>
             <div className="h-5 w-px bg-slate-200" />
             <div>
@@ -5329,6 +5593,9 @@ export function Profiles() {
                       key={item.id}
                       type="button"
                       onClick={() => {
+                        if (draft && JSON.stringify(draft) !== JSON.stringify(active)) {
+                          void run("save_profile", { profile: draft });
+                        }
                         setDraft(null);
                         void run("switch_profile", { profileId: item.id });
                       }}
@@ -5481,6 +5748,23 @@ export function Profiles() {
                   placeholder="# System Soul Directive&#10;Write the persona instructions, style constraints, and operational rules for this bot..."
                 />
               </section>
+
+              {/* Bottom Save Action Bar */}
+              <div className="flex items-center justify-between pt-4 border-t border-slate-200">
+                <span className="text-xs text-slate-500">
+                  {draft && JSON.stringify(draft) !== JSON.stringify(active) ? "You have unsaved changes to this profile." : "All changes saved."}
+                </span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    void run("save_profile", { profile }).then(() => setDraft(null));
+                  }}
+                  className="bg-zinc-800 hover:bg-zinc-700 active:bg-zinc-900 text-white text-xs font-semibold px-5 py-2.5 rounded-full transition-all duration-150 cursor-pointer shadow-xs active:scale-95 border border-zinc-700/50 flex items-center gap-1.5 disabled:opacity-40"
+                >
+                  <Check size={14} /> Save Profile
+                </button>
+              </div>
             </main>
           </div>
         )}

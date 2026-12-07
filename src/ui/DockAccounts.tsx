@@ -23,7 +23,11 @@ export function DockAccounts({ models, selectedId, ollamaReady, onOpenSite, onSe
   const run = useRonic((s) => s.run);
   const busy = useRonic((s) => s.busy);
   const [openId, setOpenId] = useState("");
-  const providers = CHAT_IDS.map((id) => snap.providers.find((item) => item.id === id)).filter((item): item is Provider => Boolean(item));
+  const known = new Set(CHAT_IDS);
+  const providers = [
+    ...CHAT_IDS.map((id) => snap.providers.find((item) => item.id === id)).filter((item): item is Provider => Boolean(item)),
+    ...snap.providers.filter((item) => item.providerType === "byok_api" && item.isActive && !known.has(item.id)),
+  ];
 
   return (
     <div className="stack">
@@ -54,7 +58,12 @@ export function DockAccounts({ models, selectedId, ollamaReady, onOpenSite, onSe
           onSelect={onSelectModel}
           busy={busy}
           onToggle={() => setOpenId((current) => current === provider.id ? "" : provider.id)}
-          onSaveKey={(secret) => void run("set_provider_secret", { id: provider.id, secret }).then(() => onRefresh?.())}
+          onSaveKey={async (secret) => {
+            const result = await run("set_provider_secret", { id: provider.id, secret });
+            if (!result) return false;
+            onRefresh?.();
+            return true;
+          }}
           onTest={() => void run("test_provider", { id: provider.id }).then(() => onRefresh?.())}
           onAdd={(draft) => {
             const created = addCustom(draft);
@@ -66,7 +75,7 @@ export function DockAccounts({ models, selectedId, ollamaReady, onOpenSite, onSe
   );
 }
 
-function AccountCard({ provider, open, models, selectedId, ollamaReady, busy, onToggle, onSaveKey, onTest, onSelect, onAdd }: { provider: Provider; open: boolean; models: ChatModel[]; selectedId: string; ollamaReady: boolean; busy: boolean; onToggle: () => void; onSaveKey: (secret: string) => void; onTest: () => void; onSelect: (id: string) => void; onAdd: (draft: { label: string; upstreamModel: string; providerId: string }) => void }) {
+function AccountCard({ provider, open, models, selectedId, ollamaReady, busy, onToggle, onSaveKey, onTest, onSelect, onAdd }: { provider: Provider; open: boolean; models: ChatModel[]; selectedId: string; ollamaReady: boolean; busy: boolean; onToggle: () => void; onSaveKey: (secret: string) => Promise<boolean> | boolean | void; onTest: () => void; onSelect: (id: string) => void; onAdd: (draft: { label: string; upstreamModel: string; providerId: string }) => void }) {
   const [secret, setSecret] = useState("");
   const [label, setLabel] = useState("");
   const [upstream, setUpstream] = useState("");
@@ -81,6 +90,7 @@ function AccountCard({ provider, open, models, selectedId, ollamaReady, busy, on
       {open ? (
         <>
           <p className="muted">{provider.healthDetail}</p>
+          {provider.binaryOrEndpoint ? <p className="muted mono">{provider.binaryOrEndpoint}</p> : null}
           {local ? <p className="muted">Ollama uses this computer. Models appear when it is running.</p> : (
             <>
               <label className="field">
@@ -88,7 +98,7 @@ function AccountCard({ provider, open, models, selectedId, ollamaReady, busy, on
                 <input className="input" type="password" value={secret} placeholder={provider.hasSecret ? "Stored locally" : "Paste a key"} onChange={(event) => setSecret(event.target.value)} />
               </label>
               <div className="row-actions">
-                <button type="button" className="btn small" disabled={busy || secret.trim().length === 0} onClick={() => { onSaveKey(secret.trim()); setSecret(""); }}>Save key</button>
+                <button type="button" className="btn small" disabled={busy || secret.trim().length === 0} onClick={() => { void Promise.resolve(onSaveKey(secret.trim())).then((ok) => { if (ok !== false) setSecret(""); }); }}>Save key</button>
                 <button type="button" className="btn ghost small" disabled={busy} onClick={onTest}>Test ping</button>
               </div>
             </>

@@ -1,13 +1,12 @@
-import { allowedUpstream, doorEnv, targetUrl } from "./_lib/edge.mjs";
+import { allowedUpstream, doorEnv, doorRejectError, targetUrl } from "./_lib/edge.mjs";
+import { readBody, readLimited } from "./_lib/body.mjs";
 
-const DOOR = "ronicos.vercel.app";
-const HOP = new Set([
-  "host", "connection", "content-length", "transfer-encoding", "keep-alive",
-  "upgrade", "te", "trailer", "expect", "x-forwarded-host", "x-forwarded-proto", "x-ronic-door",
-]);
-const PASS = ["content-type", "www-authenticate", "location", "cache-control", "access-control-expose-headers", "mcp-session-id", "allow"];
+const DOORS = new Set(["www.ronicos.com", "ronicos.com", "ronicos.vercel.app"]);
+const TUNNEL_OFFLINE = "The computer tunnel is offline. Open Ronic OS and copy the current MCP URL from the Dock.";
+const FALLBACK_DOOR = "www.ronicos.com";
+const REQUEST_HEADERS = ["accept", "authorization", "content-type", "origin", "mcp-session-id", "mcp-protocol-version", "last-event-id"];
+const PASS = ["content-type", "www-authenticate", "location", "referrer-policy", "mcp-session-id", "mcp-protocol-version", "allow", "retry-after"];
 
-// shortcut: duration is the plan default, raise maxDuration when a tool call is cut off.
 export default async function handler(req, res) {
   try {
     await proxy(req, res);
@@ -17,88 +16,85 @@ export default async function handler(req, res) {
 }
 
 async function proxy(req, res) {
+  res.setHeader("access-control-allow-origin", "*");
+  res.setHeader("access-control-expose-headers", "WWW-Authenticate, mcp-session-id, mcp-protocol-version");
+  if (req.method === "OPTIONS") {
+    res.setHeader("access-control-allow-methods", "GET, HEAD, POST, DELETE, OPTIONS");
+    res.setHeader("access-control-allow-headers", REQUEST_HEADERS.join(", "));
+    res.statusCode = 204;
+    return res.end();
+  }
   const env = doorEnv();
   if (!env) return send(res, 503, { error: "door is not configured" });
   const looked = await fetch(`${env.url}/rest/v1/rpc/mcp_edge_upstream`, {
     method: "POST",
     headers: { apikey: env.key, authorization: `Bearer ${env.key}`, "content-type": "application/json" },
     body: "{}",
-  });
-  if (!looked.ok) return send(res, 503, { error: "door rejected the tunnel" });
+    signal: AbortSignal.timeout(8000),
+  }).catch(() => null);
+  if (!looked) return send(res, 503, { error: "The MCP tunnel registry did not answer." });
+  if (!looked.ok) return send(res, 503, { error: doorRejectError(looked.status) });
   const upstream = await looked.json();
   if (!allowedUpstream(upstream)) return send(res, 503, { error: "this computer is not connected" });
-  const target = targetUrl(upstream, absoluteUrl(req));
+  const door = doorHost(req);
+  const target = targetUrl(upstream, absoluteUrl(req, door));
   if (!target) return send(res, 400, { error: "bad path" });
   const method = req.method || "GET";
   const headers = {};
-  for (const [key, value] of Object.entries(req.headers)) {
-    const name = key.toLowerCase();
-    if (HOP.has(name) || name.startsWith("x-vercel-")) continue;
-    if (typeof value === "string") headers[key] = value;
+  for (const name of REQUEST_HEADERS) {
+    if (typeof req.headers[name] === "string") headers[name] = req.headers[name];
   }
-  headers["x-forwarded-host"] = DOOR;
+  headers["x-forwarded-host"] = door;
   headers["x-forwarded-proto"] = "https";
-  headers["x-ronic-door"] = DOOR;
+  headers["x-ronic-door"] = door;
   let body;
   if (method !== "GET" && method !== "HEAD") {
-    body = await readRaw(req, 1_000_000);
+    body = await readBody(req, 1_000_000);
     if (body === null) return send(res, 413, { error: "body too large" });
   }
   let upstreamRes;
   try {
-    upstreamRes = await fetch(target, { method, headers, body, redirect: "manual" });
+    upstreamRes = await fetch(target, { method, headers, body, redirect: "manual", signal: AbortSignal.timeout(45000) });
   } catch {
-    return send(res, 502, { error: "the computer tunnel did not answer" });
+    return send(res, 502, { error: TUNNEL_OFFLINE });
   }
+  if (upstreamRes.status >= 500 && !upstreamRes.headers.get("content-type")?.includes("application/json")) {
+    await upstreamRes.body?.cancel();
+    return send(res, 502, { error: TUNNEL_OFFLINE });
+  }
+  const raw = await readLimited(upstreamRes, 4_000_000).catch(() => null);
+  if (raw === null) return send(res, 502, { error: "The MCP reply was too large or did not finish." });
   res.statusCode = upstreamRes.status;
   for (const name of PASS) {
     const value = upstreamRes.headers.get(name) || "";
     if (value && value.length < 8000 && !/[\r\n]/.test(value)) res.setHeader(name, value);
   }
   res.setHeader("cache-control", "no-store");
-  const raw = await readFetch(upstreamRes, 4_000_000);
-  if (raw === null) return send(res, 502, { error: "upstream response is too large" });
   res.end(raw);
 }
 
-function absoluteUrl(req) {
-  const host = header(req, "x-forwarded-host") || header(req, "host") || DOOR;
-  const proto = header(req, "x-forwarded-proto") || "https";
-  return `${proto}://${host}${req.url || "/"}`;
+function absoluteUrl(req, door) {
+  const url = new URL(req.url || "/", `https://${door}`);
+  if (url.pathname === "/api/mcp" && req.query) {
+    for (const [name, value] of Object.entries(req.query)) {
+      if (url.searchParams.has(name)) continue;
+      for (const item of Array.isArray(value) ? value : [value]) {
+        if (typeof item === "string") url.searchParams.append(name, item);
+      }
+    }
+  }
+  return url;
+}
+
+function doorHost(req) {
+  const raw = header(req, "x-forwarded-host") || header(req, "host");
+  const host = raw.split(",")[0].trim().toLowerCase().replace(/:\d+$/, "");
+  return DOORS.has(host) ? host : FALLBACK_DOOR;
 }
 
 function header(req, name) {
   const value = req.headers[name];
   return typeof value === "string" ? value : "";
-}
-
-async function readRaw(req, limit) {
-  const chunks = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > limit) return null;
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks);
-}
-
-async function readFetch(response, limit) {
-  if (!response.body) return Buffer.alloc(0);
-  const reader = response.body.getReader();
-  const chunks = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) return Buffer.concat(chunks);
-    total += value.length;
-    if (total > limit) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(Buffer.from(value));
-  }
 }
 
 function send(res, status, body) {

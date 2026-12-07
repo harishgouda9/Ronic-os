@@ -17,9 +17,11 @@ use crate::AppState;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 const MAX_SCRIPT: usize = 12_000;
 const MAX_RPC: usize = 24;
@@ -80,6 +82,10 @@ pub fn execute(home: &Path, ts_code: &str) -> Result<CodeModeExecutionResult, St
 }
 
 pub fn execute_with(home: &Path, ts_code: &str, app: Option<&AppHandle>) -> Result<CodeModeExecutionResult, String> {
+    execute_for(home, ts_code, app, &crate::peer_tasks::Caller::desktop())
+}
+
+pub(crate) fn execute_for(home: &Path, ts_code: &str, app: Option<&AppHandle>, caller: &crate::peer_tasks::Caller) -> Result<CodeModeExecutionResult, String> {
     let script = ts_code.trim();
     if script.is_empty() {
         return Err("Code Mode needs a TypeScript block.".into());
@@ -103,7 +109,7 @@ pub fn execute_with(home: &Path, ts_code: &str, app: Option<&AppHandle>) -> Resu
             return Err("too many ronic calls".into());
         }
         calls.push(method.to_string());
-        dispatch(&conn, home, app, method, args)
+        dispatch(&conn, home, app, caller, method, args)
     };
     let value = match interp::eval(script, &mut dispatch_fn, &servers) {
         Ok(value) => value,
@@ -332,7 +338,20 @@ fn mask_template(out: &mut [char], chars: &[char], start: usize) -> usize {
     i
 }
 
-fn dispatch(conn: &Connection, home: &Path, app: Option<&AppHandle>, method: &str, args: &Value) -> Result<Value, String> {
+fn dispatch(conn: &Connection, home: &Path, app: Option<&AppHandle>, caller: &crate::peer_tasks::Caller, method: &str, args: &Value) -> Result<Value, String> {
+    let mesh_tool = match method {
+        "agents.list" => Some("ronic_list_agents"),
+        "agents.sendMessage" => Some("ronic_send_message"),
+        "agents.getTask" => Some("ronic_get_task"),
+        "agents.getConversation" => Some("ronic_get_conversation"),
+        "agents.cancelTask" => Some("ronic_cancel_task"),
+        "agents.inbox" => Some("ronic_agent_inbox"),
+        _ => None,
+    };
+    if let Some(tool) = mesh_tool {
+        let state = app.and_then(|handle| handle.try_state::<AppState>()).ok_or("The agent mesh requires the running desktop.")?;
+        return crate::peer_tasks::call(&state, caller, tool, args);
+    }
     match method {
         "mem0.search" => Ok(search_memory(conn, arg(args, "query"))),
         "mem0.add" => add_memory(conn, arg(args, "fact"), arg(args, "title")),
@@ -347,14 +366,39 @@ fn dispatch(conn: &Connection, home: &Path, app: Option<&AppHandle>, method: &st
         "apps.desktop" => crate::dock_mcp::drive(app, Some(conn), "desktop_app", args),
         "mcp.call" => {
             let tool = arg(args, "tool");
-            if crate::dock_mcp::is_dock_tool(tool) {
+            let server = arg(args, "server");
+            if (server.is_empty() || matches!(server.to_ascii_lowercase().as_str(), "ronic-os" | "workspace"))
+                && (tool == "ronic_ask_peer_app" || crate::peer_tasks::TOOLS.contains(&tool))
+            {
+                let state = app.and_then(|handle| handle.try_state::<AppState>()).ok_or("The agent mesh requires the running desktop.")?;
+                let empty = json!({});
+                let params = args.get("params").unwrap_or(&empty);
+                if tool == "ronic_ask_peer_app" {
+                    let result = crate::peer_tasks::legacy(&state, caller, params, false)?;
+                    Ok(json!({"text":result.to_string()}))
+                } else {
+                    crate::peer_tasks::call(&state, caller, tool, params)
+                }
+            } else if crate::dock_mcp::is_dock_tool(tool) {
                 let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
                 crate::dock_mcp::drive(app, Some(conn), tool, &params)
             } else {
-                mcp_call(conn, home, &active_profile(conn), arg(args, "server"), tool, args.get("params").cloned().unwrap_or_else(|| json!({})))
+                let unlocked_secrets = app
+                    .and_then(|handle| handle.try_state::<AppState>())
+                    .filter(|state| state.unlocked.load(std::sync::atomic::Ordering::Relaxed))
+                    .map(|state| state.secrets.lock().unwrap_or_else(|poison| poison.into_inner()).clone());
+                let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+                prepare_mcp_call(conn, home, &active_profile(conn), arg(args, "server"), tool, &params, unlocked_secrets.as_ref())?
+                    .execute(tool, &params)
             }
         }
-        "acp.askPeer" => mcp_acp_automesh::ask_peer(conn, home, "codemode", arg(args, "target"), first_present(args, &["prompt", "task"])),
+        "acp.askPeer" => {
+            if let Some(state) = app.and_then(|handle| handle.try_state::<AppState>()) {
+                crate::peer_tasks::legacy(&state, caller, args, false)
+            } else {
+                mcp_acp_automesh::ask_peer(conn, home, "codemode", arg(args, "target"), first_present(args, &["prompt", "task"]))
+            }
+        }
         "computer.somClick" => match crate::computer_subsystem::som_click_sync(mark_id_arg(args)) {
             Ok(message) => Ok(json!({ "ok": true, "message": message })),
             Err(error) => Err(error),
@@ -388,7 +432,24 @@ fn mark_id_arg(args: &Value) -> u32 {
         .unwrap_or(0) as u32
 }
 
-pub(crate) fn mcp_call(conn: &Connection, home: &Path, profile: &str, server: &str, tool: &str, params: Value) -> Result<Value, String> {
+pub(crate) enum PreparedMcpCall {
+    Local(Value),
+    Remote { url: String, secret: String },
+}
+
+impl PreparedMcpCall {
+    pub(crate) fn execute(self, tool: &str, params: &Value) -> Result<Value, String> {
+        match self {
+            Self::Local(value) => Ok(value),
+            Self::Remote { url, secret } => {
+                let secret = oauth_access_token(&secret)?;
+                call_remote_mcp_budget(&url, &secret, tool.trim(), params, 20, 64 * 1024)
+            }
+        }
+    }
+}
+
+pub(crate) fn prepare_mcp_call(conn: &Connection, home: &Path, profile: &str, server: &str, tool: &str, params: &Value, unlocked_secrets: Option<&HashMap<String, String>>) -> Result<PreparedMcpCall, String> {
     let tool = tool.trim();
     if tool.is_empty() {
         return Err("mcp.call needs a tool name.".into());
@@ -396,10 +457,13 @@ pub(crate) fn mcp_call(conn: &Connection, home: &Path, profile: &str, server: &s
     if tool == "ronic_execute_codemode" || tool == "execute_code_mode_script" {
         return Err("Code Mode does not start another Code Mode worker.".into());
     }
+    if !params.is_object() {
+        return Err("MCP tool arguments must be a JSON object.".into());
+    }
     let local = server.is_empty() || server.eq_ignore_ascii_case("ronic-os") || server.eq_ignore_ascii_case("workspace");
     if local && workspace_bridge::is_local_tool(tool) {
-        let text = workspace_bridge::call_tool(conn, home, tool, &params)?;
-        return Ok(json!({ "text": text }));
+        let text = workspace_bridge::call_tool(conn, home, tool, params)?;
+        return Ok(PreparedMcpCall::Local(json!({ "text": text })));
     }
     let Some(found) = find_mcp_server(conn, server) else {
         return Err(format!("MCP server `{server}` is not connected."));
@@ -416,11 +480,107 @@ pub(crate) fn mcp_call(conn: &Connection, home: &Path, profile: &str, server: &s
     if found.url.contains("mcp.google.com") {
         return Err("This catalog URL is not a live Google MCP host. A Google token can be checked at connect time, but tool calls need the provider's real endpoint.".into());
     }
-    let secret = mcp_secret(home, &found.id)?;
-    if secret.trim().is_empty() {
-        return Err(format!("No credential is stored for {}. The profile switch can still be Active.", found.name));
+    let secret = mcp_secret(home, &found.id, unlocked_secrets)?;
+    let secret = match secret {
+        Some(value) if !value.trim().is_empty() => value,
+        _ if loopback_mcp_url(&found.url) || public_remote_mcp(&found.url) => String::new(),
+        _ => return Err(format!("No credential is stored for {}. The profile switch can still be Active.", found.name)),
+    };
+    Ok(PreparedMcpCall::Remote { url: found.url, secret })
+}
+
+/// OAuth bundles carry a refresh token so a long-lived connection renews
+/// itself instead of asking for consent again on every expiry.
+fn oauth_access_token(secret: &str) -> Result<String, String> {
+    let trimmed = secret.trim();
+    if !trimmed.starts_with('{') {
+        return Ok(secret.to_string());
     }
-    call_remote_mcp(&found.url, &secret, tool, &params)
+    let Ok(bundle) = serde_json::from_str::<Value>(trimmed) else {
+        return Ok(secret.to_string());
+    };
+    let access = bundle.get("access_token").and_then(Value::as_str).unwrap_or("");
+    let refresh = bundle.get("refresh_token").and_then(Value::as_str).unwrap_or("");
+    let token_url = bundle.get("token_url").and_then(Value::as_str).unwrap_or("");
+    let expires_at = bundle.get("expires_at").and_then(Value::as_i64).unwrap_or(0);
+    if access.is_empty() && refresh.is_empty() {
+        return Ok(secret.to_string());
+    }
+    if !access.is_empty() && (expires_at <= 0 || crate::util::now_ms() + 60_000 < expires_at) {
+        return Ok(access.to_string());
+    }
+    if refresh.is_empty() || token_url.is_empty() {
+        return Ok(access.to_string());
+    }
+    if let Some(token) = cached_refreshed(refresh) {
+        return Ok(token);
+    }
+    let client_id = bundle.get("client_id").and_then(Value::as_str).unwrap_or("");
+    let client_secret = bundle.get("client_secret").and_then(Value::as_str).unwrap_or("");
+    let resource = bundle.get("resource").and_then(Value::as_str).unwrap_or("");
+    let (token, renewed_at) = refresh_provider_token(token_url, client_id, client_secret, refresh, resource)?;
+    store_refreshed(refresh, &token, renewed_at);
+    Ok(token)
+}
+
+fn refreshed_tokens() -> &'static Mutex<HashMap<String, (String, i64)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (String, i64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_refreshed(refresh: &str) -> Option<String> {
+    let cache = refreshed_tokens().lock().unwrap_or_else(|poison| poison.into_inner());
+    let (token, expires_at) = cache.get(refresh)?;
+    if *expires_at <= 0 || crate::util::now_ms() + 60_000 < *expires_at {
+        Some(token.clone())
+    } else {
+        None
+    }
+}
+
+fn store_refreshed(refresh: &str, access: &str, expires_at: i64) {
+    let mut cache = refreshed_tokens().lock().unwrap_or_else(|poison| poison.into_inner());
+    cache.insert(refresh.to_string(), (access.to_string(), expires_at));
+}
+
+fn refresh_form<'a>(client_id: &'a str, client_secret: &'a str, refresh_token: &'a str, resource: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut form = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("client_id", client_id),
+    ];
+    if !client_secret.trim().is_empty() {
+        form.push(("client_secret", client_secret));
+    }
+    if !resource.trim().is_empty() {
+        form.push(("resource", resource));
+    }
+    form
+}
+
+fn refresh_provider_token(token_url: &str, client_id: &str, client_secret: &str, refresh_token: &str, resource: &str) -> Result<(String, i64), String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| "The provider sign-in could not be renewed.".to_string())?;
+    let form = refresh_form(client_id, client_secret, refresh_token, resource);
+    let response = client
+        .post(token_url)
+        .form(&form)
+        .send()
+        .map_err(|_| "The provider sign-in could not be renewed.".to_string())?;
+    if !response.status().is_success() {
+        return Err("The provider sign-in expired. Reconnect it in the Marketplace.".to_string());
+    }
+    let body: Value = response.json().unwrap_or_else(|_| json!({}));
+    let token = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "The provider sign-in expired. Reconnect it in the Marketplace.".to_string())?;
+    let expires_in = body.get("expires_in").and_then(Value::as_i64).unwrap_or(3500).max(60);
+    Ok((token, crate::util::now_ms() + expires_in * 1000))
 }
 
 struct SavedMcp {
@@ -454,58 +614,199 @@ fn mcp_switch_off(conn: &Connection, id: &str, profile: &str) -> bool {
     enabled == Some(0)
 }
 
-fn mcp_secret(home: &Path, id: &str) -> Result<String, String> {
+fn mcp_secret(home: &Path, id: &str, unlocked: Option<&HashMap<String, String>>) -> Result<Option<String>, String> {
+    // An unlocked app keeps the decrypted vault in memory; the on-disk file
+    // stays encrypted, so reading secrets.json alone would lock every call out.
+    if let Some(secrets) = unlocked {
+        return Ok(real_secret(secrets.get(&format!("mcp:{id}"))));
+    }
     if home.join("secrets.vault").exists() {
         return Err("The vault is locked for Code Mode. Unlock it in Settings, then try the MCP call again.".into());
     }
-    let secrets = crate::vault::load_plaintext(home);
-    secrets.get(&format!("mcp:{id}")).cloned().ok_or_else(|| "No credential is stored for this server.".to_string())
+    Ok(real_secret(crate::vault::load_plaintext(home).get(&format!("mcp:{id}"))))
 }
 
-fn call_remote_mcp(url: &str, secret: &str, tool: &str, params: &Value) -> Result<Value, String> {
+/// A press of Connect used to store "web_direct" as the token. It never was one.
+fn real_secret(value: Option<&String>) -> Option<String> {
+    value
+        .filter(|secret| !secret.trim().is_empty() && !secret.trim().eq_ignore_ascii_case("web_direct"))
+        .cloned()
+}
+
+fn loopback_mcp_url(url: &str) -> bool {
+    let url = url.trim().to_ascii_lowercase();
+    url.starts_with("http://127.0.0.1")
+        || url.starts_with("https://127.0.0.1")
+        || url.starts_with("http://localhost")
+        || url.starts_with("https://localhost")
+        || url.starts_with("http://[::1]")
+        || url.starts_with("https://[::1]")
+}
+
+/// A Composio search returns a large schema and can take longer than a normal tool call.
+pub(crate) fn call_remote_mcp_budget(url: &str, secret: &str, tool: &str, params: &Value, timeout_secs: u64, max_bytes: u64) -> Result<Value, String> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|_| "The MCP client could not start.".to_string())?;
-    let body = json!({
+
+    // Streamable HTTP servers require an initialize handshake and carry the
+    // session in a header. Simple bridges answer tools/call directly, so a
+    // refused handshake falls back to a bare call instead of failing.
+    let mut session: Option<String> = None;
+    let init = json!({
         "jsonrpc": "2.0",
         "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "ronic-os", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    if let Ok(response) = mcp_post(&client, url, secret, None, &init) {
+        let status = response.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err("The MCP server rejected the stored credential.".into());
+        }
+        if response.status().is_success() {
+            let header = response.headers().get("mcp-session-id").and_then(|value| value.to_str().ok()).map(str::to_string);
+            if mcp_response(response, max_bytes, 1).is_some_and(|message| message.get("result").is_some()) {
+                session = header;
+                let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+                let _ = mcp_post(&client, url, secret, session.as_deref(), &note);
+            }
+        }
+    }
+
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
         "method": "tools/call",
         "params": { "name": tool, "arguments": params }
     });
-    let response = client
-        .post(url)
-        .header("Authorization", format!("Bearer {secret}"))
-        .header("Accept", "application/json, text/event-stream")
-        .json(&body)
-        .send()
-        .map_err(|_| format!("MCP server {url} did not answer."))?;
+    let response = mcp_post(&client, url, secret, session.as_deref(), &body)
+        .map_err(|_| "The MCP server did not answer.".to_string())?;
     let status = response.status();
-    let text = response.text().unwrap_or_default();
     if status.as_u16() == 401 || status.as_u16() == 403 {
         return Err("The MCP server rejected the stored credential.".into());
     }
     if !status.is_success() {
         return Err(format!("The MCP server returned {}. The tool call did not succeed.", status.as_u16()));
     }
-    let clipped: String = text.chars().take(4000).collect();
-    Ok(json!({ "status": status.as_u16(), "body": clipped }))
+    let message = mcp_response(response, max_bytes, 2)
+        .ok_or_else(|| "The MCP server did not return a complete reply for this tool call.".to_string())?;
+    if let Some(error) = message.get("error") {
+        let detail = error.get("message").and_then(Value::as_str).unwrap_or("unknown error");
+        return Err(format!("The MCP tool call failed: {detail}"));
+    }
+    let result = message.get("result").filter(|result| result.is_object())
+        .ok_or_else(|| "The MCP server returned an invalid tool result.".to_string())?;
+    if result["isError"].as_bool() == Some(true) {
+        let detail = result["content"].as_array()
+            .and_then(|items| items.iter().find_map(|item| item["text"].as_str()))
+            .unwrap_or("The server reported a tool error.");
+        return Err(format!("The MCP tool call failed: {detail}"));
+    }
+    Ok(result.clone())
+}
+
+fn mcp_host(url: &str) -> String {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+/// These hosts answered an initialize call with no credential.
+fn public_remote_mcp(url: &str) -> bool {
+    matches!(mcp_host(url).as_str(), "mcp.deepwiki.com" | "mcp.context7.com" | "huggingface.co")
+}
+
+/// Composio's consumer host ignores Authorization and x-api-key. Apollo and Exa read x-api-key.
+fn mcp_credential_header(url: &str, secret: &str) -> (String, String) {
+    let secret = secret.trim();
+    match mcp_host(url).as_str() {
+        "connect.composio.dev" if secret.starts_with("ck_") => ("x-consumer-api-key".into(), secret.to_string()),
+        "connect.composio.dev" if secret.starts_with("uak_") => ("x-user-api-key".into(), secret.to_string()),
+        "connect.composio.dev" => ("x-api-key".into(), secret.to_string()),
+        "mcp.apollo.io" | "mcp.exa.ai" => ("x-api-key".into(), secret.to_string()),
+        _ => ("Authorization".into(), format!("Bearer {secret}")),
+    }
+}
+
+fn mcp_post(client: &reqwest::blocking::Client, url: &str, secret: &str, session: Option<&str>, body: &Value) -> Result<reqwest::blocking::Response, reqwest::Error> {
+    let mut request = client
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .json(body);
+    // Loopback and public servers may run without a credential; only attach a real one.
+    if !secret.trim().is_empty() {
+        let (name, value) = mcp_credential_header(url, secret);
+        request = request.header(name, value);
+    }
+    if let Some(id) = session {
+        request = request.header("Mcp-Session-Id", id);
+    }
+    request.send()
+}
+
+fn mcp_response(response: reqwest::blocking::Response, max_bytes: u64, id: u64) -> Option<Value> {
+    use std::io::{BufReader, Read};
+    let sse = response.headers().get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
+    read_mcp_response(BufReader::new(response.take(max_bytes)), sse, id)
+}
+
+fn read_mcp_response(reader: impl std::io::BufRead, sse: bool, id: u64) -> Option<Value> {
+    let matching = |message: &Value| {
+        message["id"].as_u64() == Some(id) && (message.get("result").is_some() || message.get("error").is_some())
+    };
+    let reply = |value: Value| match value {
+        Value::Array(messages) => messages.into_iter().find(matching),
+        message => matching(&message).then_some(message),
+    };
+    if !sse {
+        return serde_json::from_reader(reader).ok().and_then(reply);
+    }
+    // Servers can keep streaming after sending the response for this request.
+    let mut event = String::new();
+    for line in reader.lines() {
+        let line = line.ok()?;
+        if let Some(data) = line.strip_prefix("data:") {
+            if !event.is_empty() {
+                event.push('\n');
+            }
+            event.push_str(data.strip_prefix(' ').unwrap_or(data));
+        } else if line.is_empty() && !event.is_empty() {
+            if let Some(message) = serde_json::from_str(&event).ok().and_then(reply) {
+                return Some(message);
+            }
+            event.clear();
+        }
+    }
+    serde_json::from_str(&event).ok().and_then(reply)
 }
 
 fn search_memory(conn: &Connection, query: &str) -> Value {
     let query = query.trim();
-    let rows = if query.is_empty() {
-        memory_rows(conn, "SELECT title, content_markdown FROM memory_items ORDER BY updated_at DESC LIMIT 8", params![])
-    } else {
-        let like = format!("%{}%", query.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-        memory_rows(
+    if query.is_empty() {
+        let rows = memory_rows(
             conn,
-            "SELECT title, content_markdown FROM memory_items WHERE lower(title) LIKE ?1 ESCAPE '\\' OR lower(content_markdown) LIKE ?1 ESCAPE '\\' ORDER BY updated_at DESC LIMIT 12",
-            params![like],
-        )
-    };
-    Value::Array(rows.into_iter().map(|(title, body)| json!({ "title": title, "excerpt": clip(&redact(&body), 180) })).collect())
+            "SELECT title, content_markdown FROM memory_items WHERE invalid_at IS NULL ORDER BY updated_at DESC LIMIT 8",
+            params![],
+        );
+        return Value::Array(rows.into_iter().map(|(title, body)| json!({ "title": title, "excerpt": clip(&redact(&body), 180) })).collect());
+    }
+    let hits = crate::memory::search_notes_for(conn, query, None, 12);
+    Value::Array(
+        hits.into_iter()
+            .map(|hit| json!({ "id": hit.id, "title": hit.title, "score": hit.score, "excerpt": clip(&redact(&hit.content), 220) }))
+            .collect(),
+    )
 }
 
 fn add_memory(conn: &Connection, fact: &str, title: &str) -> Result<Value, String> {
@@ -589,6 +890,12 @@ fn capability_rows(conn: &Connection, home: &Path) -> Vec<(String, String, Strin
         ("ronic-os".into(), "list_plugins".into(), "list_plugins()".into()),
         ("ronic-os".into(), "list_mcp".into(), "list_mcp()".into()),
         ("ronic-os".into(), "ronic_ask_peer_app".into(), "ronic_ask_peer_app(target: string, task: string)".into()),
+        ("ronic agent mesh".into(), "ronic_list_agents".into(), "ronic.agents.list()".into()),
+        ("ronic agent mesh".into(), "ronic_send_message".into(), "ronic.agents.sendMessage({target, message, conversationId?, replyTo?, requestId?})".into()),
+        ("ronic agent mesh".into(), "ronic_get_task".into(), "ronic.agents.getTask({taskId})".into()),
+        ("ronic agent mesh".into(), "ronic_get_conversation".into(), "ronic.agents.getConversation({conversationId, afterTaskId?})".into()),
+        ("ronic agent mesh".into(), "ronic_cancel_task".into(), "ronic.agents.cancelTask({taskId})".into()),
+        ("ronic agent mesh".into(), "ronic_agent_inbox".into(), "ronic.agents.inbox({result?})".into()),
         ("ronic-os".into(), "workspace_webapp".into(), "workspace_webapp(action: string, app?: string)".into()),
         ("ronic-os".into(), "desktop_app".into(), "desktop_app(action: string, app?: string, window?: string, markId?: number, match?: string, text?: string)".into()),
         ("ronic-os".into(), "som_click".into(), "som_click(mark_id: number)".into()),
@@ -699,7 +1006,18 @@ declare namespace ronic {\n\
     function haltStatus(): Promise<{ halted: boolean }>;\n\
   }\n\
   namespace acp {\n\
-    function askPeer(target: string, prompt: string): Promise<{ ticketId: string; executed: boolean; reply: string }>;\n\
+    function askPeer(target: string, prompt: string): Promise<{ ticketId: string; executed: boolean; reply: string | null; status?: agents.TaskState; taskId?: string; conversationId?: string }>;\n\
+  }\n\
+  namespace agents {\n\
+    type TaskState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';\n\
+    type Task = { taskId: string; conversationId: string; target: string; status: TaskState; message: string; replyTo: string | null; reply: string | null; error: string | null; expiresAt: number };\n\
+    type Agent = { id: string; name: string; kind: 'internal' | 'external'; handle?: string; status: 'available' | 'busy' | 'offline'; capabilities: string[]; active: boolean; canReceive: boolean; allowPeerCalls: boolean; reason?: string };\n\
+    function list(): Promise<{ agents: Agent[] }>;\n\
+    function sendMessage(input: { target: string; message: string; conversationId?: string; replyTo?: string; requestId?: string }): Promise<Task>;\n\
+    function getTask(input: { taskId: string }): Promise<Task>;\n\
+    function getConversation(input: { conversationId: string; afterTaskId?: string }): Promise<{ conversationId: string; tasks: Task[]; messages: Array<{ taskId: string; role: 'user' | 'assistant'; content: string }>; afterTaskId: string | null }>;\n\
+    function cancelTask(input: { taskId: string }): Promise<Task>;\n\
+    function inbox(input?: { result?: { taskId: string; reply?: string; error?: string } }): Promise<{ agentId: string; task: Task | null; runningTaskId?: string | null }>;\n\
   }\n\
   namespace contextCopy {\n\
     function pullLatest(): Promise<{ markdown: string }>;\n\
@@ -809,6 +1127,22 @@ mod tests {
     }
 
     #[test]
+    fn composio_consumer_key_uses_its_header() {
+        let (name, value) = mcp_credential_header("https://connect.composio.dev/mcp", "ck_example");
+        assert_eq!(name, "x-consumer-api-key");
+        assert_eq!(value, "ck_example");
+        assert_eq!(mcp_credential_header("https://connect.composio.dev/mcp", "uak_example").0, "x-user-api-key");
+        assert_eq!(mcp_credential_header("https://connect.composio.dev/mcp", "ak_project").0, "x-api-key");
+        assert_eq!(mcp_credential_header("https://mcp.apollo.io/mcp", "apollo_key").0, "x-api-key");
+        let (name, value) = mcp_credential_header("https://mcp.stripe.com", "sk_live_example");
+        assert_eq!(name, "Authorization");
+        assert_eq!(value, "Bearer sk_live_example");
+        assert!(public_remote_mcp("https://mcp.deepwiki.com/mcp"));
+        assert!(public_remote_mcp("https://huggingface.co/mcp"));
+        assert!(!public_remote_mcp("https://connect.composio.dev/mcp"));
+    }
+
+    #[test]
     fn ident_is_a_typescript_name() {
         assert_eq!(ident("Linear App"), "Linear_App");
         assert_eq!(ident("123"), "srv_123");
@@ -876,6 +1210,107 @@ mod tests {
         );
         assert!(dts.contains("function create_issue(params?: Record<string, unknown>): Promise<unknown>;"));
         assert!(!dts.contains("executed: false"));
+    }
+
+    #[test]
+    fn mcp_message_parses_json_and_sse() {
+        let json = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}"#;
+        let message = read_mcp_response(json.as_bytes(), false, 2).unwrap();
+        assert_eq!(message.pointer("/result/content/0/text").unwrap(), "ok");
+        assert!(read_mcp_response(json.as_bytes(), false, 1).is_none());
+
+        let sse = "event: message\ndata: [{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}},\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}]\n\n";
+        assert_eq!(read_mcp_response(sse.as_bytes(), true, 2).unwrap()["result"]["ok"], true);
+
+        let stream = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"boom\"}}\n\n";
+        let error = read_mcp_response(stream.as_bytes(), true, 2).unwrap();
+        assert_eq!(error.pointer("/error/message").unwrap(), "boom");
+
+        let trailing = "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}";
+        assert!(read_mcp_response(trailing.as_bytes(), true, 2).is_some());
+        assert!(read_mcp_response(b"not json".as_slice(), false, 2).is_none());
+        assert!(read_mcp_response(b"".as_slice(), true, 2).is_none());
+    }
+
+    #[test]
+    fn mcp_tool_error_arrives_before_the_stream_closes() {
+        use crate::workspace_bridge::{read_request, write_response};
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::mpsc::channel;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (ready, waiting) = channel();
+        let (release, finish) = channel();
+        let server = std::thread::spawn(move || {
+            for method in ["initialize", "notifications/initialized", "tools/call"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let (_, _, body) = read_request(&mut socket).unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["method"], method);
+                match method {
+                    "initialize" => write_response(&mut socket, 200, "application/json", br#"{"jsonrpc":"2.0","id":1,"result":{}}"#).unwrap(),
+                    "notifications/initialized" => write_response(&mut socket, 204, "application/json", b"").unwrap(),
+                    _ => {
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+                        socket.write_all(b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"Demo tool refused\"}]}}\r\n\r\n").unwrap();
+                        ready.send(Instant::now()).unwrap();
+                        finish.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                }
+            }
+        });
+        let result = call_remote_mcp_budget(&url, "", "demo", &json!({}), 2, 4096);
+        let elapsed = waiting.recv_timeout(Duration::from_secs(2)).unwrap().elapsed();
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(1) && matches!(&result, Err(message) if message.contains("Demo tool refused")),
+            "MCP result after {elapsed:?}: {result:?}",
+        );
+    }
+
+    #[test]
+    fn oauth_bundle_renews_only_when_needed() {
+        let fresh = r#"{"access_token":"ya29.fresh","refresh_token":"1//r","expires_at":9999999999999,"token_url":"https://oauth2.googleapis.com/token","client_id":"cid","client_secret":"sec"}"#;
+        assert_eq!(oauth_access_token(fresh).unwrap(), "ya29.fresh");
+        let durable = r#"{"access_token":"durable","refresh_token":"","expires_at":0,"token_url":"","client_id":"","client_secret":""}"#;
+        assert_eq!(oauth_access_token(durable).unwrap(), "durable");
+        assert_eq!(oauth_access_token("ya29.plain").unwrap(), "ya29.plain");
+        let expired = r#"{"access_token":"ya29.old","refresh_token":"","expires_at":1,"token_url":"https://example.com/token","client_id":"c","client_secret":""}"#;
+        assert_eq!(oauth_access_token(expired).unwrap(), "ya29.old");
+        let form = refresh_form("cid", "", "1//r", "https://mcp.notion.com/mcp");
+        assert!(form.iter().any(|(key, value)| *key == "resource" && *value == "https://mcp.notion.com/mcp"));
+        assert!(!refresh_form("cid", "sec", "1//r", "  ").iter().any(|(key, _)| *key == "resource"));
+    }
+
+    #[test]
+    fn refreshed_token_cache_is_time_bounded() {
+        store_refreshed("refresh-key", "access-live", crate::util::now_ms() + 120_000);
+        assert_eq!(cached_refreshed("refresh-key").as_deref(), Some("access-live"));
+        store_refreshed("refresh-key", "access-stale", 1);
+        assert_eq!(cached_refreshed("refresh-key"), None);
+    }
+
+    #[test]
+    fn mcp_secret_reads_the_unlocked_vault() {
+        let home = std::env::temp_dir().join(format!("ronic-mcp-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("secrets.vault"), "encrypted").unwrap();
+        let mut secrets = HashMap::new();
+        secrets.insert("mcp:notion".to_string(), "secret_token".to_string());
+        assert_eq!(mcp_secret(&home, "notion", Some(&secrets)).unwrap().as_deref(), Some("secret_token"));
+        assert!(mcp_secret(&home, "notion", None).unwrap_err().contains("locked"));
+        assert_eq!(mcp_secret(&home, "missing", Some(&secrets)).unwrap(), None);
+        let mut legacy = HashMap::new();
+        legacy.insert("mcp:notion".to_string(), "web_direct".to_string());
+        assert_eq!(mcp_secret(&home, "notion", Some(&legacy)).unwrap(), None);
+        assert!(loopback_mcp_url("http://127.0.0.1:3001/mcp"));
+        assert!(loopback_mcp_url("http://localhost/mcp"));
+        assert!(!loopback_mcp_url("https://mcp.notion.com/mcp"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

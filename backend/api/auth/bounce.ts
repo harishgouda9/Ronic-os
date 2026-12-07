@@ -45,7 +45,7 @@ const HTML = `<!doctype html>
 </body>
 </html>`;
 
-export default async function handler(_request: Request): Promise<Response> {
+export async function GET(_request: Request): Promise<Response> {
   return new Response(HTML, {
     status: 200,
     headers: {

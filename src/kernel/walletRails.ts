@@ -4,8 +4,12 @@ export type SupportedChain =
   | "solana"
   | "arbitrum"
   | "polygon"
+  | "optimism"
+  | "avalanche"
+  | "bsc"
   | "hyperliquid"
   | "stripe"
+  | "card"
   | "razorpay";
 
 export interface ConnectedWallet {
@@ -86,6 +90,36 @@ export const CHAIN_META: Record<SupportedChain, ChainMetadata> = {
     placeholder: "0x...",
     defaultNote: "Polygon PoS stablecoin rails",
   },
+  optimism: {
+    name: "Optimism",
+    currency: "ETH",
+    iconClass: "bg-red-50 text-red-600 border-red-100",
+    badgeClass: "bg-red-50 text-red-700 border-red-200/80",
+    railKey: "crypto_x402",
+    explorerBase: "https://optimistic.etherscan.io/address/",
+    placeholder: "0x...",
+    defaultNote: "Optimism mainnet balance read",
+  },
+  avalanche: {
+    name: "Avalanche C-Chain",
+    currency: "AVAX",
+    iconClass: "bg-rose-50 text-rose-600 border-rose-100",
+    badgeClass: "bg-rose-50 text-rose-700 border-rose-200/80",
+    railKey: "crypto_x402",
+    explorerBase: "https://snowtrace.io/address/",
+    placeholder: "0x...",
+    defaultNote: "Avalanche C-Chain balance read",
+  },
+  bsc: {
+    name: "BNB Smart Chain",
+    currency: "BNB",
+    iconClass: "bg-yellow-50 text-yellow-700 border-yellow-100",
+    badgeClass: "bg-yellow-50 text-yellow-800 border-yellow-200/80",
+    railKey: "crypto_x402",
+    explorerBase: "https://bscscan.com/address/",
+    placeholder: "0x...",
+    defaultNote: "BNB Chain balance read. USDC on this chain is Binance-Peg, 18 decimals.",
+  },
   hyperliquid: {
     name: "Hyperliquid L1 & DEX Quant",
     currency: "USDC",
@@ -97,14 +131,24 @@ export const CHAIN_META: Record<SupportedChain, ChainMetadata> = {
     defaultNote: "Sub-ms WebSocket orderbook & perp/spot router · 5 bps rebate",
   },
   stripe: {
-    name: "Stripe Virtual Agent Cards",
+    name: "Stripe balance",
     currency: "USD",
     iconClass: "bg-fuchsia-50 text-fuchsia-600 border-fuchsia-100",
     badgeClass: "bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200/80",
     railKey: "stripe_card",
-    explorerBase: "https://dashboard.stripe.com/issuing",
-    placeholder: "acct_... or Card Holder ID",
-    defaultNote: "Single-use programmable virtual cards for browser tasks",
+    explorerBase: "https://dashboard.stripe.com/balance",
+    placeholder: "acct_...",
+    defaultNote: "Stripe account balance. No charge is created.",
+  },
+  card: {
+    name: "Credit card",
+    currency: "USD",
+    iconClass: "bg-sky-50 text-sky-700 border-sky-100",
+    badgeClass: "bg-sky-50 text-sky-800 border-sky-200/80",
+    railKey: "stripe_card",
+    explorerBase: "https://dashboard.stripe.com/issuing/cards/",
+    placeholder: "ic_… or leave empty",
+    defaultNote: "Stripe Issuing card. The card number is not stored, and no charge is created.",
   },
   razorpay: {
     name: "RazorpayX INR UPI Rail (₹)",
@@ -121,12 +165,21 @@ export const CHAIN_META: Record<SupportedChain, ChainMetadata> = {
 export function validateWalletAddress(chain: SupportedChain, address: string): { valid: boolean; reason?: string } {
   const trimmed = address.trim();
   if (!trimmed) {
-    return { valid: false, reason: "Address cannot be empty" };
+    return chain === "card" ? { valid: true } : { valid: false, reason: "Address cannot be empty" };
   }
 
-  if (["base", "ethereum", "arbitrum", "polygon", "hyperliquid"].includes(chain)) {
+  if (["base", "ethereum", "arbitrum", "polygon", "hyperliquid", "optimism", "avalanche", "bsc"].includes(chain)) {
     if (!trimmed.startsWith("0x") || trimmed.length < 10) {
       return { valid: false, reason: "EVM / Hex address must start with 0x" };
+    }
+  } else if (chain === "card") {
+    if (!trimmed) return { valid: true };
+    const compact = trimmed.replace(/[\s-]/g, "");
+    if (/^\d{13,19}$/.test(compact)) {
+      return { valid: false, reason: "Paste the Stripe card id (ic_…), not the card number." };
+    }
+    if (!/^ic_[A-Za-z0-9_]+$/.test(trimmed)) {
+      return { valid: false, reason: "A credit card connects by its Stripe Issuing id (ic_…)." };
     }
   } else if (chain === "solana") {
     if (trimmed.length < 32 || trimmed.length > 44) {

@@ -1,3 +1,4 @@
+import { McpApprovals } from "../ui/McpApprovals";
 import { useEffect, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -35,6 +36,7 @@ interface TunnelInfo {
   binaryPresent: boolean;
   downloading: boolean;
   running: boolean;
+  edgeOk: boolean;
   publicUrl: string;
   publicMcpUrl: string;
   sinceMs: number;
@@ -52,7 +54,20 @@ interface MeshStatus {
   dtsTokens: number;
   rawSchemaTokens: number;
   apps: MeshApp[];
+  agents: MeshAgent[];
   tunnel: TunnelInfo;
+}
+
+interface MeshAgent {
+  id: string;
+  name: string;
+  handle?: string;
+  kind: "internal" | "external";
+  status: "available" | "busy" | "offline";
+  capabilities: string[];
+  active: boolean;
+  allowPeerCalls: boolean;
+  reason?: string;
 }
 
 interface CodeModeBundle {
@@ -246,9 +261,10 @@ export default function UniversalMcpAcpMeshStudio() {
   }, [tab, desktop]);
 
   const apps = status?.apps ?? [];
+  const agents = (status?.agents ?? []).filter((agent) => agent.kind === "internal" || agent.capabilities.includes("inbox"));
   const tunnel = status?.tunnel ?? null;
   const visible = apps.filter((app) => filter === "all" || app.kind === filter);
-  const bridged = apps.filter((app) => app.autoConnected).length;
+  const enabledApps = apps.filter((app) => app.autoConnected).length;
   const dtsTokens = status?.dtsTokens ?? bundle?.tokenCountEstimate ?? 0;
   const rawTokens = status?.rawSchemaTokens ?? bundle?.rawMcpSchemaTokens ?? 0;
   const saved = savedPercent(dtsTokens, rawTokens);
@@ -334,13 +350,13 @@ export default function UniversalMcpAcpMeshStudio() {
             <div className="min-w-0">
               <div className="flex items-center gap-2.5 flex-wrap">
                 <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">Universal MCP &amp; ACP mesh</h1>
-                <Chip tone={bridged > 0 ? "emerald" : "slate"}>
-                  <span className={`w-1.5 h-1.5 rounded-full ${bridged > 0 ? "bg-emerald-500" : "bg-slate-400"}`} />
-                  {bridged}/{apps.length || 0} MARKED CONNECTED
+                <Chip tone={enabledApps > 0 ? "emerald" : "slate"}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${enabledApps > 0 ? "bg-emerald-500" : "bg-slate-400"}`} />
+                  {enabledApps}/{apps.length || 0} ENABLED IN MESH
                 </Chip>
               </div>
               <p className="text-xs text-slate-500 mt-1.5 max-w-2xl leading-relaxed">
-                Desktop apps and CLIs on this computer are auto-connected to the local MCP hub at launch (the button re-runs the same idempotent write). Signing into ChatGPT or Claude here is a normal site chat — the workspace context is attached to messages, but the site itself never speaks MCP. Real MCP for web harnesses goes through the public tunnel, which also starts automatically: register the URL in the harness's own connector settings and watch the handshake evidence. Peer calls are stored as tickets. Code Mode interprets <span className="font-mono">await ronic.*</span> TypeScript in the host. It does not evaluate JavaScript in Node or Bun.
+                Ronic OS connects supported desktop apps and CLIs to the local MCP hub at launch. Web apps connect through the public tunnel and their approved connector. Use agent IDs to send messages, follow ongoing tasks, and continue conversations.
               </p>
               <p className="text-[11px] font-mono text-emerald-700 mt-2">{banner}</p>
             </div>
@@ -438,6 +454,11 @@ export default function UniversalMcpAcpMeshStudio() {
 
                   {tunnel?.running ? (
                     <div className="space-y-2.5">
+                      {!tunnel.edgeOk ? (
+                        <p className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-[11px] text-amber-800">
+                          The stable www.ronicos.com door is not answering for this computer, so the URL below is this tunnel's direct address. Copy this address into the connector. It changes when the tunnel restarts. {tunnel.note}
+                        </p>
+                      ) : null}
                       <div className="flex flex-wrap items-center gap-2">
                         <code
                           className="min-w-0 flex-1 truncate rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-[11px] text-slate-700"
@@ -449,7 +470,6 @@ export default function UniversalMcpAcpMeshStudio() {
                           type="button"
                           disabled={!desktop || busy}
                           onClick={() => {
-                            void invoke("mesh_arm_connector").catch(() => undefined);
                             void copyText(tunnel.publicMcpUrl).then((ok) => {
                               setCopied(ok);
                               if (ok) window.setTimeout(() => setCopied(false), 2500);
@@ -469,35 +489,23 @@ export default function UniversalMcpAcpMeshStudio() {
                           Stop tunnel
                         </button>
                       </div>
+                      {desktop && <McpApprovals onMessage={setBanner} />}
                       <p className={`font-mono text-[11px] ${tunnel.lastMcpCallMs >= tunnel.sinceMs ? "text-emerald-700 font-semibold" : "text-slate-400"}`}>
                         Last MCP call through the public URL: {ageOf(tunnel.lastMcpCallMs)} — {tunnel.lastMcpCallMs >= tunnel.sinceMs ? "a harness reached this computer over MCP" : "none since the tunnel started; register the URL in a harness and it will appear here"}
                       </p>
                       <div className="flex flex-wrap gap-2 border-t border-slate-100 pt-2.5">
-                        <button
-                          type="button"
-                          disabled={!desktop || busy}
-                          onClick={() => void openSetup("chatgpt_web")}
-                          className="text-xs font-semibold px-3.5 py-1.5 rounded-full border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-all cursor-pointer active:scale-95 disabled:opacity-40 flex items-center gap-1"
-                        >
-                          <ExternalLink size={10} /> Open ChatGPT connector settings
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!desktop || busy}
-                          onClick={() => void openSetup("claude_web")}
-                          className="text-xs font-semibold px-3.5 py-1.5 rounded-full border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-all cursor-pointer active:scale-95 disabled:opacity-40 flex items-center gap-1"
-                        >
-                          <ExternalLink size={10} /> Open Claude connectors
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!desktop || busy}
-                          onClick={() => void openSetup("grok_web")}
-                          className="text-xs font-semibold px-3.5 py-1.5 rounded-full border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-all cursor-pointer active:scale-95 disabled:opacity-40 flex items-center gap-1"
-                        >
-                          <ExternalLink size={10} /> Open Grok settings
-                        </button>
-                        <span className="self-center text-[11px] text-slate-400">Paste the copied URL there. When the harness saves it, the line above turns green.</span>
+                        {["ChatGPT", "Claude", "Gemini", "Grok"].map((name) => (
+                          <button
+                            key={name}
+                            type="button"
+                            disabled={!desktop || busy}
+                            onClick={() => void openSetup(name.toLowerCase() + "_web")}
+                            className="text-xs font-semibold px-3.5 py-1.5 rounded-full border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-all cursor-pointer active:scale-95 disabled:opacity-40 flex items-center gap-1"
+                          >
+                            <ExternalLink size={10} /> Open {name} settings
+                          </button>
+                        ))}
+                        <span className="self-center text-[11px] text-slate-400">Paste the URL there and approve the matching code here. The timestamp updates when the client calls MCP.</span>
                       </div>
                     </div>
                   ) : tunnel?.binaryPresent ? (
@@ -510,7 +518,7 @@ export default function UniversalMcpAcpMeshStudio() {
                       >
                         Start public tunnel
                       </button>
-                      <span className="text-[11px] text-slate-400">Opens a private hop to this computer. ChatGPT's server URL stays https://ronicos.vercel.app/mcp.</span>
+                      <span className="text-[11px] text-slate-400">Opens a private hop to this computer. The stable door URL is used when it answers; otherwise the direct tunnel URL is shown.</span>
                     </div>
                   ) : (
                     <p className="text-[11px] text-slate-400">Install cloudflared above to give ChatGPT and Claude a real MCP path to this computer.</p>
@@ -523,7 +531,7 @@ export default function UniversalMcpAcpMeshStudio() {
                 <div className="flex items-center justify-between gap-3 px-2 flex-wrap">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">Mesh apps</h2>
                   <span className="text-[11px] font-mono text-slate-400">
-                    MCP {status?.mcpEndpoint || "—"} · alias {status?.mcpAlias || "—"} · ACP {status?.acpEndpoint || "—"}
+                    MCP {status?.mcpEndpoint || "—"} · alias {status?.mcpAlias || "—"} · Peer inbox {status?.acpEndpoint || "—"}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar px-2 flex-wrap">
@@ -556,6 +564,49 @@ export default function UniversalMcpAcpMeshStudio() {
                   ))}
                 </div>
               </div>
+
+              <section className="space-y-2" aria-labelledby="mesh-agent-directory">
+                <div className="flex items-center justify-between px-2">
+                  <h2 id="mesh-agent-directory" className="text-xs font-bold uppercase tracking-wider text-slate-500">Agent directory</h2>
+                  <button
+                    type="button"
+                    onClick={() => void refresh().catch((error: unknown) => setBanner(String(error)))}
+                    disabled={!desktop || busy}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 disabled:opacity-40"
+                  >
+                    <RefreshCw size={12} aria-hidden="true" /> Refresh agents
+                  </button>
+                </div>
+                <ul className="divide-y divide-slate-100 rounded-2xl border border-slate-100 bg-white">
+                  {agents.map((agent) => (
+                    <li key={agent.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-800">
+                          {agent.name}
+                          <Chip tone={agent.status === "available" ? "emerald" : agent.status === "busy" ? "amber" : "slate"}>
+                            {agent.status}{agent.active ? " · active bot" : ""}
+                          </Chip>
+                        </div>
+                        <div className="break-all font-mono text-[11px] text-slate-600">{agent.handle ? agent.handle + " · " : ""}{agent.id}</div>
+                        {agent.reason ? <div className="text-xs text-slate-600">{agent.reason}</div> : null}
+                      </div>
+                      {agent.kind === "internal" ? (
+                        <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
+                          <input
+                            type="checkbox"
+                            aria-label={"Allow peer calls to " + agent.name}
+                            checked={agent.allowPeerCalls}
+                            disabled={!desktop || busy}
+                            onChange={(event) => void setFlag({ appId: agent.id, field: "allowPeerCalls", value: event.currentTarget.checked })}
+                          />
+                          Allow peer calls
+                        </label>
+                      ) : null}
+                    </li>
+                  ))}
+                  {agents.length === 0 ? <li className="px-4 py-3 text-xs text-slate-600">No bot profiles or registered inbox agents.</li> : null}
+                </ul>
+              </section>
 
               {/* Cross-app relay */}
               <div className="space-y-2">
@@ -610,6 +661,10 @@ export default function UniversalMcpAcpMeshStudio() {
             </>
           ) : (
             /* Code Mode tab */
+            <div className="space-y-3">
+            <p className="text-xs text-slate-500 leading-relaxed max-w-3xl">
+              The declaration on the left is what a model writes against. One script can chain memory, skills, and another app, and the host runs it on this computer. The script never runs in Node or Bun, and a remote key stays in the vault.
+            </p>
             <div className="grid min-h-[420px] grid-cols-1 gap-3 lg:grid-cols-2">
               <div className="bg-slate-50/50 rounded-3xl border border-slate-100/80 overflow-hidden flex flex-col">
                 <div className="flex items-center justify-between px-4 py-3 border-b border-slate-100">
@@ -648,15 +703,16 @@ export default function UniversalMcpAcpMeshStudio() {
                 </pre>
               </div>
             </div>
+            </div>
           )}
         </div>
 
         {/* ─── FOOTER STATUS BAR ─── */}
         <div className="px-6 py-3 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
           <div className="flex items-center gap-2 truncate pr-4">
-            <span className={`w-2 h-2 rounded-full shrink-0 ${bridged > 0 ? "bg-emerald-500" : "bg-slate-300"}`} />
+            <span className={`w-2 h-2 rounded-full shrink-0 ${enabledApps > 0 ? "bg-emerald-500" : "bg-slate-300"}`} />
             <span className="truncate">
-              {bridged > 0 ? `${bridged} of ${apps.length} apps bridged to the local MCP hub` : "Connect apps on this computer to bridge them into the mesh"}
+              {enabledApps > 0 ? `${enabledApps} of ${apps.length} apps enabled in the mesh` : "Connect apps on this computer to bridge them into the mesh"}
             </span>
           </div>
           <div className="shrink-0 flex items-center gap-3 text-[11px] font-medium text-slate-400">
@@ -765,7 +821,7 @@ function MeshAppCard({
                 : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
             }`}
           >
-            {app.autoConnected ? "Connected" : "Mark connected"}
+            {app.autoConnected ? "Mesh enabled" : "Enable mesh"}
           </button>
         </div>
       </div>

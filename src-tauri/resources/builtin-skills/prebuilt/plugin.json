@@ -1,0 +1,6 @@
+{
+  "name": "hyperframes",
+  "description": "Pins the HyperFrames CLI release that matches the bundled video skills.",
+  "version": "0.9.80",
+  "license": "Apache-2.0"
+}

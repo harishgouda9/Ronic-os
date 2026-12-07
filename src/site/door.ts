@@ -1,4 +1,4 @@
-export const MCP_URL = "https://ronicos.vercel.app/mcp";
+export const MCP_URL = "https://www.ronicos.com/mcp";
 
 export type DoorStatus = { ok: boolean; detail: string };
 
@@ -27,8 +27,14 @@ function messageOf(error: unknown): string {
   return typeof message === "string" ? message : "";
 }
 
-export function doorStatus(status: number, text: string): DoorStatus {
+export function doorStatus(status: number, text: string, challenge = ""): DoorStatus {
   const body = firstJson(text);
+  // A computer is connected when the alias answers 401: the door reached the
+  // tunnel and the bridge refused the unauthenticated probe. ChatGPT and
+  // Claude still need the connector's own authorization to list tools.
+  if (status === 401 && body?.error === "unauthorized" && /\bBearer\b.*\bresource_metadata="/i.test(challenge)) {
+    return { ok: true, detail: "The desktop is reachable. Complete OAuth in your app to use its tools." };
+  }
   if (body && typeof body.error === "string" && body.error.trim()) return { ok: false, detail: body.error.trim() };
   const rpc = messageOf(body?.error);
   if (rpc) return { ok: false, detail: rpc };
@@ -40,7 +46,6 @@ export function doorStatus(status: number, text: string): DoorStatus {
     const version = typeof info.version === "string" && info.version ? ` ${info.version}` : "";
     return { ok: true, detail: `${info.name}${version}` };
   }
-  if (status >= 200 && status < 300 && result && typeof result === "object") return { ok: true, detail: "connected" };
   if (!text.trim() || text.trim().startsWith("<")) return { ok: false, detail: `The door answered HTTP ${status}.` };
   return { ok: false, detail: text.trim().slice(0, 180) };
 }

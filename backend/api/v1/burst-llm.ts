@@ -2,36 +2,43 @@
 //
 // When every personal subscription is at its 5-hour cap, the desktop falls
 // back to Burst Compute: this proxy calls OpenRouter with the wholesale key
-// and debits compute_wallets at cost + 20% (blueprint stream 5).
+// and debits compute_wallets at cost + 20%. The hold is taken before the
+// upstream call. A failed call is credited back. A missing usage block keeps
+// the hold so a reply is never free.
 
-import { bad, json } from "../_lib/http";
-import { rpc, selectOne, serviceConfigured, userIdFromToken } from "../_lib/supabase";
-
-type ChatMessage = { role: "system" | "user" | "assistant"; content: string };
+import { chargeMicroUsd, ratesFor, reserveMicroUsd } from "../_lib/billingRails.js";
+import { bad, json } from "../_lib/http.js";
+import { rpc, selectRow, serviceConfigured, userIdFromToken } from "../_lib/supabase.js";
 
 type Body = {
   model?: string;
-  messages?: ChatMessage[];
-  maxTokens?: number;
+  messages?: { role?: string; content?: unknown }[];
+  maxTokens?: unknown;
 };
 
-// USD per 1M tokens (prompt/completion), matching OpenRouter's published
-// rates for the wholesale models the blueprint names. Update these when a
-// provider changes list prices; reconcile against the OpenRouter dashboard.
-const MODEL_RATES_USD_PER_MTOK: Record<string, [number, number]> = {
-  "deepseek/deepseek-chat": [0.14, 0.28],
-  "deepseek/deepseek-reasoner": [0.55, 2.21],
-  "qwen/qwen-2.5-72b-instruct": [0.35, 0.4],
-  "amazon/nova-pro-v1": [0.8, 3.2],
-  "meta-llama/llama-3.3-70b-instruct": [0.12, 0.3],
-};
+function messageText(content: unknown): string | null {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return null;
+  let text = "";
+  for (const part of content) {
+    if (!part || typeof part !== "object") return null;
+    const record = part as { type?: unknown; text?: unknown };
+    if (record.type === "text" && typeof record.text === "string") text += record.text;
+    else return null;
+  }
+  return text;
+}
 
-const FALLBACK_RATE: [number, number] = [0.5, 1.5];
-const MARKUP_NUM = 6; // +20% markup => price * 6/5
-const MARKUP_DEN = 5;
-const MIN_BALANCE_MICRO_USD = 100_000; // refuse calls that would leave < $0.10
+function cappedTokens(value: unknown): number {
+  const parsed = typeof value === "number" ? value : 1024;
+  if (!Number.isFinite(parsed)) return 1024;
+  return Math.min(Math.max(Math.floor(parsed), 1), 8192);
+}
 
-export default async function handler(request: Request): Promise<Response> {
+const MIN_BALANCE_MICRO_USD = 100_000; // refuse calls that would start below $0.10
+const PROMPT_CHAR_CAP = 200_000;
+
+export async function POST(request: Request): Promise<Response> {
   if (request.method !== "POST") return bad("POST only", 405);
   if (!serviceConfigured()) return bad("supabase service role not configured", 503);
 
@@ -46,73 +53,138 @@ export default async function handler(request: Request): Promise<Response> {
   const model = (body.model ?? "").trim();
   const messages = Array.isArray(body.messages) ? body.messages : [];
   if (!model || messages.length === 0) return bad("model and messages are required");
+  const rates = ratesFor(model);
+  if (!rates) return bad("unknown model", 400);
 
-  const wallet = await selectOne<{ balance_micro_usd: number }>(
-    "compute_wallets",
-    `user_id=eq.${userId}&select=balance_micro_usd`,
-  );
-  const balance = wallet?.balance_micro_usd ?? 0;
-  if (balance < MIN_BALANCE_MICRO_USD) {
-    return json(402, { error: "BURST_WALLET_LOW", balanceMicroUsd: balance, minMicroUsd: MIN_BALANCE_MICRO_USD });
+  const parts: string[] = [];
+  for (const message of messages) {
+    const text = messageText(message.content);
+    if (text === null) return bad("messages must be text", 400);
+    parts.push(text);
+  }
+  const prompt = parts.join("");
+  if (prompt.length > PROMPT_CHAR_CAP) return bad("prompt is too large", 413);
+  const maxTokens = cappedTokens(body.maxTokens);
+  const reserve = reserveMicroUsd(prompt.length, maxTokens, rates);
+
+  let balance: number;
+  try {
+    const wallet = await selectRow<{ balance_micro_usd: number }>(
+      "compute_wallets",
+      `user_id=eq.${encodeURIComponent(userId)}&select=balance_micro_usd`,
+    );
+    balance = wallet?.balance_micro_usd ?? 0;
+  } catch (error) {
+    console.error("burst balance read failed:", error);
+    return bad("wallet balance could not be read", 503);
+  }
+  if (balance < MIN_BALANCE_MICRO_USD || balance < reserve) {
+    return json(402, { error: "BURST_WALLET_LOW", balanceMicroUsd: balance, minMicroUsd: Math.max(MIN_BALANCE_MICRO_USD, reserve) });
   }
 
-  const upstream = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${key}`,
-      "content-type": "application/json",
-      "http-referer": process.env.APP_ORIGIN ?? "https://ronic.os",
-      "x-title": "Ronic OS Burst Compute",
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      max_tokens: Math.min(Math.max(body.maxTokens ?? 1024, 1), 8192),
-    }),
-  });
-  const payload = (await upstream.json()) as {
+  let remaining: number;
+  try {
+    remaining = await rpc<number>("debit_wallet", {
+      p_user_id: userId,
+      p_micro_usd: reserve,
+      p_min_balance: 0,
+    });
+  } catch (error) {
+    console.error("burst reserve failed:", error);
+    return json(402, { error: "BURST_WALLET_LOW", balanceMicroUsd: balance, minMicroUsd: reserve });
+  }
+
+  let upstream: Response;
+  try {
+    upstream = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${key}`,
+        "content-type": "application/json",
+        "http-referer": process.env.APP_ORIGIN || "https://www.ronicos.com",
+        "x-title": "Ronic OS Burst Compute",
+      },
+      body: JSON.stringify({ model, messages, max_tokens: maxTokens }),
+    });
+  } catch (error) {
+    await refundReserve(userId, reserve, error);
+    return bad("upstream model call failed", 502);
+  }
+
+  const payload = (await upstream.json().catch(() => ({}))) as {
     choices?: { message?: { content?: string } }[];
     usage?: { prompt_tokens?: number; completion_tokens?: number };
     error?: { message?: string };
   };
-  if (!upstream.ok || payload.error) {
+  const reply = payload.choices?.[0]?.message?.content ?? "";
+  const usage = payload.usage;
+  const hasUsage = Boolean(usage && (Number.isFinite(usage.prompt_tokens) || Number.isFinite(usage.completion_tokens)));
+  if (!upstream.ok || payload.error || (!reply && !hasUsage)) {
+    await refundReserve(userId, reserve, payload.error?.message ?? upstream.status);
     return bad(payload.error?.message ?? `upstream model call failed (${upstream.status})`, 502);
   }
-  const reply = payload.choices?.[0]?.message?.content ?? "";
-  if (!reply) return bad("upstream returned an empty completion", 502);
 
-  // Cost accounting in whole micro-USD. Estimates use the rate table; the
-  // 20% margin covers provider drift and is reconciled from the dashboard.
-  const [inRate, outRate] = MODEL_RATES_USD_PER_MTOK[model] ?? FALLBACK_RATE;
-  const promptTokens = payload.usage?.prompt_tokens ?? 0;
-  const completionTokens = payload.usage?.completion_tokens ?? 0;
-  const costMicro =
-    Math.ceil(((promptTokens * inRate + completionTokens * outRate) / 1_000_000) * 1_000_000);
-  const chargeMicro = Math.ceil((costMicro * MARKUP_NUM) / MARKUP_DEN);
-
-  let remaining = balance;
-  try {
-    remaining = await rpc<number>("debit_wallet", {
-      p_user_id: userId,
-      p_micro_usd: chargeMicro,
-      p_min_balance: 0,
-    });
-  } catch (error) {
-    // The completion was already produced; log loudly so the ledger can be
-    // reconciled even if the debit raced a concurrent call to zero.
-    console.error("burst debit failed after completion:", error, { userId, model, chargeMicro });
+  if (!hasUsage) {
     return json(200, {
       reply,
-      chargedMicroUsd: 0,
-      balanceMicroUsd: balance,
-      ledgerWarning: "debit failed — reconcile manually",
+      chargedMicroUsd: reserve,
+      balanceMicroUsd: remaining,
     });
   }
 
+  const actual = chargeMicroUsd(usage?.prompt_tokens ?? 0, usage?.completion_tokens ?? 0, rates[0], rates[1]);
+  const settled = await settleHold(userId, reserve, remaining, actual);
+  if (settled.unpaid) {
+    return json(402, {
+      error: "BURST_WALLET_LOW",
+      chargedMicroUsd: settled.charged,
+      balanceMicroUsd: settled.balance,
+    });
+  }
   return json(200, {
     reply,
-    usage: { promptTokens, completionTokens },
-    chargedMicroUsd: chargeMicro,
-    balanceMicroUsd: remaining,
+    usage: {
+      promptTokens: Math.max(0, usage?.prompt_tokens ?? 0),
+      completionTokens: Math.max(0, usage?.completion_tokens ?? 0),
+    },
+    chargedMicroUsd: settled.charged,
+    balanceMicroUsd: settled.balance,
   });
+}
+
+async function refundReserve(userId: string, reserve: number, reason: unknown): Promise<void> {
+  try {
+    await rpc("credit_wallet", { p_user_id: userId, p_micro_usd: reserve });
+  } catch (error) {
+    console.error("burst reserve credit failed:", error, { userId, reserve, reason });
+  }
+}
+
+async function settleHold(
+  userId: string,
+  reserve: number,
+  remaining: number,
+  actual: number,
+): Promise<{ charged: number; balance: number; unpaid?: boolean }> {
+  if (actual === reserve) return { charged: reserve, balance: remaining };
+  if (actual < reserve) {
+    try {
+      const balance = await rpc<number>("credit_wallet", { p_user_id: userId, p_micro_usd: reserve - actual });
+      return { charged: actual, balance };
+    } catch (error) {
+      console.error("burst refund failed:", error, { userId, reserve, actual });
+      return { charged: reserve, balance: remaining };
+    }
+  }
+  try {
+    const balance = await rpc<number>("debit_wallet", {
+      p_user_id: userId,
+      p_micro_usd: actual - reserve,
+      p_min_balance: 0,
+    });
+    return { charged: actual, balance };
+  } catch (error) {
+    console.error("burst extra debit failed:", error, { userId, reserve, actual });
+    return { charged: reserve, balance: remaining, unpaid: true };
+  }
 }

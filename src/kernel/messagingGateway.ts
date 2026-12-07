@@ -2,7 +2,9 @@
 // Kept separate from the React component so the security and UI flows can be
 // simulated end-to-end under `node --test` (see scripts/messagingGateway.test.mjs).
 
-export type GatewayChannelStatus = "connected" | "pid_conflict" | "error" | "disconnected";
+import { tablesToLists } from "./replyContract";
+
+export type GatewayChannelStatus = "connected" | "connecting" | "pid_conflict" | "error" | "disconnected";
 
 // ── Real backend types (mirrors gateway_connections.rs) ──
 
@@ -39,12 +41,13 @@ export interface IncomingGatewayMessage {
   platform_message_id: string | null;
 }
 
-/** Map the live backend state to the display status the UI already uses. */
+/** Map the live backend state to the display status. A scan wait stays disconnected so the header can say it is waiting. */
 export function liveStateToStatus(
   state: LiveGatewayState,
 ): GatewayChannelStatus {
   if (state === "Connected") return "connected";
   if (state === "Error") return "error";
+  if (state === "Validating" || state === "Connecting") return "connecting";
   return "disconnected";
 }
 
@@ -103,32 +106,7 @@ export type RouteDecision =
   | { ok: true; handle: string; prompt: string; botId: string; kind: "bot" | "group" }
   | { ok: false; reason: string };
 
-export type PushEventType = "wallet_approval_gate" | "sentinel_incident" | "task_completed" | string;
-
-export interface PushButton {
-  label: string;
-  callbackActionId: string;
-}
-
-/** Resolves the inline action buttons attached to a push alert for an event type. */
-export function pushButtonsForEvent(eventType: PushEventType): PushButton[] {
-  if (eventType === "wallet_approval_gate") {
-    return [
-      { label: "✅ Approve ($5.00)", callbackActionId: "approve_tx_901" },
-      { label: "❌ Reject", callbackActionId: "reject_tx_901" },
-      { label: "📸 View Screen", callbackActionId: "view_pip_screenshot" },
-    ];
-  }
-  if (eventType === "sentinel_incident") {
-    return [
-      { label: "📸 View Screen", callbackActionId: "view_pip_screenshot" },
-      { label: "✅ Acknowledge", callbackActionId: "ack_sentinel_supabase" },
-    ];
-  }
-  return [{ label: "📸 View Screen", callbackActionId: "view_pip_screenshot" }];
-}
-
-/** A push alert may only be dispatched to a connected + enabled channel. */
+/** A message may only be sent on a connected and enabled channel. */
 export function canSendPush(channel: Pick<GatewayChannel, "status" | "enabled">): boolean {
   return channel.status === "connected" && channel.enabled;
 }
@@ -145,34 +123,30 @@ export function pushBlockReason(channel: Pick<GatewayChannel, "status" | "enable
 // Helpers are generic over the channel shape so callers (e.g. the React
 // component) can keep extra presentational fields like badges and hints.
 
-/**
- * Reclaims an orphaned gateway PID and connects the channel. Always returns a
- * new channel object with the conflict cleared and status "connected".
- */
+/** Clears a leftover PID conflict. Stopping a process does not connect a channel. */
 export function applyReclaim<T extends GatewayChannel>(channel: T): T {
   return {
     ...channel,
-    enabled: true,
-    status: "connected",
+    enabled: false,
+    status: "disconnected",
     conflictPid: undefined,
     conflictError: undefined,
   };
 }
 
 /**
- * Toggles the gateway connection. Connecting fills any missing credentials from
- * the draft so the channel never connects with an empty token/owner when the
- * user already typed them.
+ * Stores a typed token on the channel. A live or in-progress session is stopped.
+ * Connected is set only by the backend listener.
  */
 export function applyToggleConnect<T extends GatewayChannel>(
   channel: T,
   draft: CredentialDraft,
 ): T {
-  const nextConnected = channel.status !== "connected";
+  const stop = channel.status === "connected" || channel.status === "connecting";
   return {
     ...channel,
-    enabled: nextConnected,
-    status: nextConnected ? "connected" : "disconnected",
+    enabled: false,
+    status: stop ? "disconnected" : channel.status,
     conflictError: undefined,
     conflictPid: undefined,
     botTokenMasked: channel.botTokenMasked || draft.token,
@@ -373,11 +347,9 @@ export function composeConnectToken(channelId: string, draft: CredentialDraft): 
   return `${token}/${appToken}`;
 }
 
-/** Primary token, or a WhatsApp Cloud token supplied only in the optional extras. */
+/** The token the connect call sends. A Cloud API extra is not a WhatsApp listener. */
 export function connectTokenFor(channelId: string, draft: CredentialDraft): string {
-  const primary = composeConnectToken(channelId, draft);
-  if (primary || channelId !== "whatsapp") return primary;
-  return usableExtras(draft.extras).find((item) => /cloud|graph|whatsapp api/i.test(item.label))?.value.trim() ?? "";
+  return composeConnectToken(channelId, draft);
 }
 
 /** Owner id plus any optional extra sender ids. Values are never invented. */
@@ -399,7 +371,7 @@ export function senderAliases(senderId: string, senderDisplay: string): string[]
     found.push(trimmed);
   };
   add(senderId);
-  const named = senderDisplay.match(/@([A-Za-z0-9_]{4,})/);
+  const named = senderDisplay.match(/\(@([A-Za-z0-9_]{4,})\)\s*$/);
   if (named) {
     add(`@${named[1]}`);
     add(named[1]);
@@ -637,7 +609,7 @@ export function gatewayAssistantReply(
 }
 
 export function channelAcceptsReply(channelId: string): boolean {
-  return channelId === "telegram" || channelId === "discord" || channelId === "slack";
+  return channelId === "telegram" || channelId === "discord" || channelId === "slack" || channelId === "whatsapp";
 }
 
 /** Telegram's sender parses Markdown. A model reply with `_` or `*` is rejected unless these are escaped. */
@@ -662,20 +634,22 @@ function splitOutbound(text: string, limit: number): string[] {
 
 /** Pieces that fit a channel send. Telegram text is escaped for the desktop sender's Markdown mode. */
 export function outboundChannelChunks(channelId: string, text: string): string[] {
+  const mobile = channelId === "telegram" || channelId === "whatsapp";
+  const shaped = mobile ? tablesToLists(text) : text;
   const limit = channelId === "discord" ? 1800 : 2000;
-  const parts = splitOutbound(text, limit);
+  const parts = splitOutbound(shaped, limit);
   if (channelId !== "telegram") return parts;
   return parts.map(telegramMarkdownSafe).filter((part) => part.trim().length > 0);
 }
 
 /** Copy shown next to the WhatsApp QR. The phone must scan it from Linked devices. */
 export function whatsappLinkInstructions(): string {
-  return "On your phone open WhatsApp, then Linked devices, then Link a device, and scan this code. WhatsApp's scanner rejects a web link as not a valid QR code. The code refreshes on its own. This links this computer as a companion device, and WhatsApp can restrict unofficial linked devices.";
+  return "There is no WhatsApp bot to search for. On your phone open WhatsApp, then Linked devices, then Link a device, and scan this code. After it says connected, open the chat with yourself and send the task. The answer comes back in that chat. A message you send to someone else is not a task.";
 }
 
-/** Channels whose connect path is a phone scan rather than a bot token. */
+/** WhatsApp connects by a linked-device scan. The other channels use a bot token. */
 export function channelUsesQrPairing(channelId: string): boolean {
-  return channelId === "whatsapp" || channelId === "signal" || channelId === "wechat" || channelId === "bluebubbles";
+  return channelId === "whatsapp";
 }
 
 /** Browser-preview copy of the vault file. The desktop app stores this in the vault. */
@@ -850,26 +824,7 @@ export function interpretScannedGatewayQr(text: string, preferredChannelId = "")
   return { ok: false, reason: "That QR is not a bot token or a WhatsApp link code. Paste the token, or scan the code the gateway itself shows." };
 }
 
-/**
- * Same-network confirm page. A phone camera opens http(s) links. A custom
- * ronic:// code does not complete pairing.
- */
-export function pairingUri(channelId: string, code: string, host = "127.0.0.1:9"): string {
-  return `http://${host}/pair?channel=${encodeURIComponent(channelId)}&code=${encodeURIComponent(code)}`;
-}
-
-export function newPairingCode(): string {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-/**
- * Browser-preview fallback for the command simulator: mirrors the Rust
- * `dispatch_command` firewall when the Tauri backend is unreachable, so the
- * strict "only-if-connected" rule still demonstrates correctly.
- * Returns null when the command should be treated as executed.
- */
+/** Whether a send is allowed. A channel that is still connecting is blocked. */
 export function localCommandVerdict(
   channel: Pick<GatewayChannel, "status" | "enabled">,
 ): "blocked" | "executed" {

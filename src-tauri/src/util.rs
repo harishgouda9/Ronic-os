@@ -55,6 +55,19 @@ pub fn truncate_utf8(s: &mut String, max_bytes: usize) {
     s.truncate(end);
 }
 
+/// Compare two secrets without returning on the first different byte.
+pub fn secret_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut diff = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        diff |= (a ^ b) as usize;
+    }
+    diff == 0
+}
+
 /// Join `relative` onto `root` only when the result stays inside `root`.
 pub fn confined_join(root: &Path, relative: &str) -> Result<PathBuf> {
     if root.as_os_str().is_empty() || !root.is_dir() {
@@ -266,24 +279,53 @@ pub fn interpreter_eval_flag(program: &str, args: &[String]) -> Option<&'static 
         .trim_end_matches(".bat")
         .to_ascii_lowercase();
     let blocked = match stem.as_str() {
-        "python" | "python3" | "pythonw" | "pypy" | "pypy3" => flag_present(args, &["-c", "--command"]),
-        "node" | "nodejs" => flag_present(args, &["-e", "--eval", "-p", "--print"]),
-        "bun" => flag_present(args, &["-e", "--eval", "-p", "--print"]),
-        "deno" => args.iter().any(|arg| arg == "eval") || flag_present(args, &["-e", "--eval"]),
-        "npx" | "pnpx" => flag_present(args, &["-c", "--call", "-e", "--eval"]),
+        "python" | "python3" | "pythonw" | "pypy" | "pypy3" => args.iter().any(|arg| python_eval_arg(arg)),
+        "node" | "nodejs" => args.iter().any(|arg| node_eval_arg(arg)),
+        "bun" => args.iter().any(|arg| node_eval_arg(arg)),
+        "deno" => args.iter().any(|arg| arg == "eval") || args.iter().any(|arg| node_eval_arg(arg)),
+        "npx" | "pnpx" => args.iter().any(|arg| python_eval_arg(arg) || node_eval_arg(arg) || arg == "--call" || arg.starts_with("--call=")),
+        "git" => args.iter().any(|arg| git_shell_config(arg)),
         _ => false,
     };
-    if blocked {
+    if blocked && stem == "git" {
+        Some("git config that runs a command is blocked in the sandbox")
+    } else if blocked {
         Some("inline interpreter eval is blocked in the sandbox")
     } else {
         None
     }
 }
 
-fn flag_present(args: &[String], flags: &[&str]) -> bool {
-    args.iter().any(|arg| {
-        flags.iter().any(|flag| arg == flag || arg.starts_with(&format!("{flag}=")))
-    })
+fn short_cluster(arg: &str, marker: char) -> bool {
+    arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 && arg.chars().skip(1).any(|ch| ch == marker)
+}
+
+/// `-c`, `-cCODE`, and clusters such as `-ic`. A following script name is not eval.
+fn python_eval_arg(arg: &str) -> bool {
+    arg == "-c" || arg == "--command" || arg.starts_with("--command=") || (arg.starts_with("-c") && !arg.starts_with("--")) || short_cluster(arg, 'c')
+}
+
+/// `-e`, `-eCODE`, and `-p` print. Node's `-c` syntax check is not eval.
+fn node_eval_arg(arg: &str) -> bool {
+    arg == "-e" || arg == "--eval" || arg.starts_with("--eval=")
+        || arg == "-p" || arg == "--print" || arg.starts_with("--print=")
+        || (arg.starts_with("-e") && !arg.starts_with("--"))
+        || (arg.starts_with("-p") && !arg.starts_with("--"))
+        || short_cluster(arg, 'e')
+        || short_cluster(arg, 'p')
+}
+
+fn git_shell_config(arg: &str) -> bool {
+    let body = arg.strip_prefix("--config=").or_else(|| arg.strip_prefix("-c")).unwrap_or(arg);
+    let body = body.strip_prefix('=').unwrap_or(body);
+    let Some((key, value)) = body.split_once('=') else { return false };
+    let key = key.trim();
+    let value = value.trim();
+    let key_lower = key.to_ascii_lowercase();
+    (key_lower.starts_with("alias.") && value.starts_with('!'))
+        || key_lower == "core.pager"
+        || key_lower == "core.sshcommand"
+        || key_lower == "core.fsmonitor"
 }
 
 pub fn broadcast_to_terminal(app: &tauri::AppHandle, text: &str) {
@@ -365,20 +407,67 @@ pub fn run_capture_stream_env<F>(
 where
     F: FnMut(&str),
 {
-    run_capture_stream_env_cancel(program, args, cwd, envs, timeout, None, on_chunk)
+    run_capture_stream_env_cancel(program, args, cwd, envs, Some(timeout), || false, None, on_chunk)
 }
 
-pub fn run_capture_stream_env_cancel<F>(
+/// `quiet` limits time without output. `ceiling` limits the total run time.
+pub(crate) fn capture_should_stop(elapsed: Duration, since_output: Duration, ceiling: Option<Duration>, quiet: Option<Duration>) -> Option<&'static str> {
+    if quiet.is_some_and(|window| since_output > window) {
+        return Some("quiet");
+    }
+    if ceiling.is_some_and(|limit| elapsed > limit) {
+        return Some("ceiling");
+    }
+    None
+}
+
+fn output_tail(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+pub(crate) fn append_output_tail(output: &mut String, chunk: &str) {
+    output.push_str(chunk);
+    let keep = output_tail(output, 24_000).len();
+    output.drain(..output.len() - keep);
+}
+
+pub(crate) fn stop_child(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    if let Some(windows) = std::env::var_os("SystemRoot") {
+        use std::os::windows::process::CommandExt;
+        // CLI shims can leave their workers running after cmd.exe exits.
+        let _ = Command::new(Path::new(&windows).join("System32/taskkill.exe"))
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+pub fn run_capture_stream_env_cancel<F, S>(
     program: &str,
     args: &[&str],
     cwd: Option<&Path>,
     envs: &[(&str, &str)],
-    timeout: Duration,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    timeout: Option<Duration>,
+    mut stop: S,
+    quiet: Option<Duration>,
     mut on_chunk: F,
 ) -> Result<(i32, String)>
 where
     F: FnMut(&str),
+    S: FnMut() -> bool,
 {
     // CreateProcess cannot start a .cmd or .bat. cmd.exe can, and /v:off keeps
     // delayed expansion from rewriting the arguments.
@@ -404,7 +493,7 @@ where
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::sync_channel::<String>(64);
 
     if let Some(mut stream) = stdout {
         let tx = tx.clone();
@@ -440,48 +529,76 @@ where
     drop(tx);
 
     let started = Instant::now();
+    let mut last_output = started;
     let mut total_output = String::new();
+    let mut collect = |output: &mut String, chunk: &str| {
+        on_chunk(chunk);
+        if output.len() < 64_000 {
+            output.push_str(chunk);
+        }
+    };
 
-    loop {
-        while let Ok(chunk) = rx.try_recv() {
-            on_chunk(&chunk);
-            if total_output.len() < 64_000 {
-                total_output.push_str(&chunk);
-            }
+    let (code, cancelled, timed_out) = loop {
+        for chunk in rx.try_iter().take(64) {
+            collect(&mut total_output, &chunk);
+            last_output = Instant::now();
         }
 
         if let Some(status) = child.try_wait().map_err(|e| err(e.to_string()))? {
-            while let Ok(chunk) = rx.recv_timeout(Duration::from_millis(60)) {
-                on_chunk(&chunk);
-                if total_output.len() < 64_000 {
-                    total_output.push_str(&chunk);
-                }
-            }
-            if total_output.len() > 16_000 {
-                truncate_utf8(&mut total_output, 16_000);
-                total_output.push_str("\n…truncated");
-            }
-            return Ok((status.code().unwrap_or(-1), total_output));
+            break (status.code().unwrap_or(-1), false, None);
         }
 
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            if !total_output.ends_with('\n') && !total_output.is_empty() {
-                total_output.push('\n');
-            }
-            total_output.push_str("[Cancelled by user]");
-            return Ok((130, total_output));
+        if stop() {
+            break (130, true, None);
         }
 
-        if started.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err(format!("{program} exceeded {}s", timeout.as_secs())));
+        if let Some(reason) = capture_should_stop(started.elapsed(), last_output.elapsed(), timeout, quiet) {
+            break (124, false, Some(reason));
         }
 
         std::thread::sleep(Duration::from_millis(25));
+    };
+    if cancelled {
+        stop_child(&mut child);
+    } else if timed_out.is_some() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    // A descendant can inherit the pipe, so draining after exit must have a deadline.
+    let drain_until = Instant::now() + Duration::from_millis(60);
+    while let Some(remaining) = drain_until.checked_duration_since(Instant::now()) {
+        let Ok(chunk) = rx.recv_timeout(remaining) else { break };
+        collect(&mut total_output, &chunk);
+    }
+    if let Some(reason) = timed_out {
+        let Some(quiet) = quiet else {
+            return Err(err(format!("{program} exceeded {}s", timeout.unwrap_or(Duration::MAX).as_secs())));
+        };
+        let tail = output_tail(&total_output, 1500);
+        let note = if reason == "quiet" {
+            format!("Installer stopped because output went quiet after {}s.", quiet.as_secs())
+        } else {
+            format!("Installer stopped at the {}s ceiling while it was still running.", timeout.unwrap_or(Duration::MAX).as_secs())
+        };
+        let body = if tail.trim().is_empty() {
+            note
+        } else if tail.len() == total_output.len() {
+            format!("{tail}\n{note}")
+        } else {
+            format!("…{tail}\n{note}")
+        };
+        return Ok((code, body));
+    }
+    if cancelled {
+        if !total_output.ends_with('\n') && !total_output.is_empty() {
+            total_output.push('\n');
+        }
+        total_output.push_str("[Cancelled by user]");
+    } else if total_output.len() > 16_000 {
+        truncate_utf8(&mut total_output, 16_000);
+        total_output.push_str("\n…truncated");
+    }
+    Ok((code, total_output))
 }
 
 static WHICH_SKIP_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -593,7 +710,8 @@ pub fn wsl_which(names: &[&str]) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod harness_url {
-    use super::{confined_join, interpreter_eval_flag, normalize_harness_url, prefix_utf8, safe_id_component, shadow_name, shadow_target, truncate_utf8};
+    use super::{capture_should_stop, confined_join, interpreter_eval_flag, normalize_harness_url, prefix_utf8, run_capture_stream_env_cancel, safe_id_component, shadow_name, shadow_target, truncate_utf8};
+    use std::time::Duration;
 
     #[test]
     fn shadow_name_and_target_roundtrip_and_reject_unencoded() {
@@ -662,7 +780,48 @@ mod harness_url {
         assert!(interpreter_eval_flag("bun", &["--eval=1".into()]).is_some());
         assert!(interpreter_eval_flag("deno", &["eval".into(), "1".into()]).is_some());
         assert!(interpreter_eval_flag("python", &["script.py".into()]).is_none());
+        assert!(interpreter_eval_flag("python", &["-cprint(1)".into()]).is_some());
+        assert!(interpreter_eval_flag("python", &["-ic".into()]).is_some());
+        assert!(interpreter_eval_flag("node", &["-econsole.log(1)".into()]).is_some());
         assert!(interpreter_eval_flag("git", &["status".into()]).is_none());
+        assert!(interpreter_eval_flag("git", &["-c".into(), "alias.x=!calc.exe".into(), "x".into()]).is_some());
+        assert!(interpreter_eval_flag("git", &["-c".into(), "core.sshCommand=calc.exe".into()]).is_some());
+    }
+
+    #[test]
+    fn command_wait_stops_when_output_goes_quiet() {
+        let quiet = Duration::from_secs(90);
+        let ceiling = Some(Duration::from_secs(600));
+        assert_eq!(capture_should_stop(Duration::from_secs(30), Duration::from_secs(10), ceiling, Some(quiet)), None);
+        assert_eq!(capture_should_stop(Duration::from_secs(100), Duration::from_secs(91), ceiling, Some(quiet)), Some("quiet"));
+        assert_eq!(capture_should_stop(Duration::from_secs(601), Duration::from_secs(1), ceiling, Some(quiet)), Some("ceiling"));
+        assert_eq!(capture_should_stop(Duration::from_secs(30), Duration::from_secs(30), Some(Duration::from_secs(60)), None), None);
+        assert_eq!(capture_should_stop(Duration::from_secs(61), Duration::from_secs(61), Some(Duration::from_secs(60)), None), Some("ceiling"));
+    }
+
+    #[test]
+    fn a_stop_kills_the_running_command() {
+        use std::cell::Cell;
+        let seen = Cell::new(false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        #[cfg(windows)]
+        let (program, args) = ("cmd.exe", ["/d", "/c", "echo partial output & ping -n 30 127.0.0.1 >nul"]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", ["-c", "printf 'partial output\n'; sleep 30", ""]);
+        let (code, output) = run_capture_stream_env_cancel(
+            program,
+            &args,
+            None,
+            &[],
+            None,
+            || seen.get() || std::time::Instant::now() >= deadline,
+            None,
+            |chunk| { if chunk.contains("partial output") { seen.set(true); } },
+        )
+        .expect("fixture starts");
+        assert_eq!(code, 130, "{output}");
+        assert!(output.contains("partial output"), "{output}");
+        assert!(output.contains("[Cancelled by user]"), "{output}");
     }
 }
 

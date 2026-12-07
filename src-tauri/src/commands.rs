@@ -13,6 +13,46 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
+fn sanitize_approval_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto",
+        "manual" => "manual",
+        "outcome" => "outcome",
+        _ => "ask",
+    }
+}
+
+#[cfg(test)]
+mod approval_mode_save {
+    #[test]
+    fn only_known_modes_are_stored() {
+        assert_eq!(super::sanitize_approval_mode("Auto"), "auto");
+        assert_eq!(super::sanitize_approval_mode("manual"), "manual");
+        assert_eq!(super::sanitize_approval_mode("outcome"), "outcome");
+        assert_eq!(super::sanitize_approval_mode("nope"), "ask");
+    }
+}
+
+#[cfg(test)]
+mod chat_media_files {
+    use super::checked_media_file;
+
+    #[test]
+    fn an_image_or_video_opens_and_a_program_does_not() {
+        let dir = std::env::temp_dir().join(format!("ronic-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        std::fs::write(&png, b"png").unwrap();
+        let exe = dir.join("run.exe");
+        std::fs::write(&exe, b"no").unwrap();
+        assert!(checked_media_file(&png.to_string_lossy()).is_ok());
+        assert!(checked_media_file(&exe.to_string_lossy()).is_err());
+        assert!(checked_media_file("shot.png").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 fn sanitize_mark(raw: &str) -> String {
     let Some(id) = raw.trim().strip_prefix("mark:") else { return "NW".into() };
     let id = id.trim();
@@ -188,12 +228,23 @@ pub async fn send_message(app: AppHandle, state: State<'_, AppState>, prompt: St
 }
 
 #[tauri::command]
+pub async fn stop_turn() -> Result<()> {
+    // release_turn bumps the epoch. A model request still on the wire is dropped on the next cancel check.
+    crate::agent::release_turn();
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn set_thread_model(state: State<'_, AppState>, thread_id: String, provider_id: String, model: Option<String>) -> Result<CommandResult> {
     {
         let conn = guard(&state);
         conn.execute("UPDATE chat_threads SET active_model_override_id=?1 WHERE id=?2", params![provider_id, thread_id])?;
         if let Some(model) = model.as_deref() {
             crate::agent::remember_upstream(&conn, &provider_id, model);
+            crate::agent::remember_thread_model(&conn, &thread_id, &provider_id, model);
+            if let Ok(bot_id) = conn.query_row("SELECT bot_profile_id FROM chat_threads WHERE id=?1", params![thread_id], |r| r.get::<_, String>(0)) {
+                crate::agent::claim_bot_model_for(&conn, &bot_id, &provider_id, model);
+            }
         }
     }
     finish(&state, None)
@@ -226,12 +277,38 @@ pub async fn set_diff_status(state: State<'_, AppState>, step_id: String, status
 }
 
 #[tauri::command]
+pub async fn shop_decide(state: State<'_, AppState>, step_id: String, decision: String) -> Result<CommandResult> {
+    // shortcut: approval opens the shop page or the wallet screen. This build does not charge a card or place the order.
+    let decision = decision.trim();
+    if !crate::shopping::known_decision(decision) {
+        return Err(err("unknown purchase choice"));
+    }
+    let note = {
+        let conn = guard(&state);
+        let (kind, raw): (String, String) = conn
+            .query_row("SELECT action_type, action_payload_json FROM execution_steps WHERE id=?1", params![step_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| err("step not found"))?;
+        if kind != "shop_pick" {
+            return Err(err("that step is not a product"));
+        }
+        crate::shopping::write_decision(&conn, &step_id, &raw, decision).map_err(err)?
+    };
+    finish(&state, Some(note))
+}
+
+#[tauri::command]
 pub async fn save_profile(state: State<'_, AppState>, profile: BotProfile) -> Result<CommandResult> {
     {
         let conn = guard(&state);
+        let status_line = if profile.status_line.starts_with("Working · ") {
+            conn.query_row("SELECT status_line FROM bot_profiles WHERE id=?1", params![profile.id], |r| r.get::<_, String>(0))
+                .unwrap_or_else(|_| "Ready for tasks".into())
+        } else {
+            profile.status_line.clone()
+        };
         let n = conn.execute(
-            "UPDATE bot_profiles SET handle=?1, display_name=?2, avatar=?3, soul_markdown=?4, primary_account_id=?5, long_context_account_id=?6, fallback_account_id=?7, allow_computer_use=?8, allow_browser_use=?9, allow_code_exec=?10, scoped_obsidian_folder=?11, daily_wallet_limit_usd=?12, role=?13, status_line=?14, harness_lane_id=?15, ag_ui_endpoint_url=?16, allow_file_write=?17, require_approval_external=?18, require_approval_wallet=?19, stall_timeout_ms=?20, avatar_color=?21 WHERE id=?22",
-            params![profile.handle, profile.display_name, profile.avatar, profile.soul_markdown, profile.primary_account_id, profile.long_context_account_id, profile.fallback_account_id, profile.allow_computer_use as i64, profile.allow_browser_use as i64, profile.allow_code_exec as i64, profile.scoped_obsidian_folder, profile.daily_wallet_limit_usd, profile.role, profile.status_line, profile.harness_lane_id, profile.ag_ui_endpoint_url, profile.allow_file_write as i64, profile.require_approval_external as i64, profile.require_approval_wallet as i64, profile.stall_timeout_ms, profile.avatar_color, profile.id],
+            "UPDATE bot_profiles SET handle=?1, display_name=?2, avatar=?3, soul_markdown=?4, primary_account_id=?5, long_context_account_id=?6, fallback_account_id=?7, allow_computer_use=?8, allow_browser_use=?9, allow_code_exec=?10, scoped_obsidian_folder=?11, daily_wallet_limit_usd=?12, role=?13, status_line=?14, harness_lane_id=?15, ag_ui_endpoint_url=?16, allow_file_write=?17, require_approval_external=?18, require_approval_wallet=?19, stall_timeout_ms=?20, avatar_color=?21, approval_mode=?22 WHERE id=?23",
+            params![profile.handle, profile.display_name, profile.avatar, profile.soul_markdown, profile.primary_account_id, profile.long_context_account_id, profile.fallback_account_id, profile.allow_computer_use as i64, profile.allow_browser_use as i64, profile.allow_code_exec as i64, profile.scoped_obsidian_folder, profile.daily_wallet_limit_usd, profile.role, status_line, profile.harness_lane_id, profile.ag_ui_endpoint_url, profile.allow_file_write as i64, profile.require_approval_external as i64, profile.require_approval_wallet as i64, profile.stall_timeout_ms, profile.avatar_color, sanitize_approval_mode(&profile.approval_mode), profile.id],
         )?;
         if n == 0 {
             return Err(err("profile not found"));
@@ -491,10 +568,16 @@ pub async fn add_provider(
     };
     {
         let conn = guard(&state);
+        let existed: i64 = conn.query_row("SELECT COUNT(*) FROM provider_accounts WHERE id=?1", params![prov_id], |r| r.get(0))?;
         conn.execute(
             "INSERT INTO provider_accounts (id, name, provider_type, binary_or_endpoint, has_secret, quota_window_hours, quota_used_percent, quota_resets_at, fallback_account_id, is_active, allow_cli_dispatch, last_health_check_ms, health_detail, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 5, 0.0, '', NULL, 1, ?6, NULL, ?7, ?8)
-             ON CONFLICT(id) DO UPDATE SET name=?2, provider_type=?3, binary_or_endpoint=?4",
+             ON CONFLICT(id) DO UPDATE SET
+               name=?2,
+               provider_type=?3,
+               binary_or_endpoint=CASE WHEN length(trim(?4))>0 THEN ?4 ELSE provider_accounts.binary_or_endpoint END,
+               has_secret=CASE WHEN ?5=1 THEN 1 ELSE provider_accounts.has_secret END,
+               health_detail=CASE WHEN ?5=1 THEN ?7 ELSE provider_accounts.health_detail END",
             params![
                 prov_id,
                 raw_name,
@@ -512,8 +595,18 @@ pub async fn add_provider(
             if !key.is_empty() {
                 let key_guard = state.vault_key.lock().unwrap_or_else(|e| e.into_inner());
                 let mut secrets = state.secrets.lock().unwrap_or_else(|e| e.into_inner());
-                secrets.insert(prov_id.clone(), key);
-                crate::vault::persist(&state.home, &conn, key_guard.as_ref(), &secrets)?;
+                let previous = secrets.insert(prov_id.clone(), key);
+                if let Err(error) = crate::vault::persist(&state.home, &conn, key_guard.as_ref(), &secrets) {
+                    // Do not leave a key that only exists in memory looking saved.
+                    match previous {
+                        Some(value) => { secrets.insert(prov_id.clone(), value); }
+                        None => { secrets.remove(&prov_id); }
+                    }
+                    if existed == 0 {
+                        conn.execute("UPDATE provider_accounts SET has_secret=0, health_detail='Key was not saved.' WHERE id=?1", params![prov_id])?;
+                    }
+                    return Err(error);
+                }
             }
         }
     }
@@ -530,12 +623,26 @@ pub async fn set_provider_secret(state: State<'_, AppState>, id: String, secret:
         let conn = guard(&state);
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM provider_accounts WHERE id=?1", params![id], |r| r.get(0))?;
         if n == 0 {
-            return Err(err("provider not found"));
+            // An older workspace can be missing a provider row the UI offers.
+            // Save the key anyway instead of failing with "provider not found".
+            let name = id.trim_start_matches("prov_").replace('_', " ");
+            conn.execute(
+                "INSERT OR IGNORE INTO provider_accounts (id, name, provider_type, binary_or_endpoint, has_secret, quota_window_hours, quota_used_percent, quota_resets_at, fallback_account_id, is_active, allow_cli_dispatch, health_detail, created_at)
+                 VALUES (?1, ?2, 'byok_api', '', 0, 5, 0, '', '', 1, 0, 'Needs a key.', ?3)",
+                params![id, name, now_ms()],
+            )?;
         }
         let key_guard = state.vault_key.lock().unwrap_or_else(|e| e.into_inner());
         let mut secrets = state.secrets.lock().unwrap_or_else(|e| e.into_inner());
-        secrets.insert(id.clone(), secret);
-        crate::vault::persist(&state.home, &conn, key_guard.as_ref(), &secrets)?;
+        let previous = secrets.insert(id.clone(), secret);
+        if let Err(error) = crate::vault::persist(&state.home, &conn, key_guard.as_ref(), &secrets) {
+            // A locked vault must not leave a key that appears saved until restart.
+            match previous {
+                Some(value) => { secrets.insert(id, value); }
+                None => { secrets.remove(&id); }
+            }
+            return Err(error);
+        }
         conn.execute("UPDATE provider_accounts SET has_secret=1, health_detail='Key stored locally.' WHERE id=?1", params![id])?;
     }
     finish(&state, Some("Key stored locally. It will not be shown again.".into()))
@@ -783,6 +890,146 @@ pub async fn refresh_memory_vault(state: State<'_, AppState>, engine_id: String)
     finish(&state, Some(note))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineImportFile {
+    pub name: String,
+    pub content: String,
+}
+
+#[tauri::command]
+pub async fn discover_memory_sources(state: State<'_, AppState>, folder: Option<String>) -> Result<CommandResult> {
+    let (project_root, obsidian_vault) = {
+        let conn = guard(&state);
+        let settings = db::settings_of(&conn)?;
+        (settings.project_root, settings.obsidian_vault)
+    };
+    let active_db = state.home.join("state.db");
+    let sources = tauri::async_runtime::spawn_blocking(move || {
+        crate::memory::discover_sources(&project_root, &obsidian_vault, Some(&active_db), folder.as_deref())
+    })
+    .await
+    .map_err(|error| err(format!("Memory source scan failed: {error}")))?;
+    let note = if sources.is_empty() {
+        "No external harness or AI workspace memory files were found automatically.".into()
+    } else {
+        format!("Found {} harness & workspace memory source{}.", sources.len(), if sources.len() == 1 { "" } else { "s" })
+    };
+    finish_payload(&state, Some(note), Some(json!({ "sources": sources })))
+}
+
+#[tauri::command]
+pub async fn preview_memory_import(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    raw_text: Option<String>,
+    source_hint: Option<String>,
+    mode: String,
+    inline_files: Option<Vec<InlineImportFile>>,
+) -> Result<CommandResult> {
+    let existing = {
+        let conn = guard(&state);
+        crate::memory::snapshot_existing_index(&conn)
+    };
+    let inline_pairs: Vec<(String, String)> = inline_files
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| (f.name, f.content))
+        .collect();
+    let preview = tauri::async_runtime::spawn_blocking(move || {
+        crate::memory::preview_import(
+            &existing,
+            &paths,
+            raw_text.as_deref(),
+            source_hint.as_deref(),
+            &mode,
+            &inline_pairs,
+        )
+    })
+    .await
+    .map_err(|error| err(format!("Memory preview failed: {error}")))?;
+    finish_payload(&state, None, Some(serde_json::to_value(&preview)?))
+}
+
+#[tauri::command]
+pub async fn import_memories(
+    state: State<'_, AppState>,
+    candidates: Vec<crate::memory::ImportCandidateInput>,
+    target_bot_id: Option<String>,
+    conflict_policy: String,
+) -> Result<CommandResult> {
+    let report = {
+        let conn = guard(&state);
+        crate::memory::commit_import(&conn, &candidates, target_bot_id.as_deref(), &conflict_policy)?
+    };
+    let toast = format!(
+        "Imported memories: {} added, {} updated, {} skipped{}.",
+        report.added + report.curated_added,
+        report.updated,
+        report.skipped + report.curated_skipped,
+        if report.secrets_scrubbed > 0 {
+            format!(" ({} secret{} redacted)", report.secrets_scrubbed, if report.secrets_scrubbed == 1 { "" } else { "s" })
+        } else {
+            String::new()
+        }
+    );
+    finish_payload(&state, Some(toast), Some(serde_json::to_value(&report)?))
+}
+
+#[tauri::command]
+pub async fn export_memories_bundle(
+    state: State<'_, AppState>,
+    format: String,
+    include_curated: Option<bool>,
+) -> Result<CommandResult> {
+    let (filename, content, count) = {
+        let conn = guard(&state);
+        crate::memory::export_bundle(&conn, &format, include_curated.unwrap_or(true))?
+    };
+    finish_payload(
+        &state,
+        Some(format!("Prepared {filename} ({count} memory item{}).", if count == 1 { "" } else { "s" })),
+        Some(json!({ "filename": filename, "content": content, "count": count })),
+    )
+}
+
+#[tauri::command]
+pub async fn push_memories_to_workspace(
+    state: State<'_, AppState>,
+    folder: Option<String>,
+    targets: Vec<String>,
+) -> Result<CommandResult> {
+    let (written, count) = {
+        let conn = guard(&state);
+        let fallback = db::settings_of(&conn)?.project_root;
+        let dir = folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&fallback)
+            .to_string();
+        crate::memory::push_memories_to_workspace(&conn, &dir, &targets)?
+    };
+    finish_payload(
+        &state,
+        Some(format!("Synced {count} memories to {} target file{}.", written.len(), if written.len() == 1 { "" } else { "s" })),
+        Some(json!({ "written": written, "count": count })),
+    )
+}
+
+#[tauri::command]
+pub async fn maintain_memory_vault(
+    state: State<'_, AppState>,
+    action: String,
+    source_type: Option<String>,
+) -> Result<CommandResult> {
+    let (removed, note) = {
+        let conn = guard(&state);
+        crate::memory::maintain_vault(&conn, &action, source_type.as_deref())?
+    };
+    finish_payload(&state, Some(note), Some(json!({ "removed": removed })))
+}
+
 #[tauri::command]
 pub async fn save_skill(state: State<'_, AppState>, draft: crate::capabilities::SkillDraft) -> Result<CommandResult> {
     {
@@ -925,11 +1172,1017 @@ pub async fn trust_mcp(state: State<'_, AppState>, id: String) -> Result<Command
 
 #[tauri::command]
 pub async fn remove_mcp(state: State<'_, AppState>, id: String) -> Result<CommandResult> {
+    // Removing the server while an encrypted vault is locked would delete the
+    // server row but leave its credential behind; unlocking is required so the
+    // same persist call can remove both.
+    if !state.unlocked.load(Ordering::Relaxed) && state.home.join("secrets.vault").exists() {
+        return Err(err("Unlock the vault before removing an MCP server so its stored credential is deleted too."));
+    }
     {
         let conn = guard(&state);
         crate::capabilities::remove_mcp(&conn, &state.home, &id)?;
+        let key_guard = state.vault_key.lock().unwrap_or_else(|e| e.into_inner());
+        let mut secrets = state.secrets.lock().unwrap_or_else(|e| e.into_inner());
+        if secrets.remove(&format!("mcp:{id}")).is_some() {
+            crate::vault::persist(&state.home, &conn, key_guard.as_ref(), &secrets)?;
+        }
     }
     finish(&state, Some("MCP server removed.".into()))
+}
+
+const COMPOSIO_SECRET_ID: &str = "mcp:mcp-composio";
+
+/// An empty vault key is not a Composio session.
+pub(crate) fn composio_key_error(secret: &str) -> Option<&'static str> {
+    if secret.trim().is_empty() {
+        Some("Connect Composio first.")
+    } else {
+        None
+    }
+}
+
+/// A For You consumer key (ck_) is not a project key. Composio refuses it on x-api-key.
+pub(crate) fn composio_auth_header(secret: &str) -> &'static str {
+    let secret = secret.trim();
+    if secret.starts_with("ck_") {
+        "x-consumer-api-key"
+    } else if secret.starts_with("uak_") {
+        "x-user-api-key"
+    } else {
+        "x-api-key"
+    }
+}
+
+fn composio_text(item: &Value, key: &str) -> String {
+    item.get(key).and_then(|value| value.as_str()).unwrap_or("").trim().to_string()
+}
+
+fn composio_account_name(item: &Value) -> String {
+    if let Some(toolkit) = item.get("toolkit").filter(|value| value.is_object()) {
+        let name = composio_text(toolkit, "name");
+        if !name.is_empty() {
+            return name;
+        }
+        let slug = composio_text(toolkit, "slug");
+        if !slug.is_empty() {
+            return slug;
+        }
+    }
+    for key in ["appName", "app_name", "name"] {
+        let name = composio_text(item, key);
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    String::new()
+}
+
+/// Copy id, name, and status only. A field that contains the API key is dropped.
+pub(crate) fn composio_accounts_from_body(body: &str, secret: &str) -> std::result::Result<Vec<Value>, String> {
+    let parsed: Value = serde_json::from_str(body).map_err(|_| "Composio did not return a connected-app list.".to_string())?;
+    if !parsed.is_object() {
+        return Err("Composio did not return a connected-app list.".into());
+    }
+    let items = match parsed.get("items") {
+        None => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("Composio did not return a connected-app list.".into()),
+    };
+    let secret = secret.trim();
+    let mut accounts = Vec::new();
+    for item in items {
+        let id = composio_text(item, "id");
+        if id.is_empty() {
+            continue;
+        }
+        let mut name = composio_account_name(item);
+        if name.is_empty() {
+            name = id.clone();
+        }
+        let status = composio_text(item, "status");
+        if !secret.is_empty() && (id.contains(secret) || name.contains(secret) || status.contains(secret)) {
+            continue;
+        }
+        accounts.push(json!({ "id": id, "name": name, "status": status }));
+    }
+    Ok(accounts)
+}
+
+enum ComposioFetch {
+    Ready(String),
+    Refused,
+    Failed(String),
+}
+
+fn fetch_composio_once(client: &reqwest::blocking::Client, secret: &str, header: &str) -> ComposioFetch {
+    let response = match client
+        .get("https://backend.composio.dev/api/v3.1/connected_accounts")
+        .header(header, secret)
+        .query(&[("limit", "100")])
+        .send()
+    {
+        Ok(response) => response,
+        Err(_) => return ComposioFetch::Failed("Could not reach Composio.".into()),
+    };
+    let status = response.status();
+    let body = match response.text() {
+        Ok(body) => body,
+        Err(_) => return ComposioFetch::Failed("Composio returned an unreadable list.".into()),
+    };
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return ComposioFetch::Refused;
+    }
+    if !status.is_success() {
+        return ComposioFetch::Failed(format!("Composio returned {status}."));
+    }
+    ComposioFetch::Ready(body)
+}
+
+fn probe_composio_consumer(client: &reqwest::blocking::Client, secret: &str) -> ComposioFetch {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "ronic-os", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let response = match client
+        .post("https://connect.composio.dev/mcp")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("x-consumer-api-key", secret)
+        .body(body.to_string())
+        .send()
+    {
+        Ok(response) => response,
+        Err(_) => return ComposioFetch::Failed("Could not reach Composio.".into()),
+    };
+    let status = response.status();
+    // The body can echo the key. The caller only needs acceptance, not the text.
+    let _ = response.text();
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return ComposioFetch::Refused;
+    }
+    if !status.is_success() {
+        return ComposioFetch::Failed(format!("Composio returned {status}."));
+    }
+    ComposioFetch::Ready(r#"{"items":[]}"#.into())
+}
+
+fn fetch_composio_accounts(secret: &str) -> std::result::Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| "Could not reach Composio.".to_string())?;
+    let header = composio_auth_header(secret);
+    // ck_ keys are checked on the consumer MCP, not the project account list.
+    if header == "x-consumer-api-key" {
+        return match probe_composio_consumer(&client, secret) {
+            ComposioFetch::Ready(body) => Ok(body),
+            ComposioFetch::Refused => Err("That Composio key was refused. Connect again from the top bar.".into()),
+            ComposioFetch::Failed(message) => Err(message),
+        };
+    }
+    match fetch_composio_once(&client, secret, header) {
+        ComposioFetch::Ready(body) => Ok(body),
+        // An organization key is refused on x-api-key. Try its own header once.
+        ComposioFetch::Refused if header == "x-api-key" => match fetch_composio_once(&client, secret, "x-org-api-key") {
+            ComposioFetch::Ready(body) => Ok(body),
+            ComposioFetch::Refused => Err("That Composio key was refused. Connect again from the top bar.".into()),
+            ComposioFetch::Failed(message) => Err(message),
+        },
+        ComposioFetch::Refused => Err("That Composio key was refused. Connect again from the top bar.".into()),
+        ComposioFetch::Failed(message) => Err(message),
+    }
+}
+
+#[tauri::command]
+pub async fn composio_connected_accounts(state: State<'_, AppState>, api_key: Option<String>) -> Result<CommandResult> {
+    let passed = api_key.unwrap_or_default();
+    let secret = if composio_key_error(&passed).is_none() {
+        passed
+    } else {
+        if !state.unlocked.load(Ordering::Relaxed) && state.home.join("secrets.vault").exists() {
+            return Err(err("Unlock the vault before listing Composio apps."));
+        }
+        let secrets = state.secrets.lock().unwrap_or_else(|poison| poison.into_inner());
+        secrets.get(COMPOSIO_SECRET_ID).cloned().unwrap_or_default()
+    };
+    if let Some(message) = composio_key_error(&secret) {
+        return Err(err(message));
+    }
+    let secret_for_fetch = secret.trim().to_string();
+    let consumer = secret_for_fetch.starts_with("ck_");
+    let body = tauri::async_runtime::spawn_blocking(move || fetch_composio_accounts(&secret_for_fetch))
+        .await
+        .map_err(|_| err("Could not reach Composio."))?
+        .map_err(err)?;
+    let accounts = composio_accounts_from_body(&body, &secret).map_err(err)?;
+    let count = accounts.len();
+    let toast = if consumer {
+        "Composio accepted the consumer key.".to_string()
+    } else {
+        format!("{count} Composio app(s).")
+    };
+    finish_payload(&state, Some(toast), Some(json!({ "accounts": accounts, "consumer": consumer })))
+}
+
+const COMPOSIO_MCP: &str = "https://connect.composio.dev/mcp";
+
+fn composio_vault_secret(state: &AppState) -> Result<String> {
+    if !state.unlocked.load(Ordering::Relaxed) && state.home.join("secrets.vault").exists() {
+        return Err(err("Unlock the vault before listing Composio apps."));
+    }
+    let secrets = state.secrets.lock().unwrap_or_else(|poison| poison.into_inner());
+    let secret = secrets.get(COMPOSIO_SECRET_ID).cloned().unwrap_or_default();
+    if let Some(message) = composio_key_error(&secret) {
+        return Err(err(message));
+    }
+    Ok(secret.trim().to_string())
+}
+
+fn composio_slug_ok(slug: &str) -> bool {
+    let slug = slug.trim();
+    !slug.is_empty()
+        && slug.len() <= 64
+        && !slug.starts_with("ck_")
+        && !slug.starts_with("uak_")
+        && slug.chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && slug.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
+}
+
+fn composio_token_ok(value: &str) -> bool {
+    let value = value.trim();
+    (1..=128).contains(&value.len())
+        && !value.starts_with("ck_")
+        && !value.starts_with("uak_")
+        && value.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+/// A pasted key is not an app name. An empty query means the popular-app browse.
+fn composio_query(raw: &str, secret: &str) -> std::result::Result<String, String> {
+    let mut query = raw.trim().replace(['\n', '\r'], " ");
+    if query.len() > 160 {
+        let mut end = 160;
+        while !query.is_char_boundary(end) {
+            end -= 1;
+        }
+        query.truncate(end);
+    }
+    let lower = query.to_ascii_lowercase();
+    let secret = secret.trim();
+    if lower.contains("ck_") || lower.contains("uak_") || (!secret.is_empty() && query.contains(secret)) {
+        return Err("Search for an app name.".into());
+    }
+    Ok(query)
+}
+
+fn scrub_secret(text: &str, secret: &str) -> String {
+    let secret = secret.trim();
+    let cleaned = if secret.len() >= 8 { text.replace(secret, "") } else { text.to_string() };
+    let cleaned = cleaned.trim();
+    let mut out = String::new();
+    for ch in cleaned.chars() {
+        if out.len() + ch.len_utf8() > 240 {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn title_slug(slug: &str) -> String {
+    slug.split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn composio_tool_body(result: &Value) -> Value {
+    if let Some(items) = result.get("content").and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                if let Some(parsed) = parse_composio_json(text) {
+                    return parsed;
+                }
+            }
+        }
+    }
+    if let Some(structured) = result.get("structuredContent").filter(|value| value.is_object()) {
+        return structured.clone();
+    }
+    result.clone()
+}
+
+fn parse_composio_json(text: &str) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(text.trim()).ok()?;
+    if let Some(inner) = parsed.as_str() {
+        return serde_json::from_str(inner).ok();
+    }
+    Some(parsed)
+}
+
+fn composio_object<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
+    body.get("data").and_then(|data| data.get(key)).or_else(|| body.get(key))
+}
+
+fn push_composio_app(apps: &mut Vec<Value>, slug: &str, name: &str, description: &str, active: bool, secret: &str) {
+    let slug = slug.trim().to_ascii_lowercase();
+    let secret = secret.trim();
+    if !composio_slug_ok(&slug) || (!secret.is_empty() && slug.contains(secret)) {
+        return;
+    }
+    if apps.iter().any(|app| app.get("id").and_then(Value::as_str) == Some(slug.as_str())) {
+        return;
+    }
+    if apps.len() >= 48 {
+        return;
+    }
+    let description = scrub_secret(description, secret);
+    let name = {
+        let given = name.trim();
+        if given.is_empty() || (!secret.is_empty() && given.contains(secret)) { title_slug(&slug) } else { scrub_secret(given, secret) }
+    };
+    if name.is_empty() {
+        return;
+    }
+    apps.push(json!({
+        "id": slug,
+        "name": name,
+        "status": if active { "ACTIVE" } else { "" },
+        "description": description,
+    }));
+}
+
+fn composio_flag(row: &Value, keys: &[&str]) -> bool {
+    keys.iter().any(|key| row.get(*key).and_then(Value::as_bool) == Some(true))
+}
+
+fn composio_id_field(row: &Value, keys: &[&str]) -> bool {
+    keys.iter().any(|key| composio_token_ok(&composio_text(row, key)))
+}
+
+/// A no-auth toolkit reports has_active_connection with no user account. That is not a sign-in.
+fn composio_row_connected(row: &Value) -> bool {
+    if composio_flag(row, &["no_auth", "is_no_auth", "isNoAuth"]) {
+        return false;
+    }
+    let status = composio_text(row, "status");
+    if status.eq_ignore_ascii_case("initiated") || status.eq_ignore_ascii_case("failed") || status.eq_ignore_ascii_case("expired") {
+        return false;
+    }
+    let details = row.get("connection_details").or_else(|| row.get("connectionDetails"));
+    if details.is_some_and(|details| composio_id_field(details, &["connected_account_id", "connectedAccountId"])) {
+        return true;
+    }
+    if let Some(ids) = details.and_then(|details| details.get("connected_account_ids").or_else(|| details.get("connectedAccountIds"))).and_then(Value::as_array) {
+        if ids.iter().any(|item| item.as_str().is_some_and(composio_token_ok)) {
+            return true;
+        }
+    }
+    if composio_id_field(row, &["connected_account_id", "connectedAccountId"]) {
+        return status.is_empty() || status.eq_ignore_ascii_case("active");
+    }
+    let info = row.get("current_user_info").or_else(|| row.get("currentUserInfo"));
+    info.is_some_and(|info| !composio_text(info, "email").is_empty() || !composio_text(info, "name").is_empty())
+}
+
+/// Keep slug, name, description, and connection status. Schemas and the key stay out.
+pub(crate) fn composio_apps_from_search(result: &Value, secret: &str) -> Vec<Value> {
+    let body = composio_tool_body(result);
+    let mut apps = Vec::new();
+    if let Some(rows) = composio_object(&body, "toolkit_connection_statuses").and_then(Value::as_array) {
+        for row in rows {
+            if composio_flag(row, &["no_auth", "is_no_auth", "isNoAuth"]) {
+                continue;
+            }
+            let slug = composio_text(row, "toolkit");
+            push_composio_app(&mut apps, &slug, "", &composio_text(row, "description"), composio_row_connected(row), secret);
+        }
+    }
+    if !apps.is_empty() {
+        return apps;
+    }
+    if let Some(rows) = composio_object(&body, "results").and_then(Value::as_array) {
+        for row in rows {
+            if let Some(toolkits) = row.get("toolkits").and_then(Value::as_array) {
+                for toolkit in toolkits {
+                    if let Some(slug) = toolkit.as_str() {
+                        push_composio_app(&mut apps, slug, "", "", false, secret);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(schemas) = composio_object(&body, "tool_schemas").and_then(Value::as_object) {
+        for schema in schemas.values() {
+            let slug = composio_text(schema, "toolkit");
+            if slug.is_empty() {
+                continue;
+            }
+            push_composio_app(&mut apps, &slug, "", &composio_text(schema, "description"), false, secret);
+        }
+    }
+    apps
+}
+
+pub(crate) fn composio_session_id(result: &Value) -> String {
+    let body = composio_tool_body(result);
+    let id = composio_object(&body, "session").and_then(|session| session.get("id")).and_then(Value::as_str).unwrap_or("");
+    if composio_token_ok(id) { id.trim().to_string() } else { String::new() }
+}
+
+fn composio_https_link(value: &str) -> Option<String> {
+    let value = value.trim();
+    let url = reqwest::Url::parse(value).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host == "composio.dev" || host.ends_with(".composio.dev") {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+fn find_redirect(value: &Value, depth: u8) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            for key in ["redirect_url", "redirectUrl"] {
+                if let Some(Value::String(text)) = map.get(key) {
+                    if let Some(link) = composio_https_link(text) {
+                        return Some(link);
+                    }
+                }
+            }
+            for (key, child) in map {
+                if key == "tool_schemas" || key == "input_schema" || key == "instructions" {
+                    continue;
+                }
+                if let Some(link) = find_redirect(child, depth + 1) {
+                    return Some(link);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(|item| find_redirect(item, depth + 1)),
+        _ => None,
+    }
+}
+
+fn connect_message(slug: &str, status: &str) -> String {
+    let name = title_slug(slug);
+    match status {
+        "ACTIVE" => format!("{name} is connected."),
+        "INITIATED" => format!("Sign-in opened for {name}."),
+        _ => format!("Composio did not start a sign-in for {name}."),
+    }
+}
+
+pub(crate) fn composio_connect_view(result: &Value, slug: &str, secret: &str) -> std::result::Result<Value, String> {
+    let body = composio_tool_body(result);
+    if body.get("successful").and_then(Value::as_bool) == Some(false) {
+        let error = body.get("error").and_then(Value::as_str).unwrap_or("Composio could not start the connection.");
+        let error = scrub_secret(error, secret);
+        return Err(if error.is_empty() { "Composio could not start the connection.".into() } else { error });
+    }
+    let mut redirect = find_redirect(&body, 0).unwrap_or_default();
+    if !secret.trim().is_empty() && redirect.contains(secret.trim()) {
+        redirect.clear();
+    }
+    let summary = composio_object(&body, "summary");
+    let initiated = summary.and_then(|item| item.get("initiated_connections")).and_then(Value::as_u64).unwrap_or(0);
+    let slug_row = composio_object(&body, "results").and_then(|results| results.get(slug));
+    let signed_in = slug_row.is_some_and(composio_row_connected);
+    let status = if signed_in && redirect.is_empty() {
+        "ACTIVE"
+    } else if !redirect.is_empty() {
+        "INITIATED"
+    } else if initiated > 0 {
+        return Err("Composio did not return a sign-in link.".into());
+    } else {
+        ""
+    };
+    if status.is_empty() {
+        return Err("Composio did not start a sign-in link.".into());
+    }
+    Ok(json!({
+        "redirectUrl": redirect,
+        "status": status,
+        "slug": slug,
+        "message": connect_message(slug, status),
+    }))
+}
+
+fn composio_mcp_tool(secret: &str, tool: &str, params: &Value) -> std::result::Result<Value, String> {
+    crate::code_mode::call_remote_mcp_budget(COMPOSIO_MCP, secret, tool, params, 45, 512 * 1024)
+        .map_err(|message| {
+            let message = scrub_secret(&message, secret);
+            if message.is_empty() { "Could not reach Composio.".into() } else { message }
+        })
+}
+
+fn composio_search_params(query: &str) -> Value {
+    json!({
+        "queries": [{ "use_case": format!("use the {query} app") }],
+        "session": { "generate_id": true },
+        "search_strategy": "tool_search"
+    })
+}
+
+/// Apps a person can sign in to. An empty search used to ask Composio to "browse", which matched no-auth tools.
+fn composio_starter_apps(secret: &str) -> Vec<Value> {
+    const STARTER: &[(&str, &str)] = &[
+        ("gmail", "Gmail"),
+        ("github", "GitHub"),
+        ("slack", "Slack"),
+        ("notion", "Notion"),
+        ("googlesheets", "Google Sheets"),
+        ("googlecalendar", "Google Calendar"),
+        ("googledrive", "Google Drive"),
+        ("googledocs", "Google Docs"),
+        ("outlook", "Outlook"),
+        ("linear", "Linear"),
+        ("hubspot", "HubSpot"),
+        ("discord", "Discord"),
+        ("jira", "Jira"),
+        ("trello", "Trello"),
+        ("asana", "Asana"),
+        ("airtable", "Airtable"),
+        ("dropbox", "Dropbox"),
+        ("zoom", "Zoom"),
+        ("calendly", "Calendly"),
+        ("stripe", "Stripe"),
+        ("shopify", "Shopify"),
+        ("salesforce", "Salesforce"),
+        ("linkedin", "LinkedIn"),
+        ("twitter", "X"),
+        ("youtube", "YouTube"),
+        ("reddit", "Reddit"),
+        ("googlemeet", "Google Meet"),
+        ("excel", "Excel"),
+        ("bitbucket", "Bitbucket"),
+        ("gitlab", "GitLab"),
+        ("sentry", "Sentry"),
+        ("supabase", "Supabase"),
+        ("twilio", "Twilio"),
+        ("sendgrid", "SendGrid"),
+        ("mailchimp", "Mailchimp"),
+        ("intercom", "Intercom"),
+        ("zendesk", "Zendesk"),
+        ("clickup", "ClickUp"),
+        ("figma", "Figma"),
+        ("canva", "Canva"),
+        ("telegram", "Telegram"),
+    ];
+    let mut apps = Vec::new();
+    for (slug, name) in STARTER {
+        push_composio_app(&mut apps, slug, name, "", false, secret);
+    }
+    apps
+}
+
+struct ComposioBrowse {
+    apps: Vec<Value>,
+    session_id: String,
+}
+
+fn composio_exchange(secret: &str, method: &str, url: &str, query: &[(&str, &str)], body: Option<&Value>) -> std::result::Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| "Could not reach Composio.".to_string())?;
+    let header = composio_auth_header(secret);
+    let once = |header_name: &str| composio_exchange_once(&client, secret, header_name, method, url, query, body);
+    match once(header) {
+        ComposioFetch::Ready(text) => Ok(text),
+        ComposioFetch::Refused if header == "x-api-key" => match once("x-org-api-key") {
+            ComposioFetch::Ready(text) => Ok(text),
+            ComposioFetch::Refused => Err("That Composio key was refused. Connect again from the top bar.".into()),
+            ComposioFetch::Failed(message) => Err(message),
+        },
+        ComposioFetch::Refused => Err("That Composio key was refused. Connect again from the top bar.".into()),
+        ComposioFetch::Failed(message) => Err(message),
+    }
+}
+
+fn composio_exchange_once(client: &reqwest::blocking::Client, secret: &str, header: &str, method: &str, url: &str, query: &[(&str, &str)], body: Option<&Value>) -> ComposioFetch {
+    let mut request = if method == "POST" { client.post(url) } else { client.get(url) };
+    request = request.header(header, secret);
+    if !query.is_empty() {
+        request = request.query(query);
+    }
+    if let Some(body) = body {
+        request = request.header("Content-Type", "application/json").body(body.to_string());
+    }
+    let response = match request.send() {
+        Ok(response) => response,
+        Err(_) => return ComposioFetch::Failed("Could not reach Composio.".into()),
+    };
+    let status = response.status();
+    let mut bytes = Vec::new();
+    let _ = std::io::Read::take(response, 256 * 1024).read_to_end(&mut bytes);
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return ComposioFetch::Refused;
+    }
+    if !status.is_success() {
+        return ComposioFetch::Failed(format!("Composio returned {status}."));
+    }
+    ComposioFetch::Ready(String::from_utf8_lossy(&bytes).to_string())
+}
+
+pub(crate) fn composio_apps_from_toolkits(body: &str, secret: &str) -> std::result::Result<Vec<Value>, String> {
+    let parsed: Value = serde_json::from_str(body).map_err(|_| "Composio did not return an app list.".to_string())?;
+    let items = parsed.get("items").and_then(Value::as_array).ok_or_else(|| "Composio did not return an app list.".to_string())?;
+    let mut apps = Vec::new();
+    for item in items {
+        if composio_flag(item, &["no_auth", "is_no_auth", "isNoAuth"]) {
+            continue;
+        }
+        let slug = composio_text(item, "slug");
+        let name = composio_text(item, "name");
+        let description = item.get("meta").map(|meta| composio_text(meta, "description")).unwrap_or_default();
+        push_composio_app(&mut apps, &slug, &name, &description, false, secret);
+    }
+    Ok(apps)
+}
+
+fn mark_composio_connected(apps: &mut [Value], accounts: &[Value]) {
+    for app in apps {
+        let id = composio_text(app, "id");
+        let name = composio_text(app, "name").to_ascii_lowercase();
+        let active = accounts.iter().any(|account| {
+            composio_text(account, "status").eq_ignore_ascii_case("ACTIVE")
+                && (composio_text(account, "name").eq_ignore_ascii_case(&id) || composio_text(account, "name").to_ascii_lowercase() == name)
+        });
+        if active {
+            app["status"] = json!("ACTIVE");
+        }
+    }
+}
+
+fn toolkit_browse(secret: &str, query: &str) -> std::result::Result<ComposioBrowse, String> {
+    let mut pairs = vec![("limit", "24"), ("sort_by", "usage")];
+    if !query.is_empty() {
+        pairs.push(("search", query));
+    }
+    let body = composio_exchange(secret, "GET", "https://backend.composio.dev/api/v3.1/toolkits", &pairs, None)?;
+    let mut apps = composio_apps_from_toolkits(&body, secret)?;
+    if let Ok(accounts_body) = fetch_composio_accounts(secret) {
+        if let Ok(accounts) = composio_accounts_from_body(&accounts_body, secret) {
+            mark_composio_connected(&mut apps, &accounts);
+        }
+    }
+    Ok(ComposioBrowse { apps, session_id: String::new() })
+}
+
+fn browse_composio(secret: &str, query: &str) -> std::result::Result<ComposioBrowse, String> {
+    if query.is_empty() {
+        if secret.starts_with("ck_") {
+            return Ok(ComposioBrowse { apps: composio_starter_apps(secret), session_id: String::new() });
+        }
+        return match toolkit_browse(secret, "") {
+            Ok(list) if !list.apps.is_empty() => Ok(list),
+            _ => Ok(ComposioBrowse { apps: composio_starter_apps(secret), session_id: String::new() }),
+        };
+    }
+    let params = composio_search_params(query);
+    match composio_mcp_tool(secret, "COMPOSIO_SEARCH_TOOLS", &params) {
+        Ok(result) => {
+            if result.get("body").is_some() && composio_apps_from_search(&result, secret).is_empty() {
+                if secret.starts_with("ck_") {
+                    return Err("Composio returned an unreadable app list.".into());
+                }
+                return toolkit_browse(secret, query);
+            }
+            let apps = composio_apps_from_search(&result, secret);
+            let session_id = composio_session_id(&result);
+            if apps.is_empty() && !secret.starts_with("ck_") {
+                return toolkit_browse(secret, query);
+            }
+            Ok(ComposioBrowse { apps, session_id })
+        }
+        Err(message) if !secret.starts_with("ck_") && message.contains("rejected") => toolkit_browse(secret, query),
+        Err(message) => Err(message),
+    }
+}
+
+fn composio_auth_config_id(body: &Value) -> String {
+    let direct = body.get("auth_config").and_then(|item| item.get("id")).and_then(Value::as_str).unwrap_or("");
+    if composio_token_ok(direct) {
+        return direct.to_string();
+    }
+    let listed = body
+        .get("items")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if composio_token_ok(listed) { listed.to_string() } else { String::new() }
+}
+
+/// Project keys sign in through an auth link. A consumer key uses the Connect MCP instead.
+fn connect_composio_link(secret: &str, slug: &str) -> std::result::Result<Value, String> {
+    let listed = composio_exchange(secret, "GET", "https://backend.composio.dev/api/v3.1/auth_configs", &[("toolkit_slug", slug), ("limit", "1")], None)?;
+    let listed: Value = serde_json::from_str(&listed).unwrap_or_else(|_| json!({}));
+    let mut config_id = composio_auth_config_id(&listed);
+    if config_id.is_empty() {
+        let created = composio_exchange(
+            secret,
+            "POST",
+            "https://backend.composio.dev/api/v3.1/auth_configs",
+            &[],
+            Some(&json!({ "toolkit": { "slug": slug }, "auth_config": { "type": "use_composio_managed_auth" } })),
+        )?;
+        let created: Value = serde_json::from_str(&created).map_err(|_| "Composio did not return an auth config.".to_string())?;
+        config_id = composio_auth_config_id(&created);
+    }
+    if config_id.is_empty() {
+        return Err("Composio did not return an auth config.".into());
+    }
+    let linked = composio_exchange(
+        secret,
+        "POST",
+        "https://backend.composio.dev/api/v3.1/connected_accounts/link",
+        &[],
+        Some(&json!({ "auth_config_id": config_id, "user_id": "bot_default" })),
+    )?;
+    let linked: Value = serde_json::from_str(&linked).map_err(|_| "Composio did not return a sign-in link.".to_string())?;
+    composio_connect_view(&linked, slug, secret)
+}
+
+fn connect_composio_app(secret: &str, slug: &str, session_id: &str) -> std::result::Result<Value, String> {
+    let mut params = json!({ "toolkits": [slug] });
+    if composio_token_ok(session_id) {
+        params["session_id"] = json!(session_id.trim());
+    }
+    match composio_mcp_tool(secret, "COMPOSIO_MANAGE_CONNECTIONS", &params) {
+        Ok(result) => composio_connect_view(&result, slug, secret),
+        Err(message) if !secret.starts_with("ck_") && message.contains("rejected") => connect_composio_link(secret, slug),
+        Err(message) => Err(message),
+    }
+}
+
+#[tauri::command]
+pub async fn composio_browse(state: State<'_, AppState>, query: Option<String>) -> Result<CommandResult> {
+    let secret = composio_vault_secret(&state)?;
+    let query = composio_query(&query.unwrap_or_default(), &secret).map_err(err)?;
+    let consumer = secret.starts_with("ck_");
+    let searched = tauri::async_runtime::spawn_blocking(move || browse_composio(&secret, &query))
+        .await
+        .map_err(|_| err("Could not reach Composio."))?
+        .map_err(err)?;
+    finish_payload(&state, None, Some(json!({
+        "accounts": searched.apps,
+        "sessionId": searched.session_id,
+        "consumer": consumer,
+    })))
+}
+
+#[tauri::command]
+pub async fn composio_connect_app(state: State<'_, AppState>, slug: String, session_id: Option<String>) -> Result<CommandResult> {
+    let slug = slug.trim().to_ascii_lowercase();
+    if !composio_slug_ok(&slug) {
+        return Err(err("That is not a Composio app."));
+    }
+    let secret = composio_vault_secret(&state)?;
+    let session_id = session_id.unwrap_or_default();
+    let slug_for_call = slug.clone();
+    let view = tauri::async_runtime::spawn_blocking(move || connect_composio_app(&secret, &slug_for_call, &session_id))
+        .await
+        .map_err(|_| err("Could not reach Composio."))?
+        .map_err(err)?;
+    let message = view.get("message").and_then(Value::as_str).unwrap_or("Sign-in started.").to_string();
+    finish_payload(&state, Some(message), Some(view))
+}
+
+#[cfg(test)]
+mod composio_connected {
+    use super::{composio_accounts_from_body, composio_auth_header, composio_key_error};
+
+    #[test]
+    fn composio_connected_accounts_missing_key() {
+        assert_eq!(composio_key_error(""), Some("Connect Composio first."));
+        assert_eq!(composio_key_error("   "), Some("Connect Composio first."));
+        assert_eq!(composio_key_error("ck_real"), None);
+        assert_eq!(composio_auth_header("ck_real"), "x-consumer-api-key");
+        assert_eq!(composio_auth_header("uak_user"), "x-user-api-key");
+        assert_eq!(composio_auth_header("ak_project"), "x-api-key");
+        assert!(super::provider_url_allowed("https://api.stripe.com/v1/balance"));
+        assert!(super::provider_url_allowed("http://127.0.0.1:6333/collections"));
+        assert!(!super::provider_url_allowed("http://api.example.com/user"));
+        assert!(!super::provider_url_allowed("file:///c:/keys"));
+    }
+
+    #[test]
+    fn composio_connected_accounts_parse_does_not_echo_the_key() {
+        let secret = "ck_super_secret_value";
+        let body = r#"{"items":[
+            {"id":"ca_1","status":"ACTIVE","toolkit":{"slug":"gmail"},"access_token":"ck_super_secret_value"},
+            {"id":"ck_super_secret_value","status":"ACTIVE","toolkit":{"slug":"slack"}}
+        ]}"#;
+        let accounts = composio_accounts_from_body(body, secret).unwrap();
+        let text = serde_json::to_string(&accounts).unwrap();
+        assert!(!text.contains(secret));
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["id"], "ca_1");
+        assert_eq!(accounts[0]["name"], "gmail");
+        assert_eq!(accounts[0]["status"], "ACTIVE");
+        assert!(accounts[0].get("access_token").is_none());
+        assert!(composio_accounts_from_body("{}", secret).unwrap().is_empty());
+    }
+
+    #[test]
+    fn composio_search_lists_toolkits_and_drops_the_key() {
+        let secret = "ck_super_secret_value";
+        let payload = serde_json::json!({
+            "data": {
+                "toolkit_connection_statuses": [
+                    {"toolkit":"gmail","description":"Send mail","has_active_connection":true,"connection_details":{"connected_account_id":"ca_real_account"}},
+                    {"toolkit":"slack","description": format!("token {secret}"), "has_active_connection": true, "connection_details": {}},
+                    {"toolkit":"browser_tool","description":"No sign-in","has_active_connection":true,"no_auth":true},
+                    {"toolkit":"Not A Slug","description":"no","has_active_connection":false}
+                ],
+                "session": {"id":"sess_1"},
+                "tool_schemas": {"GMAIL_SEND": {"secret": secret}}
+            },
+            "successful": true
+        });
+        let result = serde_json::json!({
+            "content": [{ "type": "text", "text": payload.to_string() }]
+        });
+        let apps = super::composio_apps_from_search(&result, secret);
+        let text = serde_json::to_string(&apps).unwrap();
+        assert!(!text.contains(secret));
+        assert!(!text.contains("tool_schemas"));
+        assert!(!text.contains("GMAIL_SEND"));
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0]["id"], "gmail");
+        assert_eq!(apps[0]["name"], "Gmail");
+        assert_eq!(apps[0]["status"], "ACTIVE");
+        assert_eq!(apps[0]["description"], "Send mail");
+        assert_eq!(apps[1]["id"], "slack");
+        assert_eq!(apps[1]["status"], "");
+        assert!(!apps[1]["description"].as_str().unwrap().contains(secret));
+        assert!(apps.iter().all(|app| app["id"] != "browser_tool"));
+        assert_eq!(super::composio_session_id(&result), "sess_1");
+    }
+
+    #[test]
+    fn composio_redirect_stays_on_composio() {
+        let secret = "ck_super_secret_value";
+        let result = serde_json::json!({
+            "data": {
+                "results": {"gmail": {"redirect_url": "https://connect.composio.dev/link/ln_1"}},
+                "summary": {"initiated_connections": 1, "active_connections": 0},
+                "successful": true
+            }
+        });
+        let view = super::composio_connect_view(&result, "gmail", secret).unwrap();
+        assert_eq!(view["redirectUrl"], "https://connect.composio.dev/link/ln_1");
+        assert_eq!(view["status"], "INITIATED");
+        assert!(!view.to_string().contains(secret));
+        let evil = serde_json::json!({"redirect_url":"https://evil.example/link","summary":{"initiated_connections":1}});
+        assert!(super::composio_connect_view(&evil, "gmail", secret).is_err());
+        let http = serde_json::json!({"redirect_url":"http://connect.composio.dev/link/x"});
+        assert!(super::find_redirect(&http, 0).is_none());
+        let counted = serde_json::json!({"summary":{"active_connections":1,"initiated_connections":0}});
+        assert!(super::composio_connect_view(&counted, "gmail", secret).is_err());
+        let signed_in = serde_json::json!({"results":{"gmail":{"status":"active","connected_account_id":"ca_real_account"}},"summary":{"active_connections":1}});
+        let view = super::composio_connect_view(&signed_in, "gmail", secret).unwrap();
+        assert_eq!(view["status"], "ACTIVE");
+        assert_eq!(view["redirectUrl"], "");
+        let pending = serde_json::json!({"results":{"gmail":{"status":"initiated","connected_account_id":"ca_real_account"}}});
+        assert!(super::composio_connect_view(&pending, "gmail", secret).is_err());
+    }
+
+    #[test]
+    fn composio_empty_search_lists_sign_in_apps_without_marking_them_connected() {
+        let secret = "ck_super_secret_value";
+        let browsed = super::browse_composio(secret, "").unwrap();
+        assert!(browsed.apps.len() > 10);
+        assert!(browsed.apps.iter().any(|app| app["id"] == "gmail" && app["status"] == ""));
+        assert!(browsed.apps.iter().any(|app| app["id"] == "github"));
+        assert!(browsed.apps.iter().all(|app| app["status"] == ""));
+        assert!(!serde_json::to_string(&browsed.apps).unwrap().contains(secret));
+        assert!(browsed.session_id.is_empty());
+    }
+
+    #[test]
+    fn composio_slug_and_query_reject_a_key() {
+        assert!(super::composio_slug_ok("gmail"));
+        assert!(super::composio_slug_ok("google-calendar"));
+        assert!(!super::composio_slug_ok("Gmail"));
+        assert!(!super::composio_slug_ok("ck_super_secret_value"));
+        assert!(!super::composio_slug_ok("../gmail"));
+        assert_eq!(super::composio_query("  gmail  ", "ck_real").unwrap(), "gmail");
+        assert!(super::composio_query("ck_real pasted", "ck_real").is_err());
+        assert!(super::composio_query("", "ck_real").unwrap().is_empty());
+    }
+
+    #[test]
+    fn composio_toolkit_catalog_drops_a_key_slug() {
+        let secret = "ck_super_secret_value";
+        let body = r#"{"items":[{"slug":"gmail","name":"Gmail","meta":{"description":"Mail"}},{"slug":"ck_super_secret_value","name":"no"}]}"#;
+        let apps = super::composio_apps_from_toolkits(body, secret).unwrap();
+        let text = serde_json::to_string(&apps).unwrap();
+        assert!(!text.contains(secret));
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0]["id"], "gmail");
+        assert_eq!(apps[0]["name"], "Gmail");
+        assert_eq!(apps[0]["description"], "Mail");
+    }
+}
+
+/// https, or http only for this machine. Credential checks must not leave the webview's CORS wall.
+pub(crate) fn provider_url_allowed(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or("");
+    let local = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+    if local {
+        return url.scheme() == "https" || url.scheme() == "http";
+    }
+    url.scheme() == "https"
+}
+
+fn provider_http_blocking(method: &str, url: reqwest::Url, headers: std::collections::HashMap<String, String>, body: String) -> std::result::Result<(u16, String), String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "The provider could not be reached.".to_string())?;
+    let mut request = if method == "POST" { client.post(url) } else { client.get(url) };
+    let mut secrets = Vec::new();
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "host" | "content-length" | "transfer-encoding" | "connection") {
+            continue;
+        }
+        if value.len() > 8 * 1024 {
+            continue;
+        }
+        if value.len() >= 8 {
+            secrets.push(value.clone());
+        }
+        request = request.header(name, value);
+    }
+    if method == "POST" && !body.is_empty() {
+        request = request.body(body);
+    }
+    let response = request.send().map_err(|_| "The provider could not be reached.".to_string())?;
+    let status = response.status().as_u16();
+    let mut bytes = Vec::new();
+    let _ = std::io::Read::take(response, 64 * 1024).read_to_end(&mut bytes);
+    let mut text = String::from_utf8_lossy(&bytes).to_string();
+    for secret in secrets {
+        text = text.replace(&secret, "");
+        let bearer = secret.trim_start_matches("Bearer ").trim();
+        if bearer.len() >= 8 {
+            text = text.replace(bearer, "");
+        }
+    }
+    Ok((status, text))
+}
+
+#[tauri::command]
+pub async fn provider_http(state: State<'_, AppState>, method: String, url: String, headers: Option<std::collections::HashMap<String, String>>, body: Option<String>) -> Result<CommandResult> {
+    let method = method.trim().to_ascii_uppercase();
+    if method != "GET" && method != "POST" {
+        return Err(err("The provider address was not found."));
+    }
+    if !provider_url_allowed(&url) {
+        return Err(err("The provider address was not found."));
+    }
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| err("The provider address was not found."))?;
+    let headers = headers.unwrap_or_default();
+    let body = body.unwrap_or_default();
+    if body.len() > 16 * 1024 {
+        return Err(err("The provider check was too large."));
+    }
+    let (status, text) = tauri::async_runtime::spawn_blocking(move || provider_http_blocking(&method, parsed, headers, body))
+        .await
+        .map_err(|_| err("The provider could not be reached."))?
+        .map_err(err)?;
+    finish_payload(&state, None, Some(json!({ "status": status, "body": text })))
 }
 
 #[tauri::command]
@@ -1014,10 +2267,42 @@ pub async fn connect_mcp_server(
     finish(&state, Some(note))
 }
 
+fn plain_balance(note: &str) -> String {
+    note.replace("sandbox Hyperliquid margin is too low", "The policy ledger has no Hyperliquid margin for this size")
+        .replace("sandbox USDC balance is too low", "The policy ledger does not have that USDC amount")
+        .replace("sandbox card balance is too low", "The policy ledger does not have that card amount")
+        .replace("sandbox INR balance is too low", "The policy ledger does not have that INR amount")
+}
+
+fn ledger_spend_note(note: &str) -> String {
+    let note = plain_balance(note);
+    if note.contains("No chain transfer was broadcast") {
+        note
+    } else {
+        format!("{note}. No chain transfer was broadcast.")
+    }
+}
+
+fn require_spend(effect: &str) -> Result<()> {
+    if effect.trim() != "spend" {
+        return Err(err("Wallet credits are closed. Connect an address and refresh its balance."));
+    }
+    Ok(())
+}
+
+fn quant_record_note(status: &str, side: &str, pair: &str, size_usd: f64) -> String {
+    match status {
+        "WORKING" => format!("{side} {pair} ${size_usd:.2} is held for approval. No exchange order was sent."),
+        "REJECTED" => format!("{side} {pair} ${size_usd:.2} was rejected by policy. No exchange order was sent."),
+        _ => format!("{side} {pair} ${size_usd:.2} is recorded on the policy ledger. No exchange order was sent."),
+    }
+}
+
 #[tauri::command]
-pub async fn set_policy(state: State<'_, AppState>, max_per_tx_usd: f64, daily_cap_usd: f64, require_human_approval_above_usd: f64, max_slippage_bps: i64, killswitch_engaged: bool) -> Result<CommandResult> {
+pub async fn set_policy(state: State<'_, AppState>, max_per_tx_usd: f64, daily_cap_usd: f64, require_human_approval_above_usd: f64, max_slippage_bps: i64, killswitch_engaged: bool, pin: String) -> Result<CommandResult> {
     {
         let conn = guard(&state);
+        crate::wallet_live::check_pin(&conn, pin.trim())?;
         crate::wallet::set_policy(&conn, max_per_tx_usd, daily_cap_usd, require_human_approval_above_usd, max_slippage_bps, killswitch_engaged)?;
     }
     finish(&state, Some(if killswitch_engaged { "Kill switch is on. Agent spends and trades are blocked.".into() } else { "Policy saved.".into() }))
@@ -1036,25 +2321,70 @@ pub struct WalletRequest {
     pub kind: String,
     pub effect: String,
     pub slippage_bps: Option<i64>,
+    #[serde(default)]
+    pub pin: String,
 }
 
 #[tauri::command]
 pub async fn wallet_tx(state: State<'_, AppState>, request: WalletRequest) -> Result<CommandResult> {
     let toast = {
         let conn = guard(&state);
-        let actor = if request.actor.trim().is_empty() { "user" } else { request.actor.trim() };
-        crate::wallet::settle(&conn, &request.bot_profile_id, &request.rail, request.amount_usd, &request.native_amount, &request.counterparty, &request.purpose, actor, &request.kind, request.slippage_bps, &request.effect)?
+        require_wallet_pro(&conn)?;
+        crate::wallet_live::check_pin(&conn, request.pin.trim())?;
+        require_spend(&request.effect)?;
+        let note = crate::wallet::settle(
+            &conn,
+            &request.bot_profile_id,
+            &request.rail,
+            request.amount_usd,
+            &request.native_amount,
+            &request.counterparty,
+            &request.purpose,
+            &request.actor,
+            &request.kind,
+            request.slippage_bps,
+            "spend",
+        )
+        .map_err(|error| err(ledger_spend_note(&error.to_string())))?;
+        ledger_spend_note(&note)
     };
     finish(&state, Some(toast))
 }
 
 #[tauri::command]
-pub async fn review_tx(state: State<'_, AppState>, tx_id: String, approve: bool) -> Result<CommandResult> {
+pub async fn review_tx(state: State<'_, AppState>, tx_id: String, approve: bool, pin: String) -> Result<CommandResult> {
     let toast = {
         let conn = guard(&state);
-        crate::wallet::review(&conn, &tx_id, approve)?
+        crate::wallet_live::check_pin(&conn, pin.trim())?;
+        let note = crate::wallet::review(&conn, &tx_id, approve).map_err(|error| err(ledger_spend_note(&error.to_string())))?;
+        ledger_spend_note(&note)
     };
     finish(&state, Some(toast))
+}
+
+#[cfg(test)]
+mod wallet_command_notes {
+    #[test]
+    fn credits_stay_closed_and_quant_notes_do_not_claim_a_fill() {
+        assert!(super::require_spend("credit").unwrap_err().to_string().contains("Wallet credits are closed"));
+        assert!(super::require_spend("spend").is_ok());
+        let credit = super::ledger_spend_note("wallet credits are closed");
+        assert!(credit.contains("No chain transfer was broadcast"));
+        let filled = super::quant_record_note("FILLED", "LONG", "BTC-USD", 10.0);
+        assert!(filled.contains("recorded on the policy ledger"));
+        assert!(filled.contains("No exchange order was sent"));
+        assert!(!filled.contains("FILLED"));
+        assert!(!filled.to_lowercase().contains("rebate"));
+        assert!(!filled.contains("WebSocket"));
+        let simulated = super::quant_record_note("SIMULATED", "SHORT", "ETH-USD", 1.0);
+        assert!(simulated.contains("recorded on the policy ledger"));
+        let held = super::quant_record_note("WORKING", "LONG", "SOL-USD", 2.5);
+        assert!(held.contains("held for approval"));
+        let rejected = super::quant_record_note("REJECTED", "ARB_SPREAD", "BTC-ETH", 3.0);
+        assert!(rejected.contains("rejected by policy"));
+        let balance = super::plain_balance("sandbox Hyperliquid margin is too low");
+        assert!(!balance.to_lowercase().contains("sandbox"));
+    }
 }
 
 #[tauri::command]
@@ -1248,8 +2578,19 @@ pub struct ConnectWalletRequest {
     daily_limit_usd: f64,
 }
 
+fn require_wallet_pro(conn: &Connection) -> Result<()> {
+    if crate::licensing::pro_entitled(conn) {
+        return Ok(());
+    }
+    Err(err("The live wallet is a Ronic Pro feature. Open Plan & setup to upgrade."))
+}
+
 #[tauri::command]
 pub async fn connect_watched_wallet(state: State<'_, AppState>, request: ConnectWalletRequest) -> Result<CommandResult> {
+    {
+        let conn = guard(&state);
+        require_wallet_pro(&conn)?;
+    }
     crate::wallet_live::validate_address(&request.chain, &request.address)?;
     let chain = request.chain.clone();
     let address = request.address.trim().to_string();
@@ -1280,6 +2621,7 @@ pub async fn connect_watched_wallet(state: State<'_, AppState>, request: Connect
 pub async fn refresh_wallet_balance(state: State<'_, AppState>, id: String) -> Result<CommandResult> {
     let (chain, address, connection_type, status) = {
         let conn = guard(&state);
+        require_wallet_pro(&conn)?;
         crate::wallet_live::load_row(&conn, &id)?
     };
     if status == "frozen" {
@@ -1304,6 +2646,7 @@ pub async fn refresh_wallet_balance(state: State<'_, AppState>, id: String) -> R
 pub async fn disconnect_watched_wallet(state: State<'_, AppState>, id: String) -> Result<CommandResult> {
     {
         let conn = guard(&state);
+        require_wallet_pro(&conn)?;
         crate::wallet_live::delete_wallet(&conn, &id)?;
         let key_guard = state.vault_key.lock().unwrap_or_else(|error| error.into_inner());
         let mut secrets = state.secrets.lock().unwrap_or_else(|error| error.into_inner());
@@ -1314,9 +2657,11 @@ pub async fn disconnect_watched_wallet(state: State<'_, AppState>, id: String) -
 }
 
 #[tauri::command]
-pub async fn update_watched_wallet(state: State<'_, AppState>, id: String, status: String, make_default: bool) -> Result<CommandResult> {
+pub async fn update_watched_wallet(state: State<'_, AppState>, id: String, status: String, make_default: bool, pin: String) -> Result<CommandResult> {
     {
         let conn = guard(&state);
+        require_wallet_pro(&conn)?;
+        crate::wallet_live::check_pin(&conn, pin.trim())?;
         if !status.trim().is_empty() {
             crate::wallet_live::set_status(&conn, &id, status.trim())?;
         }
@@ -1331,6 +2676,7 @@ pub async fn update_watched_wallet(state: State<'_, AppState>, id: String, statu
 pub async fn assign_bot_spend(state: State<'_, AppState>, bot_id: String, limit_usd: f64) -> Result<CommandResult> {
     let note = {
         let conn = guard(&state);
+        require_wallet_pro(&conn)?;
         crate::wallet_live::assign_bot_spend(&conn, &bot_id, limit_usd)?
     };
     finish(&state, Some(note))
@@ -1340,6 +2686,7 @@ pub async fn assign_bot_spend(state: State<'_, AppState>, bot_id: String, limit_
 pub async fn set_wallet_pin(state: State<'_, AppState>, pin: String, current: Option<String>) -> Result<CommandResult> {
     let note = {
         let conn = guard(&state);
+        // Settings saves spend rules for every tier, so the PIN that guards them is not Pro-only.
         crate::wallet_live::set_pin(&conn, pin.trim(), current.unwrap_or_default().trim())?
     };
     finish(&state, Some(note))
@@ -1356,25 +2703,38 @@ pub async fn check_wallet_pin(state: State<'_, AppState>, pin: String) -> Result
 
 fn mask_secret(secret: &str) -> String {
     let secret = secret.trim();
-    if secret.len() <= 8 || secret.contains('\n') {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() <= 8 || secret.contains('\n') {
         return if secret.is_empty() { String::new() } else { "stored".into() };
     }
-    format!("{}...{}", &secret[..4], &secret[secret.len() - 4..])
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}...{tail}")
 }
 
 #[tauri::command]
-pub async fn set_ledger_mode(state: State<'_, AppState>, mode: String) -> Result<CommandResult> {
+pub async fn set_ledger_mode(state: State<'_, AppState>, mode: String, pin: String) -> Result<CommandResult> {
     let toast = {
         let conn = guard(&state);
-        crate::wallet_engine::set_ledger_mode(&conn, &mode)?
+        crate::wallet_live::check_pin(&conn, pin.trim())?;
+        crate::wallet_engine::set_ledger_mode(&conn, &mode)?;
+        if mode.trim() == "live_signer" {
+            "Policy signer armed for ledger spends. External rails stay locked. No exchange order or chain transfer is sent.".to_string()
+        } else if mode.trim() == "sandbox" {
+            "Policy ledger spends stay on this computer. No exchange order or chain transfer is sent.".to_string()
+        } else {
+            return Err(err("ledger mode must be sandbox or live_signer"));
+        }
     };
     finish(&state, Some(toast))
 }
 
 #[tauri::command]
-pub async fn bot_circuit_toggle(state: State<'_, AppState>, bot_id: String) -> Result<CommandResult> {
+pub async fn bot_circuit_toggle(state: State<'_, AppState>, bot_id: String, pin: String) -> Result<CommandResult> {
     let toast = {
         let conn = guard(&state);
+        require_wallet_pro(&conn)?;
+        crate::wallet_live::check_pin(&conn, pin.trim())?;
         let (_, note) = crate::wallet_engine::toggle_circuit(&conn, &bot_id)?;
         note
     };
@@ -1382,21 +2742,21 @@ pub async fn bot_circuit_toggle(state: State<'_, AppState>, bot_id: String) -> R
 }
 
 #[tauri::command]
-pub async fn quant_dispatch(state: State<'_, AppState>, pair: String, side: String, size_usd: f64, analyst: String, thesis: String) -> Result<CommandResult> {
+pub async fn quant_dispatch(state: State<'_, AppState>, pair: String, side: String, size_usd: f64, analyst: String, thesis: String, pin: String) -> Result<CommandResult> {
     let toast = {
         let conn = guard(&state);
-        let bot_id = db::kv_get(&conn, "active_profile")?.unwrap_or_default();
-        let order = crate::wallet_engine::dispatch_quant_order(&conn, &bot_id, &pair, &analyst, &thesis, &side, size_usd)?;
-        match order.status.as_str() {
-            "WORKING" => format!(
-                "⏸ {} order for {} held in the fail-closed approval queue — it exceeds the policy cap. Review it on the wallet screen.",
-                order.side, order.pair
-            ),
-            "REJECTED" => format!("✕ {} order rejected by the policy gate (cap, drawdown, or frozen bot). {}", order.side, order.reference),
-            _ => format!(
-                "⚡ Routed {} ${:.2} on {} over the Rust WebSocket in {:.1}ms · builder rebate ${:.4} (5 bps) · {}",
-                order.side, order.size_usd, order.pair, order.ws_latency_ms, order.rebate_usd, order.status
-            ),
+        require_wallet_pro(&conn)?;
+        crate::wallet_live::check_pin(&conn, pin.trim())?;
+        match crate::wallet_engine::dispatch_quant_order(&conn, "", &pair, &analyst, &thesis, &side, size_usd) {
+            Ok(order) => {
+                let note = quant_record_note(&order.status, &order.side, &order.pair, order.size_usd);
+                if order.status == "REJECTED" && order.reference.contains("too low") {
+                    format!("{note} {}", plain_balance(&order.reference))
+                } else {
+                    note
+                }
+            }
+            Err(error) => format!("{}. No exchange order was sent.", plain_balance(&error.to_string())),
         }
     };
     finish(&state, Some(toast))
@@ -1508,6 +2868,84 @@ pub async fn save_exported_file(
     }
 
     Ok(target_str)
+}
+
+fn media_mime(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        _ => return None,
+    })
+}
+
+fn checked_media_file(path: &str) -> Result<std::path::PathBuf> {
+    let trimmed = path.trim().trim_matches('`');
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(err("that path cannot be opened"));
+    }
+    let raw = std::path::PathBuf::from(trimmed);
+    if !raw.is_absolute() {
+        return Err(err("that path cannot be opened"));
+    }
+    let canon = std::fs::canonicalize(&raw).map_err(|_| err("that file is not on this computer"))?;
+    if !canon.is_file() {
+        return Err(err("that path is not a file"));
+    }
+    if media_mime(&canon).is_none() {
+        return Err(err("that file type cannot be opened from chat"));
+    }
+    Ok(canon)
+}
+
+fn open_with_default(path: &std::path::Path) -> Result<()> {
+    let raw = path.display().to_string();
+    let shown = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
+    #[cfg(windows)]
+    {
+        let escaped = shown.replace('\'', "''");
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-Command", &format!("Start-Process -FilePath '{escaped}'")]);
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+        cmd.spawn().map_err(|error| err(format!("could not open that file: {error}")))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        std::process::Command::new(program)
+            .arg(&shown)
+            .spawn()
+            .map_err(|error| err(format!("could not open that file: {error}")))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_local_file(path: String) -> Result<()> {
+    let target = checked_media_file(&path)?;
+    open_with_default(&target)
+}
+
+#[tauri::command]
+pub async fn read_chat_media(path: String) -> Result<String> {
+    use base64::Engine;
+    let target = checked_media_file(&path)?;
+    let meta = std::fs::metadata(&target).map_err(|error| err(format!("could not read that file: {error}")))?;
+    let video = matches!(media_mime(&target), Some(mime) if mime.starts_with("video/"));
+    let cap: u64 = if video { 40 * 1024 * 1024 } else { 12 * 1024 * 1024 };
+    if meta.len() > cap {
+        return Err(err("that file is saved, but it is too large to preview in chat"));
+    }
+    let bytes = std::fs::read(&target).map_err(|error| err(format!("could not read that file: {error}")))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 #[tauri::command]
@@ -1629,6 +3067,10 @@ pub async fn unlock_vault(state: State<'_, AppState>, password: String) -> Resul
     }
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes);
+    {
+        let conn = guard(&state);
+        crate::db::reconcile_provider_secrets(&conn, &map)?;
+    }
     *state.vault_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
     *state.secrets.lock().unwrap_or_else(|e| e.into_inner()) = map;
     state.unlocked.store(true, Ordering::Relaxed);
@@ -1637,9 +3079,26 @@ pub async fn unlock_vault(state: State<'_, AppState>, password: String) -> Resul
 
 #[tauri::command]
 pub async fn lock_vault(state: State<'_, AppState>) -> Result<CommandResult> {
+    let verifier = {
+        let conn = guard(&state);
+        crate::db::kv_get(&conn, "vault_verifier")?
+    };
+    if verifier.as_deref().unwrap_or("").is_empty() {
+        return Err(err("Set a passphrase before locking. Otherwise the next save can wipe keys that only exist in this session."));
+    }
     state.unlocked.store(false, Ordering::Relaxed);
+    // Same order as the vault writers (vault_key, then secrets): the opposite
+    // order deadlocks a save/remove that runs while the app locks.
+    {
+        let mut key = state.vault_key.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = key.as_mut() {
+            for byte in bytes.iter_mut() {
+                *byte = 0;
+            }
+        }
+        *key = None;
+    }
     state.secrets.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    *state.vault_key.lock().unwrap_or_else(|e| e.into_inner()) = None;
     finish(&state, Some("Vault locked.".into()))
 }
 
@@ -1694,9 +3153,24 @@ pub async fn generate_extension(state: State<'_, AppState>, prompt: String) -> R
     finish(&state, Some("Patch saved as a local extension file.".into()))
 }
 
+fn sign_in_belongs_in_the_browser(url: &reqwest::Url) -> bool {
+    if crate::site_window::embedded_auth_blocked(url) {
+        return true;
+    }
+    let path = url.path().to_ascii_lowercase();
+    path.contains("/oauth") || path.contains("/authorize") || path.contains("oauthplayground")
+}
+
 fn open_external_window(app: &AppHandle, provider_id: &str, url: &str) -> Result<String> {
     let safe_url = crate::util::normalize_harness_url(url);
     let parsed = crate::util::https_or_loopback(&safe_url)?;
+    // A marketplace key page in WebView2 follows the login to Google or GitHub,
+    // then Edge is given that same folder. Closing Edge restores a blank window.
+    // Chat consoles stay in a panel. Everything else uses the normal browser.
+    if sign_in_belongs_in_the_browser(&parsed) || !crate::site_window::page_stays_in_panel(&parsed) {
+        crate::site_window::open_system_browser(parsed.as_str()).map_err(|error| err(format!("could not open the page: {error}")))?;
+        return Ok("Opened the page in your browser. A website login does not connect the app.".into());
+    }
     let safe: String = provider_id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(48).collect();
     let window_label = format!("harness_{safe}");
     if let Some(existing) = app.get_webview_window(&window_label) {
@@ -1704,6 +3178,7 @@ fn open_external_window(app: &AppHandle, provider_id: &str, url: &str) -> Result
         // closing and immediately rebuilding under the same label can fail
         // with "label already exists". Navigating keeps the sign-in session
         // on the profile directory this window already owns.
+        crate::site_window::place_connector_window(&existing);
         existing.navigate(parsed).map_err(|e| err(e.to_string()))?;
         let _ = existing.set_focus();
         if let Some(view) = app.get_webview(existing.label()) {
@@ -1716,10 +3191,12 @@ fn open_external_window(app: &AppHandle, provider_id: &str, url: &str) -> Result
     // Sign-in popups are created on this same profile so the session cookie lands here.
     let handle = app.clone();
     let owner_label = window_label.clone();
+    let (width, height, x, y) = crate::site_window::connector_frame(app);
     let window = crate::site_window::site_window(
         WebviewWindowBuilder::new(app, &window_label, WebviewUrl::External(parsed))
             .title(format!("Ronic OS — {provider_id}"))
-            .inner_size(1140.0, 800.0)
+            .inner_size(width, height)
+            .position(x, y)
             .visible(true)
             .focused(true),
         dir,
@@ -1732,6 +3209,51 @@ fn open_external_window(app: &AppHandle, provider_id: &str, url: &str) -> Result
         crate::site_window::prepare_sign_in(&view, false);
     }
     Ok(format!("Opened a native window at {safe_url}."))
+}
+
+#[tauri::command]
+pub async fn provider_oauth_login(
+    provider: String,
+    authorize_url: String,
+    token_url: String,
+    redirect_uri: Option<String>,
+    client_id: String,
+    client_secret: String,
+    scopes: Vec<String>,
+    extra: Option<std::collections::HashMap<String, String>>,
+    mcp_url: Option<String>,
+) -> std::result::Result<crate::provider_oauth::OAuthTokens, crate::error::RonicError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let extra: Vec<(String, String)> = extra.unwrap_or_default().into_iter().collect();
+        let mcp = mcp_url.unwrap_or_default();
+        let mcp = mcp.trim().to_string();
+        if mcp.starts_with("https://") {
+            match crate::provider_oauth::login_remote_mcp(&provider, &mcp, redirect_uri.as_deref(), &client_id, &client_secret, &scopes, &extra) {
+                Ok(tokens) => return Ok(tokens),
+                Err(error) if client_id.trim().is_empty() || authorize_url.trim().is_empty() || token_url.trim().is_empty() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        let mut authorize_extra = extra;
+        let mut token_extra = Vec::new();
+        if mcp.starts_with("https://") && !authorize_extra.iter().any(|(key, _)| key == "resource") {
+            authorize_extra.push(("resource".into(), mcp.clone()));
+            token_extra.push(("resource".into(), mcp));
+        }
+        crate::provider_oauth::login(
+            &provider,
+            &authorize_url,
+            &token_url,
+            redirect_uri.as_deref(),
+            &client_id,
+            &client_secret,
+            &scopes,
+            &authorize_extra,
+            &token_extra,
+        )
+    })
+    .await
+    .map_err(|error| crate::error::err(error.to_string()))?
 }
 
 #[tauri::command]
@@ -2538,6 +4060,7 @@ pub async fn run_sandbox(state: State<'_, AppState>, command: String, bot_id: Op
 
 #[tauri::command]
 pub async fn memory_vault(
+    app: AppHandle,
     state: State<'_, AppState>,
     action: String,
     query: Option<String>,
@@ -2548,6 +4071,73 @@ pub async fn memory_vault(
     old_text: Option<String>,
 ) -> Result<CommandResult> {
     let action = action.trim().to_string();
+    if action == "extract" {
+        let raw_text = content.unwrap_or_default();
+        if raw_text.trim().is_empty() {
+            return Err(err("Paste or provide text to extract memories from."));
+        }
+        let want_model = query.as_deref().map(|s| s.trim().eq_ignore_ascii_case("model")).unwrap_or(false);
+        let resolved_bot: Option<String> = {
+            let conn = guard(&state);
+            let raw_scope = target.as_deref().unwrap_or("").trim();
+            if raw_scope.is_empty() || raw_scope.eq_ignore_ascii_case("global") || raw_scope.eq_ignore_ascii_case("Workspace default") {
+                None
+            } else {
+                conn.query_row(
+                    "SELECT id FROM bot_profiles WHERE id=?1 OR lower(handle)=lower(?1) LIMIT 1",
+                    params![raw_scope],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+            }
+        };
+        let mut model_used: Option<String> = None;
+        let mut facts = Vec::new();
+        if want_model {
+            let app_clone = app.clone();
+            let scope_clone = resolved_bot.clone();
+            let text_clone = raw_text.clone();
+            if let Ok(Ok((model_name, model_facts))) = tauri::async_runtime::spawn_blocking(move || {
+                let bg_state = app_clone.state::<AppState>();
+                crate::agent::extract_with_active_model(&bg_state, scope_clone.as_deref(), &text_clone)
+            })
+            .await
+            {
+                model_used = Some(model_name);
+                facts = model_facts;
+            }
+        }
+        if facts.is_empty() {
+            facts = crate::memory::extract_local_facts(&raw_text);
+        }
+        let (toast, payload) = {
+            let conn = guard(&state);
+            let summary = crate::memory::consolidate_facts(
+                &conn,
+                &facts,
+                if model_used.is_some() { "model_extract" } else { "smart_extract" },
+                resolved_bot.as_deref(),
+            )?;
+            let via = match model_used.as_deref() {
+                Some(m) => format!("active model ({m})"),
+                None => "local extractor".to_string(),
+            };
+            let toast = format!(
+                "Extracted via {via}: {} added, {} updated, {} deduped.",
+                summary.added, summary.updated, summary.skipped
+            );
+            let payload = json!({
+                "added": summary.added,
+                "updated": summary.updated,
+                "skipped": summary.skipped,
+                "usedModel": model_used.is_some(),
+                "model": model_used.unwrap_or_default(),
+                "notes": summary.notes,
+            });
+            (toast, payload)
+        };
+        return finish_payload(&state, Some(toast), Some(payload));
+    }
     let (toast, payload) = {
         let conn = guard(&state);
         match action.as_str() {
@@ -2608,7 +4198,7 @@ pub async fn workspace_git(
             action.trim(),
             path.unwrap_or_default().trim(),
             agent.unwrap_or_default().trim(),
-            prompt.unwrap_or_default().trim(),
+            &prompt.unwrap_or_default(),
         )
     })
     .await
@@ -2636,7 +4226,7 @@ pub async fn workspace_git_fast(
             action.trim(),
             path.unwrap_or_default().trim(),
             agent.unwrap_or_default().trim(),
-            prompt.unwrap_or_default().trim(),
+            &prompt.unwrap_or_default(),
         )
     })
     .await
@@ -2709,6 +4299,7 @@ pub async fn import_workflow(state: State<'_, AppState>, yaml_source: String) ->
     {
         let conn = guard(&state);
         write_workflow(&state.home, &id, &yaml)?;
+        crate::proxy::sync_hook_secret(&conn, &id, &triggers);
         if let Err(error) = conn.execute(
             "INSERT INTO workflows (id, name, yaml_source, nodes_json, triggers_json, current_status, paused_at_node_id, checkpoint_json, updated_at, schedule_enabled) VALUES (?1,?2,?3,?4,?5,'idle',NULL,'{}',?6,0)",
             params![id, name, yaml, serde_json::to_string(&nodes)?, serde_json::to_string(&triggers)?, now_ms()],
@@ -2724,6 +4315,9 @@ pub async fn import_workflow(state: State<'_, AppState>, yaml_source: String) ->
 pub async fn update_workflow(state: State<'_, AppState>, patch: WorkflowPatch) -> Result<CommandResult> {
     {
         let conn = guard(&state);
+        if workflow_active(&patch.id) {
+            return Err(err("pause the workflow before editing it"));
+        }
         apply_workflow(&conn, &state.home, &patch, false)?;
     }
     finish(&state, Some("Workflow file updated.".into()))
@@ -2786,30 +4380,16 @@ pub async fn pause_workflow(state: State<'_, AppState>, id: String, node_id: Opt
 
 #[tauri::command]
 pub async fn resume_workflow(app: AppHandle, id: String) -> Result<CommandResult> {
-    let workflow_state = {
+    let is_workflow = {
         let state = app.state::<AppState>();
         let conn = guard(&state);
-        conn.query_row("SELECT current_status, gate_pending_node_id, paused_at_node_id, nodes_json FROM workflows WHERE id=?1", params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))).ok()
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM workflows WHERE id=?1)", params![id], |row| row.get::<_, bool>(0))?
     };
-    if let Some((status, _, paused, nodes_raw)) = &workflow_state {
-        if status == "interrupted" {
-            return Err(err("this run was interrupted. Use Test workflow to start a new run instead of replaying side effects"));
-        }
-        if status == "error" {
-            let nodes: Vec<WfNode> = serde_json::from_str(nodes_raw).unwrap_or_default();
-            if paused.as_ref().is_some_and(|node_id| nodes.iter().any(|node| &node.id == node_id && node.kind == "wallet_execution")) {
-                return Err(err("a failed wallet step cannot be resumed safely. Use Test workflow to start a new run and verify the ledger first"));
-            }
-        }
-    }
-    if let Some((_status, gate_pending, _, _)) = workflow_state {
-        let approve_gate = !gate_pending.is_empty();
+    if is_workflow {
         let handle = app.clone();
         let note = match tauri::async_runtime::spawn_blocking(move || {
             let state = handle.state::<AppState>();
-            // Only a gate-generated pause is approved by Resume. A manual
-            // pause before a gate must stop there again for explicit approval.
-            execute_workflow(&state, &id, approve_gate, None)
+            execute_workflow(&state, &id, None, false)
         })
         .await
         {
@@ -2837,25 +4417,6 @@ pub async fn resume_workflow(app: AppHandle, id: String) -> Result<CommandResult
     finish(&state, Some(toast))
 }
 
-fn validate_workflow_nodes(nodes: &[WfNode]) -> Result<()> {
-    if nodes.is_empty() {
-        return Err(err("workflow needs at least one node"));
-    }
-    if nodes.len() > 200 {
-        return Err(err("workflow has too many steps (200 limit)"));
-    }
-    let mut ids = std::collections::HashSet::new();
-    for node in nodes {
-        if node.id.trim().is_empty() || !ids.insert(node.id.as_str()) {
-            return Err(err("every workflow step needs a unique id"));
-        }
-        if node.latency_ms < 0 {
-            return Err(err("latency_ms must be non-negative"));
-        }
-    }
-    Ok(())
-}
-
 fn apply_workflow(conn: &Connection, home: &std::path::Path, patch: &WorkflowPatch, _resume: bool) -> Result<()> {
     let (existing_name, existing_status, existing_paused, old_triggers_raw, existing_nodes_raw, checkpoint_raw): (String, String, Option<String>, String, String, String) = conn.query_row(
         "SELECT name, current_status, paused_at_node_id, triggers_json, nodes_json, checkpoint_json FROM workflows WHERE id=?1",
@@ -2870,7 +4431,7 @@ fn apply_workflow(conn: &Connection, home: &std::path::Path, patch: &WorkflowPat
     let checkpoint = serde_json::from_str::<Value>(&checkpoint_raw).ok().and_then(|value| value.as_object().cloned()).unwrap_or_default();
 
     let (mut name, status, mut paused, mut triggers, mut nodes) = if let Some(updated_nodes) = patch.nodes.clone() {
-        validate_workflow_nodes(&updated_nodes)?;
+        crate::yaml_flow::execution_order(&updated_nodes).map_err(err)?;
         let paused = existing_paused.filter(|pid| updated_nodes.iter().any(|n| &n.id == pid));
         (existing_name, existing_status, paused, existing_triggers, updated_nodes)
     } else if let Some(yaml) = patch.yaml_source.as_ref().filter(|s| !s.trim().is_empty()) {
@@ -2913,7 +4474,7 @@ fn apply_workflow(conn: &Connection, home: &std::path::Path, patch: &WorkflowPat
         let normalized = if trimmed.is_empty() {
             None
         } else {
-            Some(crate::coworker::normalize_schedule(trimmed).ok_or_else(|| err("use 'every 15m', 'every 1h', 'daily 09:00', or a daily cron"))?)
+            Some(crate::coworker::normalize_schedule(trimmed).ok_or_else(|| err(crate::coworker::SCHEDULE_HINT))?)
         };
         triggers.retain(|trigger| crate::coworker::normalize_schedule(trigger).is_none());
         if let Some(schedule) = normalized {
@@ -2923,15 +4484,29 @@ fn apply_workflow(conn: &Connection, home: &std::path::Path, patch: &WorkflowPat
     let triggers_raw = serde_json::to_string(&triggers)?;
     let schedule_changed = triggers_raw != old_triggers_raw;
     let schedule_enabled = patch.schedule_enabled.map(|enabled| if enabled { 1 } else { 0 });
+    let edited_steps = patch.nodes.is_some() || patch.yaml_source.as_ref().is_some_and(|yaml| !yaml.trim().is_empty())
+        || patch.model.is_some() || patch.prompt.is_some();
     let yaml = crate::yaml_flow::emit(&patch.id, &name, &status, paused.as_deref(), &triggers, &nodes, &checkpoint);
     write_workflow(home, &patch.id, &yaml)?;
-    let changed = conn.execute(
-        "UPDATE workflows SET name=?1, yaml_source=?2, nodes_json=?3, triggers_json=?4, current_status=?5, paused_at_node_id=?6, checkpoint_json=?7, gate_pending_node_id='', armed_at=CASE WHEN ?8 THEN ?9 ELSE armed_at END, last_fired_at=CASE WHEN ?8 THEN 0 ELSE last_fired_at END, schedule_enabled=COALESCE(?10, schedule_enabled), updated_at=?9 WHERE id=?11",
-        params![name, yaml, serde_json::to_string(&nodes)?, triggers_raw, status, paused, Value::Object(checkpoint).to_string(), schedule_changed, now_ms(), schedule_enabled, patch.id],
+    let tx = conn.unchecked_transaction()?;
+    crate::proxy::sync_hook_secret(&tx, &patch.id, &triggers);
+    let changed = tx.execute(
+        "UPDATE workflows SET name=?1, yaml_source=?2, nodes_json=?3, triggers_json=?4, current_status=?5, paused_at_node_id=?6, checkpoint_json=?7, gate_pending_node_id=CASE WHEN ?12 THEN '' ELSE gate_pending_node_id END, armed_at=CASE WHEN ?8 THEN ?9 ELSE armed_at END, last_fired_at=CASE WHEN ?8 THEN 0 ELSE last_fired_at END, schedule_enabled=COALESCE(?10, schedule_enabled), updated_at=?9 WHERE id=?11",
+        params![name, yaml, serde_json::to_string(&nodes)?, triggers_raw, status, paused, Value::Object(checkpoint).to_string(), schedule_changed, now_ms(), schedule_enabled, patch.id, edited_steps],
     )?;
     if changed == 0 {
         return Err(err("workflow not found"));
     }
+    if patch.schedule_enabled == Some(false) || !triggers.iter().any(|trigger| trigger == "webhook") {
+        let cancelled = tx.execute(
+            "UPDATE workflow_runs SET status='cancelled', error='Webhook automation was disabled.', finished_at=?1 WHERE workflow_id=?2 AND status='queued'",
+            params![now_ms(), patch.id],
+        )?;
+        if cancelled > 0 {
+            trim_workflow_history(&tx, &patch.id)?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2947,7 +4522,8 @@ fn pause_node(conn: &Connection, home: &std::path::Path, patch: &WorkflowPatch) 
         let node = nodes.iter_mut().find(|node| node.id == requested).ok_or_else(|| err("that step is not in this workflow"))?;
         node.status = "paused".into();
         Some(requested)
-    } else if let Some(node) = nodes.iter_mut().find(|node| node.status != "done") {
+    } else if let Some(index) = crate::yaml_flow::execution_order(&nodes).map_err(err)?.into_iter().find(|&index| nodes[index].status != "done") {
+        let node = &mut nodes[index];
         let id = node.id.clone();
         node.status = "paused".into();
         Some(id)
@@ -2978,7 +4554,7 @@ fn persist_workflow(
     let yaml = crate::yaml_flow::emit(id, name, status, paused, triggers, nodes, checkpoint);
     write_workflow(home, id, &yaml)?;
         conn.execute(
-            "UPDATE workflows SET yaml_source=?1, nodes_json=?2, triggers_json=?3, current_status=?4, paused_at_node_id=?5, checkpoint_json=?6, gate_pending_node_id='', updated_at=?7 WHERE id=?8",
+            "UPDATE workflows SET yaml_source=?1, nodes_json=?2, triggers_json=?3, current_status=?4, paused_at_node_id=?5, checkpoint_json=?6, updated_at=?7, gate_pending_node_id=CASE WHEN ?4='paused_editable' AND gate_pending_node_id=?5 THEN gate_pending_node_id ELSE '' END WHERE id=?8",
             params![yaml, serde_json::to_string(nodes)?, serde_json::to_string(triggers)?, status, paused, Value::Object(checkpoint.clone()).to_string(), now_ms(), id],
         )?;
         Ok(())
@@ -3004,10 +4580,13 @@ fn resolve_bot_profile(conn: &Connection, reference: &str) -> Option<String> {
     .ok()
 }
 
-// One workflow run at a time: runs rewrite the global active_profile KV and
-// node statuses, so two interleaved runs corrupt each other's state.
+// One workflow run at a time keeps checkpoints and the active pause request consistent.
 static WORKFLOW_RUN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static WORKFLOW_ACTIVE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn workflow_active(id: &str) -> bool {
+    WORKFLOW_ACTIVE.lock().is_ok_and(|slot| slot.as_deref() == Some(id))
+}
 
 struct WorkflowActiveGuard<'a>(&'a str);
 impl Drop for WorkflowActiveGuard<'_> {
@@ -3055,6 +4634,13 @@ fn workflow_retry(message: &str) -> bool {
         || lower.contains("status 500") || lower.contains("status 502") || lower.contains("status 503") || lower.contains("status 504")
 }
 
+fn workflow_attempt_used_tools(conn: &Connection, thread_id: &str, before: i64) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM execution_steps WHERE thread_id=?1 AND role='tool' AND rowid > ?2)",
+        params![thread_id, before], |row| row.get(0),
+    ).unwrap_or(true)
+}
+
 fn step_model_choice(model: &str) -> (Option<String>, Option<String>) {
     let model = model.trim();
     if model.is_empty() || model.eq_ignore_ascii_case("auto") || model.eq_ignore_ascii_case("custom") {
@@ -3072,6 +4658,16 @@ fn checkpoint_text(checkpoint: &serde_json::Map<String, Value>, node_id: &str) -
         Some(other) => other.to_string(),
         None => String::new(),
     }
+}
+
+fn workflow_inputs(checkpoint: &serde_json::Map<String, Value>, dependencies: &[String]) -> String {
+    if let [parent] = dependencies {
+        return checkpoint_text(checkpoint, parent);
+    }
+    dependencies.iter().filter_map(|parent| {
+        let output = checkpoint_text(checkpoint, parent);
+        (!output.is_empty()).then(|| format!("Step {parent}:\n{output}"))
+    }).collect::<Vec<_>>().join("\n\n")
 }
 
 fn fill_step_prompt(prompt: &str, node_name: &str, node_kind: &str, previous: &str, bot_handle: &str, workspace: &str) -> String {
@@ -3108,13 +4704,7 @@ fn rollup_status(nodes: &[WfNode]) -> &'static str {
     }
 }
 
-fn prepare_workflow_nodes(
-    nodes: &mut [WfNode],
-    checkpoint: &mut serde_json::Map<String, Value>,
-    paused_at: &mut Option<String>,
-    approve_paused_gate: bool,
-    only_node: Option<&str>,
-) -> Result<()> {
+fn prepare_workflow_nodes(nodes: &mut [WfNode], checkpoint: &mut serde_json::Map<String, Value>, only_node: Option<&str>, restart: bool) -> Result<()> {
     if let Some(target) = only_node {
         let node = nodes.iter_mut().find(|node| node.id == target).ok_or_else(|| err("that step is not in this workflow"))?;
         node.status = "pending".into();
@@ -3122,28 +4712,14 @@ fn prepare_workflow_nodes(
         checkpoint.remove(target);
         return Ok(());
     }
-    if !approve_paused_gate && !nodes.is_empty() {
+    if restart {
         for node in nodes.iter_mut() {
             node.status = "pending".into();
             node.latency_ms = 0;
         }
         checkpoint.clear();
-        *paused_at = None;
     }
     Ok(())
-}
-
-struct RestoreProfile<'a> {
-    state: &'a AppState,
-    original: Option<String>,
-}
-
-impl Drop for RestoreProfile<'_> {
-    fn drop(&mut self) {
-        let conn = guard(self.state);
-        let value = self.original.clone().unwrap_or_default();
-        let _ = kv_set(&conn, "active_profile", &value);
-    }
 }
 
 fn usd_amount_from_prompt(prompt: &str) -> f64 {
@@ -3245,13 +4821,31 @@ fn advance_after_step(
     Ok(WfAdvance::Continue)
 }
 
-pub(crate) fn run_saved_workflow(state: &AppState, id: &str) -> Result<String> {
-    execute_workflow_mode(state, id, false, None, "scheduled")
+pub(crate) const WORKFLOW_AUTOMATION_UNAVAILABLE: &str = "this workflow cannot start automatically right now";
+pub(crate) const WORKFLOW_BUSY: &str = "another workflow run is already in progress; wait for it to finish or pause it first";
+
+pub(crate) fn workflow_blocks_automation(status: &str) -> bool {
+    matches!(status, "running" | "paused_editable" | "interrupted")
 }
 
-fn execute_workflow(state: &AppState, id: &str, approve_paused_gate: bool, only_node: Option<&str>) -> Result<String> {
-    let trigger = if only_node.is_some() { "single_step" } else if approve_paused_gate { "resume" } else { "manual" };
-    execute_workflow_mode(state, id, approve_paused_gate, only_node, trigger)
+pub(crate) fn run_saved_workflow(state: &AppState, id: &str, trigger_kind: &str, queued_run: Option<&str>) -> Result<String> {
+    execute_workflow_mode(state, id, None, trigger_kind, true, queued_run)
+}
+
+fn execute_workflow(state: &AppState, id: &str, only_node: Option<&str>, restart: bool) -> Result<String> {
+    let trigger = if only_node.is_some() { "single_step" } else if !restart { "resume" } else { "manual" };
+    let outcome = execute_workflow_mode(state, id, only_node, trigger, restart, None);
+    crate::job_clock::wake();
+    outcome
+}
+
+pub(crate) fn trim_workflow_history(conn: &Connection, id: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM workflow_runs WHERE workflow_id=?1 AND status NOT IN ('queued','running') AND id NOT IN (
+            SELECT id FROM workflow_runs WHERE workflow_id=?1 AND status NOT IN ('queued','running') ORDER BY started_at DESC, rowid DESC LIMIT 20
+         )",
+        [id],
+    )
 }
 
 struct WorkflowRunGuard<'a> {
@@ -3290,10 +4884,7 @@ impl Drop for WorkflowRunGuard<'_> {
             "UPDATE workflow_runs SET status=?1, current_node_id=?2, error=?3, nodes_json=?4, checkpoint_json=?5, finished_at=?6 WHERE id=?7",
             params![status, current_node, error, nodes_raw_for(&nodes), Value::Object(checkpoint).to_string(), now_ms(), self.run_id],
         );
-        let _ = conn.execute(
-            "DELETE FROM workflow_runs WHERE workflow_id=?1 AND id NOT IN (SELECT id FROM workflow_runs WHERE workflow_id=?1 ORDER BY started_at DESC LIMIT 20)",
-            params![self.workflow_id],
-        );
+        let _ = trim_workflow_history(&conn, &self.workflow_id);
     }
 }
 
@@ -3329,84 +4920,138 @@ pub fn recover_interrupted_workflows(conn: &Connection, home: &std::path::Path) 
     Ok(recovered)
 }
 
-fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, only_node: Option<&str>, trigger_kind: &str) -> Result<String> {
+fn execute_workflow_mode(state: &AppState, id: &str, only_node: Option<&str>, trigger_kind: &str, restart: bool, queued_run: Option<&str>) -> Result<String> {
     use tauri::Emitter;
-    let _run_guard = WORKFLOW_RUN.try_lock().map_err(|_| err("another workflow run is already in progress; wait for it to finish or pause it first"))?;
+    let _run_guard = WORKFLOW_RUN.try_lock().map_err(|_| err(WORKFLOW_BUSY))?;
+    clear_pause(id);
     if let Ok(mut active) = WORKFLOW_ACTIVE.lock() {
         *active = Some(id.to_string());
     }
     let _active = WorkflowActiveGuard(id);
-    clear_pause(id);
-    let (name, triggers, mut nodes, mut paused_at, mut checkpoint): (String, Vec<String>, Vec<WfNode>, Option<String>, serde_json::Map<String, Value>) = {
+    let (name, triggers, mut nodes, mut checkpoint, approved_gate) = {
         let conn = guard(state);
-        let row = conn
+        let (name, triggers, nodes, paused, checkpoint, status, gate, enabled) = conn
             .query_row(
-                "SELECT name, triggers_json, nodes_json, paused_at_node_id, checkpoint_json FROM workflows WHERE id=?1",
+                "SELECT name, triggers_json, nodes_json, paused_at_node_id, checkpoint_json, current_status, gate_pending_node_id, schedule_enabled FROM workflows WHERE id=?1",
                 params![id],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
-                        serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                        serde_json::from_str::<Vec<String>>(&r.get::<_, String>(1)?).unwrap_or_default(),
+                        serde_json::from_str::<Vec<WfNode>>(&r.get::<_, String>(2)?).unwrap_or_default(),
                         r.get::<_, Option<String>>(3)?,
                         serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, bool>(7)?,
                     ))
                 },
             )
             .map_err(|_| err("workflow not found"))?;
-        (row.0, row.1, row.2, row.3, row.4)
+        if matches!(trigger_kind, "scheduled" | "webhook")
+            && (!state.unlocked.load(Ordering::SeqCst) || !enabled || workflow_blocks_automation(&status)
+                || (trigger_kind == "webhook" && !triggers.iter().any(|trigger| trigger == "webhook")))
+        {
+            return Err(err(WORKFLOW_AUTOMATION_UNAVAILABLE));
+        }
+        if trigger_kind == "resume" && status == "interrupted" {
+            return Err(err("This run was interrupted. Review the completed actions before starting a new run."));
+        }
+        if trigger_kind == "resume" && status == "error" && paused.as_ref().is_some_and(|node_id| {
+            nodes.iter().any(|node| &node.id == node_id && node.kind == "wallet_execution")
+        }) {
+            return Err(err("A failed wallet step cannot be resumed safely. Verify the ledger before starting a new run."));
+        }
+        let approved_gate = (trigger_kind == "resume" && status == "paused_editable" && paused.as_deref() == Some(gate.as_str())).then_some(gate);
+        (name, triggers, nodes, checkpoint, approved_gate)
     };
-    if nodes.is_empty() {
-        return Err(err("this workflow has no steps to run"));
-    }
+    let order = crate::yaml_flow::execution_order(&nodes).map_err(err)?;
+    let incomplete_dependency = |index| {
+        crate::yaml_flow::dependencies(&nodes, index).iter().find(|parent| {
+            nodes.iter().any(|node| node.id.as_str() == parent.as_str() && node.status != "done")
+        })
+    };
     let only = only_node.map(str::to_string);
-    prepare_workflow_nodes(&mut nodes, &mut checkpoint, &mut paused_at, approve_paused_gate, only.as_deref())?;
+    if let Some(target) = only.as_deref() {
+        let index = nodes.iter().position(|node| node.id == target).ok_or_else(|| err("that step is not in this workflow"))?;
+        if let Some(parent) = incomplete_dependency(index) {
+            return Err(err(format!("Complete prerequisite '{parent}' before running step '{target}'.")));
+        }
+    } else if !restart && order.iter().any(|&index| nodes[index].status == "done" && incomplete_dependency(index).is_some()) {
+        return Err(err("Completed steps have unfinished prerequisites. Review the connections before starting a new run."));
+    }
+    prepare_workflow_nodes(&mut nodes, &mut checkpoint, only.as_deref(), restart)?;
+    if restart && only.is_none() {
+        let conn = guard(state);
+        conn.execute("UPDATE workflows SET gate_pending_node_id='' WHERE id=?1", params![id])?;
+    }
     let app = state.app_handle.lock().ok().and_then(|g| g.clone());
-    let original_profile: Option<String> = {
+    let (workflow_thread, workflow_owner) = {
         let conn = guard(state);
-        kv_get(&conn, "active_profile").ok().flatten().filter(|value| !value.trim().is_empty())
-    };
-    let _restore_profile = RestoreProfile { state, original: original_profile.clone() };
-    let workflow_thread = {
-        let conn = guard(state);
-        let bot = if original_profile.as_deref().is_some_and(|bot| !bot.is_empty()) {
-            original_profile.clone().unwrap()
-        } else {
-            conn.query_row("SELECT id FROM bot_profiles ORDER BY created_at LIMIT 1", [], |row| row.get(0)).map_err(|_| err("create a bot before running a workflow"))?
-        };
+        let bot: String = conn.query_row(
+            "SELECT id FROM bot_profiles ORDER BY (id = (SELECT value FROM app_kv WHERE key='active_profile')) DESC, created_at LIMIT 1",
+            [], |row| row.get(0),
+        ).map_err(|_| err("create a bot before running a workflow"))?;
         let thread_id = format!("workflow_run_{id}");
         conn.execute(
             "INSERT INTO chat_threads (id,bot_profile_id,title,status,compacted_context_capsule,is_pinned,updated_at) VALUES (?1,?2,?3,'idle','',1,?4) ON CONFLICT(id) DO NOTHING",
             params![thread_id, bot, format!("Workflow · {name}"), now_ms()],
         )?;
-        thread_id
+        (thread_id, bot)
     };
     let _pin = crate::agent::pin_thread(&workflow_thread);
+    struct WorkflowActivityGuard<'a> {
+        state: &'a AppState,
+        thread_id: String,
+    }
+    impl Drop for WorkflowActivityGuard<'_> {
+        fn drop(&mut self) {
+            let conn = guard(self.state);
+            let _ = conn.execute(
+                "DELETE FROM execution_steps WHERE action_type = 'turn_activity' AND thread_id = ?1",
+                params![self.thread_id],
+            );
+        }
+    }
+    let _wf_activity_guard = WorkflowActivityGuard { state, thread_id: workflow_thread.clone() };
     let _run_history = {
         let conn = guard(state);
-        let run_id = nid("wfr");
-        conn.execute(
-            "INSERT INTO workflow_runs (id, workflow_id, trigger_kind, status, nodes_json, checkpoint_json, started_at) VALUES (?1,?2,?3,'running',?4,?5,?6)",
-            params![run_id, id, trigger_kind, serde_json::to_string(&nodes)?, Value::Object(checkpoint.clone()).to_string(), now_ms()],
-        )?;
+        let run_id = queued_run.map(str::to_owned).unwrap_or_else(|| nid("wfr"));
+        let nodes_json = serde_json::to_string(&nodes)?;
+        let checkpoint_json = Value::Object(checkpoint.clone()).to_string();
+        if queued_run.is_some() {
+            let tx = conn.unchecked_transaction()?;
+            let claimed = tx.execute(
+                "UPDATE workflow_runs SET status='running', nodes_json=?1, checkpoint_json=?2, started_at=?3
+                 WHERE id=?4 AND workflow_id=?5 AND status='queued' AND trigger_kind='webhook'
+                   AND EXISTS (SELECT 1 FROM workflows WHERE id=?5 AND schedule_enabled=1
+                               AND current_status NOT IN ('running','paused_editable','interrupted'))",
+                params![nodes_json, checkpoint_json, now_ms(), run_id, id],
+            )?;
+            if claimed != 1 {
+                return Err(err(WORKFLOW_AUTOMATION_UNAVAILABLE));
+            }
+            // Recovering a started run and retaining a queued run rely on this commit being atomic.
+            persist_workflow(&tx, &state.home, id, &name, "running", None, &triggers, &nodes, &checkpoint)?;
+            tx.commit()?;
+        } else {
+            conn.execute(
+                "INSERT INTO workflow_runs (id, workflow_id, trigger_kind, status, nodes_json, checkpoint_json, started_at) VALUES (?1,?2,?3,'running',?4,?5,?6)",
+                params![run_id, id, trigger_kind, nodes_json, checkpoint_json, now_ms()],
+            )?;
+        }
         WorkflowRunGuard { state, workflow_id: id.to_string(), run_id }
     };
 
-    let mut index = 0;
+    let pending: Vec<_> = order.into_iter().enumerate().filter(|&(_, index)| {
+        nodes[index].status != "done" && only.as_ref().map_or(true, |target| nodes[index].id == *target)
+    }).collect();
     let mut ran_only = false;
     let mut ran_name = String::new();
-    while index < nodes.len() {
-        if let Some(target) = &only {
-            if nodes[index].id != *target {
-                index += 1;
-                continue;
-            }
-        }
-        if nodes[index].status == "done" {
-            index += 1;
-            continue;
-        }
+    for (offset, &(position, index)) in pending.iter().enumerate() {
         let node_id = nodes[index].id.clone();
+        let next_id = pending.get(offset + 1).map(|&(_, next)| nodes[next].id.clone());
+        let step_number = position + 1;
         let node_kind = nodes[index].kind.clone();
         let node_name = nodes[index].name.clone();
         let node_prompt = nodes[index].prompt.clone();
@@ -3418,8 +5063,7 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
         }
 
         if gate {
-            let is_paused_here = paused_at.as_deref() == Some(node_id.as_str());
-            if !(approve_paused_gate && is_paused_here) {
+            if approved_gate.as_deref() != Some(node_id.as_str()) {
                 nodes[index].status = "paused".into();
                 nodes[index].latency_ms = 0;
                 {
@@ -3463,11 +5107,10 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
                         let conn = guard(state);
                         persist_workflow(&conn, &state.home, id, &name, "running", None, &triggers, &nodes, &checkpoint)?;
                     }
-                    let next_id = if index + 1 < nodes.len() { Some(nodes[index + 1].id.clone()) } else { None };
                     match advance_after_step(state, &app, id, &name, &triggers, &mut nodes, &checkpoint, &node_id, next_id.as_deref(), only.as_deref())? {
                         WfAdvance::Paused(note) => return Ok(note),
                         WfAdvance::OnlyDone => { ran_name = node_name.clone(); ran_only = true; break; }
-                        WfAdvance::Continue => index += 1,
+                        WfAdvance::Continue => {},
                     }
                     continue;
                 }
@@ -3483,6 +5126,8 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
                     let conn = guard(state);
                     if amount <= 0.0 {
                         Err(err("Wallet step has no dollar amount, so nothing was approved."))
+                    } else if bot.is_empty() {
+                        Err(err("Wallet step has no bot, so nothing was approved."))
                     } else {
                         crate::wallet::settle(&conn, &bot, rail, amount, &format!("{amount:.2} USD"), "workflow", &node_prompt, "agent", "payment", None, "spend")
                     }
@@ -3532,7 +5177,6 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
                 if let Some(app) = &app {
                     let _ = app.emit("ronic://wf-progress", json!({ "id": id, "status": "running", "nodes": nodes }));
                 }
-                let next_id = if index + 1 < nodes.len() { Some(nodes[index + 1].id.clone()) } else { None };
                 match advance_after_step(state, &app, id, &name, &triggers, &mut nodes, &checkpoint, &node_id, next_id.as_deref(), only.as_deref())? {
                     WfAdvance::Paused(note) => return Ok(note),
                     WfAdvance::OnlyDone => {
@@ -3540,7 +5184,7 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
                         ran_only = true;
                         break;
                     }
-                    WfAdvance::Continue => index += 1,
+                    WfAdvance::Continue => {},
                 }
                 continue;
             }
@@ -3554,7 +5198,6 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
             if let Some(app) = &app {
                 let _ = app.emit("ronic://wf-progress", json!({ "id": id, "status": "running", "nodes": nodes }));
             }
-            let next_id = if index + 1 < nodes.len() { Some(nodes[index + 1].id.clone()) } else { None };
             match advance_after_step(state, &app, id, &name, &triggers, &mut nodes, &checkpoint, &node_id, next_id.as_deref(), only.as_deref())? {
                 WfAdvance::Paused(note) => return Ok(note),
                 WfAdvance::OnlyDone => {
@@ -3562,38 +5205,44 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
                     ran_only = true;
                     break;
                 }
-                WfAdvance::Continue => index += 1,
+                WfAdvance::Continue => {},
             }
             continue;
         }
 
-        nodes[index].status = "running".into();
-        {
-            let conn = guard(state);
-            persist_workflow(&conn, &state.home, id, &name, "running", None, &triggers, &nodes, &checkpoint)?;
-        }
-        if let Some(app) = &app {
-            let _ = app.emit("ronic://wf-progress", json!({ "id": id, "status": "running", "nodes": nodes }));
-        }
         if stop_for_pause(state, &app, id, &name, &triggers, &mut nodes, &checkpoint, &node_id)? {
             return Ok(format!("Paused at step {node_id}. Press Resume to continue."));
         }
-        let mut step_bot = String::new();
-        if !node_bot.trim().is_empty() {
-            let resolved = {
-                let conn = guard(state);
-                resolve_bot_profile(&conn, &node_bot)
-            };
-            if let Some(bot_id) = resolved {
-                step_bot = bot_id.clone();
-                let conn = guard(state);
-                kv_set(&conn, "active_profile", &bot_id)?;
-            }
+        let step_owner = resolve_bot_profile(&guard(state), &node_bot).unwrap_or_else(|| workflow_owner.clone());
+        nodes[index].status = "running".into();
+        let step_label = format!("Workflow {}/{}: {}", step_number, nodes.len(), node_name);
+        {
+            let conn = guard(state);
+            persist_workflow(&conn, &state.home, id, &name, "running", None, &triggers, &nodes, &checkpoint)?;
+            conn.execute(
+                "UPDATE chat_threads SET bot_profile_id=?1, status='running', updated_at=?2 WHERE id=?3",
+                params![step_owner, now_ms(), workflow_thread],
+            )?;
+            let _ = db::record_turn_activity(&conn, &workflow_thread, &node_id, &step_label);
+            let _ = db::insert_step_in(
+                &conn,
+                &workflow_thread,
+                &node_id,
+                "assistant",
+                if node_bot.trim().is_empty() { "@workflow" } else { node_bot.trim() },
+                &format!("Running step {}/{}: **{}**...", step_number, nodes.len(), node_name),
+                "message",
+                &json!({ "progressUpdate": true, "workflowId": id, "stepIndex": step_number, "stepTotal": nodes.len() }),
+                0,
+            );
         }
-        let previous = if index > 0 { checkpoint_text(&checkpoint, &nodes[index - 1].id) } else { String::new() };
+        if let Some(app) = &app {
+            let _ = app.emit("ronic://wf-progress", json!({ "id": id, "status": "running", "stepIndex": step_number, "stepTotal": nodes.len(), "currentStep": node_name, "nodes": nodes }));
+        }
+        let previous = workflow_inputs(&checkpoint, crate::yaml_flow::dependencies(&nodes, index));
         let (handle, workspace) = {
             let conn = guard(state);
-            let handle = bot_label(&conn, &node_bot);
+            let handle = bot_label(&conn, &step_owner);
             let workspace = db::settings_of(&conn).map(|settings| settings.project_root).unwrap_or_default();
             (handle, workspace)
         };
@@ -3614,17 +5263,13 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
 
         if custom_model_provider.is_none() && provider_override.is_none() && model_override.is_none() {
             let conn = guard(state);
-            let bot = if step_bot.is_empty() {
-                kv_get(&conn, "active_profile").ok().flatten().unwrap_or_default()
-            } else {
-                step_bot
-            };
-            let claimed = crate::agent::claimed_model(&conn, &bot);
+            let claimed = crate::agent::claimed_model(&conn, &step_owner);
             if !claimed.is_empty() {
                 model_override = Some(claimed);
             }
         }
         let secrets = state.secrets.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = guard(state).query_row("SELECT COALESCE(MAX(rowid), 0) FROM execution_steps", [], |row| row.get(0))?;
         let started = std::time::Instant::now();
         let first = crate::agent::dispatch_workflow_step(
             state,
@@ -3638,8 +5283,11 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
             nodes[index].mcp_server_ids.as_deref(),
         );
         let outcome = match first {
-            Err(error) if workflow_retry(&error.0) => {
+            Err(error) if workflow_retry(&error.0) && !workflow_attempt_used_tools(&guard(state), &workflow_thread, before) => {
                 std::thread::sleep(Duration::from_millis(500));
+                if stop_for_pause(state, &app, id, &name, &triggers, &mut nodes, &checkpoint, &node_id)? {
+                    return Ok(format!("Paused at step {node_id}. Press Resume to continue."));
+                }
                 let retry = format!("{prompt}\n\nThe previous attempt failed: {error}\nTry this step once more.");
                 crate::agent::dispatch_workflow_step(
                     state,
@@ -3680,11 +5328,23 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
         {
             let conn = guard(state);
             persist_workflow(&conn, &state.home, id, &name, "running", None, &triggers, &nodes, &checkpoint)?;
+            let _ = conn.execute("UPDATE chat_threads SET status='running', updated_at=?1 WHERE id=?2", params![now_ms(), workflow_thread]);
+            let summary_line: String = checkpoint_text(&checkpoint, &node_id).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(180).collect();
+            let _ = db::insert_step_in(
+                &conn,
+                &workflow_thread,
+                &node_id,
+                "assistant",
+                if node_bot.trim().is_empty() { "@workflow" } else { node_bot.trim() },
+                &format!("Finished step {}/{} (**{}**, {}ms){}", step_number, nodes.len(), node_name, elapsed, if summary_line.is_empty() { String::new() } else { format!(": {summary_line}") }),
+                "message",
+                &json!({ "progressUpdate": true, "workflowId": id, "stepIndex": step_number, "stepTotal": nodes.len() }),
+                elapsed,
+            );
         }
         if let Some(app) = &app {
-            let _ = app.emit("ronic://wf-progress", json!({ "id": id, "status": "running", "nodes": nodes }));
+            let _ = app.emit("ronic://wf-progress", json!({ "id": id, "status": "running", "stepIndex": step_number, "stepTotal": nodes.len(), "nodes": nodes }));
         }
-        let next_id = if index + 1 < nodes.len() { Some(nodes[index + 1].id.clone()) } else { None };
         match advance_after_step(state, &app, id, &name, &triggers, &mut nodes, &checkpoint, &node_id, next_id.as_deref(), only.as_deref())? {
             WfAdvance::Paused(note) => return Ok(note),
             WfAdvance::OnlyDone => {
@@ -3692,7 +5352,7 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
                 ran_only = true;
                 break;
             }
-            WfAdvance::Continue => index += 1,
+            WfAdvance::Continue => {},
         }
     }
     if ran_only {
@@ -3715,6 +5375,8 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
     {
         let conn = guard(state);
         persist_workflow(&conn, &state.home, id, &name, "completed", None, &triggers, &nodes, &checkpoint)?;
+        let _ = conn.execute("DELETE FROM execution_steps WHERE action_type = 'turn_activity' AND thread_id = ?1", params![workflow_thread]);
+        let _ = conn.execute("UPDATE chat_threads SET bot_profile_id=?1, status='completed', updated_at=?2 WHERE id=?3", params![workflow_owner, now_ms(), workflow_thread]);
     }
     if let Some(app) = &app {
         let _ = app.emit("ronic://wf-progress", json!({ "id": id, "status": "completed", "nodes": nodes }));
@@ -3726,6 +5388,9 @@ fn execute_workflow_mode(state: &AppState, id: &str, approve_paused_gate: bool, 
 pub async fn delete_workflow(state: State<'_, AppState>, id: String) -> Result<CommandResult> {
     {
         let conn = guard(&state);
+        if workflow_active(&id) {
+            return Err(err("pause the workflow before deleting it"));
+        }
         conn.execute("DELETE FROM workflows WHERE id=?1", params![id])?;
         remove_workflow_file(&state.home, &id);
     }
@@ -3737,7 +5402,7 @@ pub async fn run_workflow(app: AppHandle, id: String, node_id: Option<String>) -
     let handle = app.clone();
     let note = match tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
-        execute_workflow(&state, &id, false, node_id.as_deref())
+        execute_workflow(&state, &id, node_id.as_deref(), node_id.is_none())
     })
     .await
     {
@@ -3766,30 +5431,15 @@ fn write_workflow(home: &std::path::Path, id: &str, yaml: &str) -> Result<()> {
 pub async fn set_ide_agent(state: State<'_, AppState>, agent: String) -> Result<CommandResult> {
     let sync = {
         let conn = guard(&state);
-        kv_set(&conn, "ide_agent", &agent)?;
-        let settings = db::settings_of(&conn).unwrap_or_default();
-        let binary = match agent.as_str() {
-            "claude" => settings.claude_path.clone(),
-            "aider" => settings.aider_path.clone(),
-            "opencode" => settings.opencode_path.clone(),
-            "codex" => settings.codex_path.clone(),
-            "gemini" => settings.gemini_path.clone(),
-            "cursor" => conn
-                .query_row("SELECT executable_path FROM linked_local_apps WHERE id = 'app_cursor'", [], |row| row.get(0))
-                .unwrap_or_default(),
-            "vscode" => conn
-                .query_row("SELECT executable_path FROM linked_local_apps WHERE id = 'app_vscode'", [], |row| row.get(0))
-                .unwrap_or_default(),
-            _ => String::new(),
-        };
-        crate::workspace_bridge::sync_harness_capabilities(
-            &conn,
-            &state.home,
-            agent.trim(),
-            &binary,
-            &settings.project_root,
-        )
-        .ok()
+        let agents = crate::coding_agents::catalog(&conn)?;
+        let pick = crate::coding_agents::lookup(&agents, agent.trim())?;
+        kv_set(&conn, "ide_agent", &pick.id)?;
+        if !pick.syncs_context() {
+            None
+        } else {
+            let settings = db::settings_of(&conn)?;
+            crate::workspace_bridge::sync_harness_capabilities(&conn, &state.home, &pick.id, &pick.program, &settings.project_root).ok()
+        }
     };
     finish_payload(&state, None, sync.map(|s| json!({ "sync": s })))
 }
@@ -4417,6 +6067,7 @@ pub async fn write_backup_to_path(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+    use tauri::Manager;
 
     #[test]
     fn duplicate_names_get_numbered_handles_instead_of_failing() {
@@ -4531,8 +6182,7 @@ mod tests {
         let mut checkpoint = serde_json::Map::new();
         checkpoint.insert("node_1".into(), json!("kept"));
         checkpoint.insert("node_2".into(), json!("old"));
-        let mut paused = Some("node_2".into());
-        prepare_workflow_nodes(&mut nodes, &mut checkpoint, &mut paused, false, Some("node_2")).unwrap();
+        prepare_workflow_nodes(&mut nodes, &mut checkpoint, Some("node_2"), true).unwrap();
         assert_eq!(nodes[0].status, "done");
         assert_eq!(nodes[1].status, "pending");
         assert_eq!(checkpoint.get("node_1").and_then(|value| value.as_str()), Some("kept"));
@@ -4541,25 +6191,28 @@ mod tests {
         let mut nodes = vec![sample_node("node_1", "done"), sample_node("node_2", "done")];
         let mut checkpoint = serde_json::Map::new();
         checkpoint.insert("node_1".into(), json!("old"));
-        let mut paused = Some("node_1".into());
-        prepare_workflow_nodes(&mut nodes, &mut checkpoint, &mut paused, false, None).unwrap();
+        prepare_workflow_nodes(&mut nodes, &mut checkpoint, None, true).unwrap();
         assert!(nodes.iter().all(|node| node.status == "pending"));
         assert!(checkpoint.is_empty());
-        assert!(paused.is_none());
 
         let mut nodes = vec![sample_node("node_1", "done"), sample_node("node_2", "error"), sample_node("node_3", "pending")];
         let mut checkpoint = serde_json::Map::new();
         checkpoint.insert("node_1".into(), json!("old"));
-        let mut paused = Some("node_2".into());
-        prepare_workflow_nodes(&mut nodes, &mut checkpoint, &mut paused, false, None).unwrap();
+        prepare_workflow_nodes(&mut nodes, &mut checkpoint, None, true).unwrap();
         assert!(nodes.iter().all(|node| node.status == "pending"));
         assert!(checkpoint.is_empty());
-        assert!(paused.is_none());
+
+        let mut nodes = vec![sample_node("node_1", "done"), sample_node("node_2", "paused")];
+        let mut checkpoint = serde_json::Map::new();
+        checkpoint.insert("node_1".into(), json!("kept"));
+        prepare_workflow_nodes(&mut nodes, &mut checkpoint, None, false).unwrap();
+        assert_eq!(nodes[0].status, "done");
+        assert_eq!(nodes[1].status, "paused");
+        assert_eq!(checkpoint.get("node_1").and_then(|value| value.as_str()), Some("kept"));
 
         let mut nodes = vec![sample_node("node_1", "done")];
         let mut checkpoint = serde_json::Map::new();
-        let mut paused = None;
-        prepare_workflow_nodes(&mut nodes, &mut checkpoint, &mut paused, true, None).unwrap();
+        prepare_workflow_nodes(&mut nodes, &mut checkpoint, None, false).unwrap();
         assert_eq!(nodes[0].status, "done");
     }
 
@@ -4571,6 +6224,67 @@ mod tests {
         for message in ["missing API key", "invalid model", "held for approval", "Still answering the previous message", "wallet policy denied"] {
             assert!(!workflow_retry(message), "{message}");
         }
+        let conn = Connection::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        assert!(!workflow_attempt_used_tools(&conn, "workflow", 0));
+        conn.execute_batch(
+            "INSERT INTO bot_profiles (id,handle,display_name,avatar,soul_markdown,primary_account_id,long_context_account_id,fallback_account_id,created_at) VALUES ('bot','@bot','Bot','','','','','',1);
+             INSERT INTO chat_threads (id,bot_profile_id,title,status,updated_at) VALUES ('workflow','bot','Workflow','idle',1);
+             INSERT INTO execution_steps (id,thread_id,role,action_type,created_at) VALUES ('step','workflow','tool','browser_inspect',1);",
+        ).unwrap();
+        assert!(workflow_attempt_used_tools(&conn, "workflow", 0));
+        assert!(!workflow_attempt_used_tools(&conn, "workflow", conn.last_insert_rowid()));
+        assert!(!workflow_attempt_used_tools(&conn, "other", 0));
+    }
+
+    #[test]
+    fn automatic_runs_leave_a_paused_workflow_and_its_approval_intact() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        conn.execute("INSERT INTO bot_profiles (id,handle,display_name,avatar,soul_markdown,primary_account_id,long_context_account_id,fallback_account_id,created_at) VALUES ('bot','@bot','Bot','','','','','',1)", []).unwrap();
+        let nodes = [
+            WfNode { kind: "approval_gate".into(), depends_on: Some(vec!["first".into()]), ..sample_node("second", "pending") },
+            WfNode { kind: "approval_gate".into(), depends_on: Some(vec![]), ..sample_node("first", "pending") },
+        ];
+        conn.execute(
+            "INSERT INTO workflows (id,name,yaml_source,nodes_json,triggers_json,updated_at) VALUES ('wf','Workflow','',?1,'[\"webhook\"]',1)",
+            [serde_json::to_string(&nodes).unwrap()],
+        ).unwrap();
+        let home = std::env::temp_dir().join(nid("ronic-wf-approval-test"));
+        let state = AppState {
+            conn: std::sync::Mutex::new(conn),
+            home: home.clone(),
+            heartbeat: Default::default(),
+            proxy_port: Default::default(),
+            ipc: Default::default(),
+            unlocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            secrets: Default::default(),
+            vault_key: Default::default(),
+            app_handle: Default::default(),
+        };
+        let secret = crate::proxy::sync_hook_secret(&guard(&state), "wf", &["webhook".into()]).unwrap();
+        let first = crate::proxy::queue_hook(&guard(&state), "wf", &secret, true).unwrap();
+        {
+            let _busy = WORKFLOW_RUN.lock().unwrap();
+            assert_eq!(run_saved_workflow(&state, "wf", "webhook", Some(&first)).unwrap_err().0, WORKFLOW_BUSY);
+        }
+        assert!(execute_workflow(&state, "wf", Some("second"), true).unwrap_err().0.contains("prerequisite 'first'"));
+        assert!(run_saved_workflow(&state, "wf", "webhook", Some(&first)).unwrap().contains("first"));
+        let row_status = |run_id: &str| guard(&state).query_row("SELECT status FROM workflow_runs WHERE id=?1", [run_id], |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!(row_status(&first), "paused_editable");
+        let next = crate::proxy::queue_hook(&guard(&state), "wf", &secret, true).unwrap();
+        assert_eq!(run_saved_workflow(&state, "wf", "webhook", Some(&next)).unwrap_err().0, WORKFLOW_AUTOMATION_UNAVAILABLE);
+        assert_eq!(row_status(&next), "queued");
+        assert_eq!(run_saved_workflow(&state, "wf", "scheduled", None).unwrap_err().0, WORKFLOW_AUTOMATION_UNAVAILABLE);
+        apply_workflow(&guard(&state), &home, &WorkflowPatch { id: "wf".into(), schedule_enabled: Some(false), ..Default::default() }, false).unwrap();
+        assert_eq!(row_status(&next), "cancelled");
+        assert!(execute_workflow(&state, "wf", None, false).unwrap().contains("second"));
+        guard(&state).execute("UPDATE workflows SET gate_pending_node_id='first' WHERE id='wf'", []).unwrap();
+        assert!(execute_workflow(&state, "wf", None, false).unwrap().contains("second"));
+        assert!(execute_workflow(&state, "wf", None, false).unwrap().contains("completed"));
+        assert_eq!(crate::proxy::queue_hook(&guard(&state), "wf", &secret, true), Err(409));
+        assert_eq!(row_status(&first), "paused_editable");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]
@@ -4623,6 +6337,12 @@ mod tests {
 
     #[test]
     fn workflow_prompts_keep_the_previous_step_and_model_choice_is_split() {
+        let mut checkpoint = serde_json::Map::new();
+        checkpoint.insert("one".into(), json!("alpha"));
+        checkpoint.insert("two".into(), json!("beta"));
+        checkpoint.insert("unrelated".into(), json!("do not feed this into the join"));
+        assert_eq!(workflow_inputs(&checkpoint, &["one".into()]), "alpha");
+        assert_eq!(workflow_inputs(&checkpoint, &["one".into(), "two".into()]), "Step one:\nalpha\n\nStep two:\nbeta");
         let filled = fill_step_prompt("Use {{ $steps.previous.output }} and {{ $bot.handle }}", "Read", "llm_reasoning", "alpha", "@scout", "");
         assert_eq!(filled, "Use alpha and @scout");
         let chained = fill_step_prompt("Go", "Read", "browser_inspect", "alpha", "", "");
@@ -4646,6 +6366,70 @@ mod tests {
         assert!(path.is_file());
         remove_workflow_file(&home, "wf_demo");
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn policy_numbers(app: &tauri::App<tauri::test::MockRuntime>) -> (f64, f64, f64, i64, bool) {
+        let state = app.state::<crate::AppState>();
+        let conn = guard(state.inner());
+        let policy = crate::db::load_policy(&conn).unwrap();
+        (
+            policy.max_per_tx_usd,
+            policy.daily_cap_usd,
+            policy.require_human_approval_above_usd,
+            policy.max_slippage_bps,
+            policy.killswitch_engaged,
+        )
+    }
+
+    #[test]
+    fn set_policy_command_rejects_a_wrong_pin_and_saves_with_the_right_one() {
+        let home = std::env::temp_dir().join(format!("ronic-pin-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let conn = db::open(&home.join("state.db")).unwrap();
+        db::migrate(&conn).unwrap();
+        db::drop_reference_fixture(&conn, &home).unwrap();
+        db::seed_if_empty(&conn, &home).unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(crate::AppState {
+                conn: std::sync::Mutex::new(conn),
+                home: home.clone(),
+                heartbeat: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                proxy_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
+                ipc: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+                unlocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                secrets: std::sync::Mutex::new(std::collections::HashMap::new()),
+                vault_key: std::sync::Mutex::new(None),
+                app_handle: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            })
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let seeded = policy_numbers(&app);
+        assert_ne!(seeded.0, 11.0, "the saved caps must differ from the seeded caps");
+
+        let missing = tauri::async_runtime::block_on(set_policy(app.state(), 11.0, 80.0, 7.0, 20, true, "1234".into()));
+        let missing = missing.unwrap_err().to_string();
+        assert!(missing.contains("Set a wallet PIN"), "{missing}");
+        assert_eq!(policy_numbers(&app), seeded);
+
+        {
+            let state = app.state::<crate::AppState>();
+            let conn = guard(state.inner());
+            crate::wallet_live::set_pin(&conn, "1234", "").unwrap();
+        }
+        let wrong = tauri::async_runtime::block_on(set_policy(app.state(), 11.0, 80.0, 7.0, 20, true, "0000".into()));
+        let wrong = wrong.unwrap_err().to_string();
+        assert!(wrong.contains("Incorrect"), "{wrong}");
+        assert_eq!(policy_numbers(&app), seeded);
+        let blank = tauri::async_runtime::block_on(set_policy(app.state(), 11.0, 80.0, 7.0, 20, true, "  ".into()));
+        let blank = blank.unwrap_err().to_string();
+        assert!(blank.contains("Incorrect"), "{blank}");
+        assert_eq!(policy_numbers(&app), seeded);
+
+        let saved = tauri::async_runtime::block_on(set_policy(app.state(), 11.0, 80.0, 7.0, 20, false, "1234".into()));
+        assert!(saved.is_ok(), "{saved:?}");
+        assert_eq!(policy_numbers(&app), (11.0, 80.0, 7.0, 20, false));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

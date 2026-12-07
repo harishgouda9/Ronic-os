@@ -21,7 +21,11 @@ function read<T>(key: string, fallback: T): T {
 }
 
 function write(key: string, value: unknown) {
-  localStorage.setItem(key, JSON.stringify(value));
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* full or blocked storage must not stop the model list from rendering */
+  }
 }
 
 function allowModel(model: ChatModel, keyed: ReadonlySet<string>, ollamaReady: boolean) {
@@ -140,16 +144,14 @@ export const EFFORT_OPTIONS: { id: Effort; label: string }[] = [
 export function readBotModels(): Record<string, string> {
   const raw = read<Record<string, unknown>>(BOT_MODELS, {});
   const out: Record<string, string> = {};
-  const seen = new Set<string>();
   for (const [botId, modelId] of Object.entries(raw)) {
-    if (typeof modelId !== "string" || !modelId.trim() || seen.has(modelId)) continue;
-    seen.add(modelId);
-    out[botId] = modelId;
+    if (typeof modelId !== "string" || !modelId.trim()) continue;
+    out[botId] = modelId.trim();
   }
   return out;
 }
 
-/** One model id belongs to one bot. Choosing it here takes it off the others. */
+/** Assign model to bot. Multiple bots can share the same model. */
 export function claimModel(map: Record<string, string>, botId: string, modelId: string): Record<string, string> {
   const next = { ...map };
   const bot = botId.trim();
@@ -159,19 +161,11 @@ export function claimModel(map: Record<string, string>, botId: string, modelId: 
     delete next[bot];
     return next;
   }
-  for (const key of Object.keys(next)) {
-    if (key !== bot && next[key] === model) delete next[key];
-  }
   next[bot] = model;
   return next;
 }
 
-export function modelClaimedBy(map: Record<string, string>, modelId: string, exceptBotId: string): string {
-  const model = modelId.trim();
-  if (!model) return "";
-  for (const [bot, id] of Object.entries(map)) {
-    if (bot !== exceptBotId && id === model) return bot;
-  }
+export function modelClaimedBy(_map: Record<string, string>, _modelId: string, _exceptBotId: string): string {
   return "";
 }
 
@@ -192,7 +186,7 @@ export function keepBotModel(botId: string, current: string, ids: readonly strin
   const allowed = new Set(ids);
   const owned = modelForBot(botId);
   if (owned && allowed.has(owned)) return owned;
-  if (current && allowed.has(current) && !modelClaimedBy(readBotModels(), current, botId)) return current;
+  if (current && allowed.has(current)) return current;
   return "";
 }
 
@@ -200,7 +194,7 @@ export function composerModelFor(botId: string): { id: string; providerId: strin
   return shapedModel(modelForBot(botId));
 }
 
-export function addCustom(draft: { label: string; upstreamModel: string; providerId: string }) {
+export function addCustom(draft: { label: string; upstreamModel: string; providerId: string; group?: string }) {
   const route = routeFor(draft.providerId);
   const model: ChatModel = {
     id: `custom:${Date.now().toString(16)}`,
@@ -209,7 +203,7 @@ export function addCustom(draft: { label: string; upstreamModel: string; provide
     kind: route.kind,
     previewBase: route.previewBase,
     upstreamModel: draft.upstreamModel.trim(),
-    group: "Custom",
+    group: draft.group?.trim() || route.group,
     custom: true,
   };
   const all = read<ChatModel[]>(CUSTOM, []);
@@ -297,7 +291,9 @@ function arrayField<T>(data: unknown, key: string): T[] {
   return Array.isArray(value) ? value as T[] : [];
 }
 
-export async function loadConnectedModels(keyedIds: readonly string[]) {
+export type ConnectedModels = { count: number; notes: string[]; ollama: boolean; keyed: string[] };
+
+export async function loadConnectedModels(keyedIds: readonly string[]): Promise<ConnectedModels> {
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
     const { listProviderModels } = await import("../lib/tauriBridge");
     const listed = await listProviderModels();
@@ -311,15 +307,27 @@ export async function loadConnectedModels(keyedIds: readonly string[]) {
       group: item.group,
     }));
     write(LIVE, models);
-    return { count: models.length, notes: listed.notes, ollama: models.some((item) => item.providerId === "prov_ollama") };
+    return {
+      count: models.length,
+      notes: listed.notes,
+      ollama: models.some((item) => item.providerId === "prov_ollama"),
+      keyed: listed.keyed ?? [...new Set(models.map((item) => item.providerId))],
+    };
   }
-  return refreshLiveModels(keyedIds);
+  // The browser preview keeps keys in session storage. Re-read them here so a
+  // refresh that ran from an older render still sees a key saved a moment ago.
+  const ids = new Set(keyedIds);
+  for (const route of PROVIDER_ROUTES) {
+    if (route.providerId !== "prov_ollama" && secretFor(route.providerId)) ids.add(route.providerId);
+  }
+  return refreshLiveModels([...ids]);
 }
 
-export async function refreshLiveModels(keyedIds: readonly string[]) {
+export async function refreshLiveModels(keyedIds: readonly string[]): Promise<ConnectedModels> {
   const notes: string[] = [];
   const found: ChatModel[] = [];
   const keyed = new Set(keyedIds);
+  const authorized = new Set<string>();
   const jobs: Promise<void>[] = [];
   if (keyed.size === 0) notes.push("No API keys are stored. Continue with ChatGPT, or open a provider and paste a key. Ollama models appear when it is running.");
   for (const route of PROVIDER_ROUTES) {
@@ -333,6 +341,7 @@ export async function refreshLiveModels(keyedIds: readonly string[]) {
       notes.push(`${route.name}: the key is not in this session.`);
       continue;
     }
+    authorized.add(route.providerId);
     if (!route.listUrl) {
       notes.push(`${route.name}: add the model id with Add custom model.`);
       continue;
@@ -347,7 +356,7 @@ export async function refreshLiveModels(keyedIds: readonly string[]) {
   }
   await Promise.all(jobs);
   write(LIVE, found);
-  return { count: found.length, notes, ollama: found.some((item) => item.providerId === "prov_ollama") };
+  return { count: found.length, notes, ollama: found.some((item) => item.providerId === "prov_ollama"), keyed: [...authorized] };
 }
 
 async function pull(url: string, headers: Record<string, string> | undefined, parse: (data: unknown) => ChatModel[], name: string, notes: string[], found: ChatModel[]) {

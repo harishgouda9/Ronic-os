@@ -7,10 +7,17 @@ import {
   installMarketplaceItem,
   isItemConnected,
   isPlaceholderCredential,
+  oneClickOAuthReady,
+  oauthErrorNeedsClientId,
+  OAUTH_LOOPBACK,
+  remoteAuthorizeReady,
+  remoteMcpUrl,
   removeMarketplaceItem,
+  resolveOAuthClientId,
   type MarketplaceCatalogItem,
 } from "../kernel/marketplaceCatalog";
 import { verifyMcpCredentials } from "../kernel/mcpAuthVerify";
+import { runMarketplaceOAuth } from "../kernel/marketplaceOAuth";
 import { useRonic } from "../store";
 import type { Step } from "../types";
 
@@ -55,6 +62,20 @@ export function McpConnectCard({ step }: { step: Step }) {
   const [localPathInput, setLocalPathInput] = useState("");
   const [customUrlInput, setCustomUrlInput] = useState(reqUrl);
   const [customCmdInput, setCustomCmdInput] = useState(reqCommand);
+  const envOAuthClientId =
+    catalogItem && (catalogItem.slug.includes("google") || catalogItem.id === "mcp-gmail")
+      ? String((import.meta as unknown as { env?: Record<string, string> }).env?.VITE_GOOGLE_OAUTH_CLIENT_ID || "").trim()
+      : "";
+  const envOAuthClientSecret =
+    catalogItem && (catalogItem.slug.includes("google") || catalogItem.id === "mcp-gmail")
+      ? String((import.meta as unknown as { env?: Record<string, string> }).env?.VITE_GOOGLE_OAUTH_CLIENT_SECRET || "").trim()
+      : "";
+  const [oauthClientId, setOauthClientId] = useState(() =>
+    catalogItem ? resolveOAuthClientId(catalogItem, envOAuthClientId) : ""
+  );
+  const [oauthClientSecret, setOauthClientSecret] = useState("");
+  const [oauthBusy, setOauthBusy] = useState(false);
+  const [askClientId, setAskClientId] = useState(false);
 
   const authVault = useMemo(() => {
     void vaultTick;
@@ -121,8 +142,9 @@ export function McpConnectCard({ step }: { step: Step }) {
         );
         msg = await installMarketplaceItem(catalogItem, profileId, run, {
           identity: checked.identity,
-          secretKey: token || svcJson,
+          secretKey: checked.secret || token || svcJson,
           advanced,
+          expiresAt: checked.expiresAt,
           verified: true,
         });
       } else if (authMethod === "api_key") {
@@ -195,6 +217,57 @@ export function McpConnectCard({ step }: { step: Step }) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setWorking(false);
+    }
+  };
+
+  const handleOneClickOAuth = async () => {
+    if (!catalogItem) return;
+    const clientId = (oauthClientId || resolveOAuthClientId(catalogItem, envOAuthClientId)).trim();
+    const blocked = oneClickOAuthReady(catalogItem, clientId);
+    if (blocked) {
+      setAskClientId(true);
+      setErrorMsg(blocked);
+      return;
+    }
+    // An empty list is valid (Notion); the kernel then omits the scope parameter.
+    const scopes = catalogItem.authConfig?.scopes || [];
+    const clientSecret = (oauthClientSecret || String(catalogItem.authConfig?.clientSecret || "") || envOAuthClientSecret).trim();
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setWorking(true);
+    setOauthBusy(true);
+    try {
+      const extra: Record<string, string> = {
+        ...(catalogItem.authConfig?.authParams || {}),
+        ...(isGoogle ? { access_type: "offline", prompt: "consent" } : {}),
+      };
+      const session = await runMarketplaceOAuth({
+        item: catalogItem,
+        clientId,
+        clientSecret,
+        scopes,
+        redirectUri: "",
+        extra,
+        run,
+      });
+      const msg = await installMarketplaceItem(catalogItem, profileId, run, {
+        secretKey: session.bundle,
+        identity: session.identity,
+        expiresAt: session.expiresAt,
+        verified: true,
+      });
+      if (session.clientId) setOauthClientId(session.clientId);
+      setVaultTick((t) => t + 1);
+      setEditing(false);
+      setSuccessMsg(msg || session.detail);
+      setToast(msg || `${catalogItem.name} connected.`);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      if (oauthErrorNeedsClientId(detail)) setAskClientId(true);
+      setErrorMsg(detail);
+    } finally {
+      setWorking(false);
+      setOauthBusy(false);
     }
   };
 
@@ -292,16 +365,35 @@ export function McpConnectCard({ step }: { step: Step }) {
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">{description}</p>
           </div>
         </div>
-        {catalogItem?.authConfig?.keyUrl && !showConnectedView && (
-          <a
-            href={catalogItem.authConfig.keyUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="shrink-0 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1"
+        {catalogItem && (catalogItem.authConfig?.keyUrl || catalogItem.keyUrl) && !showConnectedView && (
+          <button
+            type="button"
+            onClick={() => {
+              const url =
+                catalogItem.authConfig?.keyUrl ||
+                catalogItem.keyUrl ||
+                catalogItem.authConfig?.oauthUrl ||
+                catalogItem.websiteUrl ||
+                "";
+              if (!url) return;
+              void (async () => {
+                try {
+                  const opened = await run("open_provider_window", { label: catalogItem.id, url });
+                  if (opened == null) {
+                    window.open(url, "_blank", "noopener,noreferrer");
+                  }
+                } catch {
+                  try {
+                    window.open(url, "_blank", "noopener,noreferrer");
+                  } catch {}
+                }
+              })();
+            }}
+            className="shrink-0 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 cursor-pointer"
           >
             <span>Get Token</span>
             <ExternalLink size={11} />
-          </a>
+          </button>
         )}
       </div>
 
@@ -351,9 +443,85 @@ export function McpConnectCard({ step }: { step: Step }) {
           }}
           className="space-y-3"
         >
+          {/* Sign in first: the card only turns green after a real check. */}
+          {catalogItem && authMethod !== "none" && authMethod !== "local_daemon" && authMethod !== "local_path" && (
+            <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200/80 dark:border-indigo-800/60">
+              <p className="text-xs font-bold text-indigo-900 dark:text-indigo-200">
+                Sign in at {catalogItem.name} first
+              </p>
+              <p className="text-[11px] text-indigo-700 dark:text-indigo-300 leading-relaxed mt-0.5">
+                {authMethod === "oauth" || remoteAuthorizeReady(catalogItem)
+                  ? "Sign in below. Approving the account page connects this app. A login on the website, by itself, leaves the card unconnected."
+                  : "Paste a real token or key below. This card turns green only after the provider verifies it."}
+              </p>
+            </div>
+          )}
+
           {/* OAUTH */}
-          {authMethod === "oauth" && catalogItem && (
+          {catalogItem && (authMethod === "oauth" || remoteAuthorizeReady(catalogItem)) && (
             <div className="space-y-2.5">
+              <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-800/60 bg-indigo-50/70 dark:bg-indigo-950/40 p-3 space-y-2">
+                {isTauri() ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleOneClickOAuth()}
+                    disabled={working}
+                    className="w-full px-4 py-2 text-xs font-bold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-xs transition disabled:opacity-50 flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <ShieldCheck size={13} />
+                    <span>
+                      {oauthBusy
+                        ? "Waiting for sign-in…"
+                        : `Sign in with ${catalogItem.authConfig?.providerName || catalogItem.name} (one click)`}
+                    </span>
+                  </button>
+                ) : (
+                  <p className="text-[11px] text-indigo-700 dark:text-indigo-300">
+                    One-click sign-in runs in the desktop app.
+                  </p>
+                )}
+                {(oauthClientId || resolveOAuthClientId(catalogItem, envOAuthClientId)).trim() && !askClientId ? (
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    A browser tab opens for consent. Approving it connects this app. You do not paste a token.
+                  </p>
+                ) : remoteMcpUrl(catalogItem) && oneClickOAuthReady(catalogItem, "") === null && !askClientId ? (
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Sign in opens the account page. If this app does not publish its own sign-in, paste a Client ID and press Sign in again.
+                  </p>
+                ) : (
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 block">
+                      One-time OAuth Client ID
+                    </label>
+                    <input
+                      type="text"
+                      value={oauthClientId}
+                      onChange={(e) => setOauthClientId(e.target.value)}
+                      placeholder="xxxxxxxx.apps.googleusercontent.com"
+                      className="w-full px-3 py-2 text-xs font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 outline-none focus:border-indigo-500"
+                    />
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      {isGoogle
+                        ? `Create a Google Desktop app OAuth client and register ${OAUTH_LOOPBACK}. Paste the ID once. It is remembered on this computer.`
+                        : `Register ${OAUTH_LOOPBACK} as the callback, paste the Client ID once, then press Sign in. For X, the app type is Native App. Leave the secret empty.`}
+                    </p>
+                  </div>
+                )}
+                {!catalogItem.authConfig?.clientSecret && !envOAuthClientSecret && (
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 block">
+                      Client Secret (optional for a Native or public app)
+                    </label>
+                    <input
+                      type="password"
+                      value={oauthClientSecret}
+                      onChange={(e) => setOauthClientSecret(e.target.value)}
+                      placeholder="GOCSPX-…"
+                      className="w-full px-3 py-2 text-xs font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                )}
+              </div>
               <div className="space-y-1">
                 <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 block">
                   Account Email / Identity

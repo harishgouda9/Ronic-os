@@ -10,7 +10,6 @@ import {
   MarkerType,
   applyNodeChanges,
   applyEdgeChanges,
-  addEdge,
   BackgroundVariant,
   type Node,
   type Edge,
@@ -63,8 +62,9 @@ import {
 import { listen } from "@tauri-apps/api/event";
 import { isTauri, saveExportedFile } from "../api";
 import { useRonic } from "../store";
-import type { WfNode, Workflow, WorkflowRun, BotProfile, Skill, PluginPackage, McpServer, CustomModelProvider, McpRecommendation } from "../types";
+import type { WfNode, Workflow, BotProfile, Skill, PluginPackage, McpServer, CustomModelProvider, McpRecommendation } from "../types";
 import { MARKETPLACE_CATALOG, getMcpAuthVault, getAuthenticatedMcpIds } from "../kernel/marketplaceCatalog";
+import { workflowDependencies, workflowOrder } from "../kernel/workflowGraph";
 
 // ==========================================
 // 1. Step Kind Registry & Definitions
@@ -760,41 +760,17 @@ function N8nCanvasNode({ id, data, selected }: NodeProps<Node<N8nNodeData>>) {
         </div>
       )}
 
-      {/* Source (Output) Handles on Right */}
-      {isConditional ? (
-        <>
-          {/* True / Approved Output Port */}
-          <Handle
-            type="source"
-            position={Position.Right}
-            id="true"
-            style={{ top: "35%" }}
-            className="!w-3.5 !h-3.5 !bg-emerald-500 !border-2 !border-white !rounded-full -right-2 shadow-sm"
-            title="True / Approved Output Port"
-          />
-          {/* False / Pause Output Port */}
-          <Handle
-            type="source"
-            position={Position.Right}
-            id="false"
-            style={{ top: "68%" }}
-            className="!w-3.5 !h-3.5 !bg-rose-500 !border-2 !border-white !rounded-full -right-2 shadow-sm"
-            title="False / Reject / Pause Output Port"
-          />
-        </>
-      ) : (
-        <Handle
-          type="source"
-          position={Position.Right}
-          id="out"
-          className={`!w-3.5 !h-3.5 !rounded-full -right-2 shadow-sm !transition !border-2 ${
-            isDark
-              ? "!bg-slate-900 !border-slate-500 group-hover:!border-indigo-400"
-              : "!bg-white !border-slate-400 group-hover:!border-indigo-600"
-          }`}
-          title="Output Data Port (out)"
-        />
-      )}
+      <Handle
+        type="source"
+        position={Position.Right}
+        id="out"
+        className={`!w-3.5 !h-3.5 !rounded-full -right-2 shadow-sm !transition !border-2 ${
+          isConditional ? "!bg-emerald-500 !border-white" : isDark
+            ? "!bg-slate-900 !border-slate-500 group-hover:!border-indigo-400"
+            : "!bg-white !border-slate-400 group-hover:!border-indigo-600"
+        }`}
+        title={isConditional ? "Continue after approval" : "Connect a step that depends on this one"}
+      />
     </div>
   );
 }
@@ -856,7 +832,7 @@ export default function WorkflowsStudio() {
   const [showYamlModal, setShowYamlModal] = useState(false);
   const [showScheduleModal, setShowScheduleModal] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
-  const [selectedRun, setSelectedRun] = useState<WorkflowRun | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [scheduleDraft, setScheduleDraft] = useState("");
   const [yamlEditorDraft, setYamlEditorDraft] = useState("");
   const [copiedYaml, setCopiedYaml] = useState(false);
@@ -864,7 +840,7 @@ export default function WorkflowsStudio() {
   const [trackpadScrollMode, setTrackpadScrollMode] = useState<"zoom" | "pan">("zoom");
 
   // Live progress state from Tauri event
-  const [live, setLive] = useState<{ wfId: string; status: string; nodes: WfNode[] } | null>(null);
+  const [live, setLive] = useState<{ wfId: string; status: string; nodes: WfNode[]; stepIndex?: number; stepTotal?: number; currentStep?: string } | null>(null);
   // Optimistic node draft prevents rapid inspector edits/checkbox clicks from overwriting each other while IPC is in flight.
   const [optimisticNodes, setOptimisticNodes] = useState<{ wfId: string; nodes: WfNode[] } | null>(null);
   const optimisticNodesRef = useRef<{ wfId: string; nodes: WfNode[] } | null>(null);
@@ -876,10 +852,17 @@ export default function WorkflowsStudio() {
 
   useEffect(() => {
     if (!isTauri()) return;
-    const unlistenPromise = listen<{ id: string; status: string; nodes: WfNode[] }>("ronic://wf-progress", (event) => {
+    const unlistenPromise = listen<{ id: string; status: string; stepIndex?: number; stepTotal?: number; currentStep?: string; nodes: WfNode[] }>("ronic://wf-progress", (event) => {
       const payload = event.payload;
       if (payload?.id) {
-        setLive({ wfId: payload.id, status: payload.status, nodes: payload.nodes ?? [] });
+        setLive({
+          wfId: payload.id,
+          status: payload.status,
+          nodes: payload.nodes ?? [],
+          stepIndex: payload.stepIndex,
+          stepTotal: payload.stepTotal,
+          currentStep: payload.currentStep,
+        });
       }
     });
     return () => {
@@ -917,9 +900,28 @@ export default function WorkflowsStudio() {
 
   const yaml = useMemo(() => (activeWf ? emitYaml(activeWf, activeWf.nodes) : ""), [activeWf]);
 
-  const activeRuns = useMemo(() => workflowRuns.filter((run) => run.workflowId === activeWf?.id).slice(0, 20), [workflowRuns, activeWf?.id]);
+  const activeRuns = useMemo(() => workflowRuns.filter((run) => run.workflowId === activeWf?.id), [workflowRuns, activeWf?.id]);
+  const queuedRuns = activeRuns.filter((run) => run.status === "queued").length;
+  const selectedRun = activeRuns.find((run) => run.id === selectedRunId) ?? activeRuns[0];
+  const orderedNodes = useMemo(() => {
+    const saved = activeWf?.nodes ?? [];
+    try { return workflowOrder(saved); } catch { return saved; }
+  }, [activeWf?.nodes]);
+  const legacyCanvasKey = snapshotWf && snapshotWf.nodes.every((node) => node.dependsOn === undefined)
+    ? `ronic_wf_edges_${snapshotWf.id}` : null;
+  const previousConnections = useMemo(() => {
+    if (!legacyCanvasKey) return [];
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem(legacyCanvasKey) ?? "null");
+      return Array.isArray(saved) ? saved.flatMap((edge: unknown) => {
+        if (!edge || typeof edge !== "object" || !("source" in edge) || !("target" in edge)
+          || typeof edge.source !== "string" || typeof edge.target !== "string") return [];
+        return [{ source: edge.source, target: edge.target, fromPause: "sourceHandle" in edge && edge.sourceHandle === "false" }];
+      }) : [];
+    } catch { return []; }
+  }, [legacyCanvasKey]);
 
-  const savedSchedule = snapshotWf?.triggers.find((trigger) => /^(daily |every |cron:)/i.test(trigger)) ?? "";
+  const savedSchedule = snapshotWf?.triggers.find((trigger) => /^(daily |every |cron[: ]|dow |once |webhook$)/i.test(trigger.trim())) ?? "";
   useEffect(() => {
     setScheduleDraft(savedSchedule);
   }, [snapshotWf?.id, savedSchedule]);
@@ -939,7 +941,7 @@ export default function WorkflowsStudio() {
       if (raw) savedPositions = JSON.parse(raw);
     } catch {}
 
-    const flowNodes: Node<N8nNodeData>[] = activeWf.nodes.map((n, idx) => {
+    const flowNodes: Node<N8nNodeData>[] = orderedNodes.map((n, idx) => {
       const isBranch = n.kind === "approval_gate" || n.kind === "wallet_execution";
       const defaultPos = {
         x: 80 + idx * 340,
@@ -951,6 +953,7 @@ export default function WorkflowsStudio() {
         id: n.id,
         type: "n8nNode",
         position: pos,
+        deletable: false,
         data: {
           node: n,
           stepNumber: idx + 1,
@@ -977,44 +980,32 @@ export default function WorkflowsStudio() {
       };
     });
 
-    // Generate or restore edges
-    let savedEdges: Edge[] = [];
-    try {
-      const rawEdges = localStorage.getItem(`ronic_wf_edges_${activeWf.id}`);
-      if (rawEdges) savedEdges = JSON.parse(rawEdges);
-    } catch {}
-
-    let flowEdges: Edge[] = [];
-    if (savedEdges && savedEdges.length > 0) {
-      const nodeIds = new Set(activeWf.nodes.map((n) => n.id));
-      flowEdges = savedEdges.filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target));
-    }
-
-    // If no saved edges or node count changed, generate sequential n8n DAG connections
-    if (flowEdges.length === 0 && activeWf.nodes.length > 1) {
-      flowEdges = activeWf.nodes.slice(0, -1).map((n, idx) => {
-        const nextNode = activeWf.nodes[idx + 1];
-        const isConditional = n.kind === "approval_gate" || n.kind === "wallet_execution";
+    const byId = new Map(activeWf.nodes.map((node) => [node.id, node]));
+    const flowEdges: Edge[] = activeWf.nodes.flatMap((target, index) =>
+      workflowDependencies(activeWf.nodes, index).flatMap((source) => {
+        const parent = byId.get(source);
+        if (!parent) return [];
+        const isConditional = parent.kind === "approval_gate" || parent.kind === "wallet_execution";
         const strokeColor = isConditional ? "#10b981" : isDark ? "#64748b" : "#94a3b8";
-        return {
-          id: `e_${n.id}_${nextNode.id}`,
-          source: n.id,
-          sourceHandle: isConditional ? "true" : "out",
-          target: nextNode.id,
+        return [{
+          id: JSON.stringify([source, target.id]),
+          source,
+          sourceHandle: "out",
+          target: target.id,
           targetHandle: "in",
-          animated: activeWf.currentStatus === "running" && n.status === "running",
+          animated: activeWf.currentStatus === "running" && parent.status === "running",
           style: { stroke: strokeColor, strokeWidth: 2 },
           markerEnd: {
             type: MarkerType.ArrowClosed,
             color: strokeColor,
           },
-        };
-      });
-    }
+        }];
+      })
+    );
 
     setNodes(flowNodes);
     setEdges(flowEdges);
-  }, [activeWf?.id, activeWf?.nodes, activeWf?.checkpoint, activeWf?.currentStatus, profiles, theme]);
+  }, [activeWf?.id, activeWf?.nodes, activeWf?.checkpoint, activeWf?.currentStatus, profiles, theme, orderedNodes]);
 
   // Handle Dragging & Position Updates
   const onNodesChange: OnNodesChange<Node<N8nNodeData>> = useCallback(
@@ -1031,46 +1022,6 @@ export default function WorkflowsStudio() {
           } catch {}
         }
         return nextNodes;
-      });
-    },
-    [activeWf]
-  );
-
-  // Handle Edge Changes (deletion, selection)
-  const onEdgesChange: OnEdgesChange = useCallback(
-    (changes) => {
-      setEdges((eds) => {
-        const nextEdges = applyEdgeChanges(changes, eds);
-        if (activeWf) {
-          try {
-            localStorage.setItem(`ronic_wf_edges_${activeWf.id}`, JSON.stringify(nextEdges));
-          } catch {}
-        }
-        return nextEdges;
-      });
-    },
-    [activeWf]
-  );
-
-  // Handle Drag-to-Connect Handles
-  const onConnect: OnConnect = useCallback(
-    (connection) => {
-      setEdges((eds) => {
-        const nextEdges = addEdge(
-          {
-            ...connection,
-            animated: true,
-            style: { stroke: "#6366f1", strokeWidth: 2 },
-            markerEnd: { type: MarkerType.ArrowClosed, color: "#6366f1" },
-          },
-          eds
-        );
-        if (activeWf) {
-          try {
-            localStorage.setItem(`ronic_wf_edges_${activeWf.id}`, JSON.stringify(nextEdges));
-          } catch {}
-        }
-        return nextEdges;
       });
     },
     [activeWf]
@@ -1105,6 +1056,43 @@ export default function WorkflowsStudio() {
         setOptimisticNodes(null);
       }
     });
+  };
+
+  const changeDependencies = (update: (target: WfNode, sources: readonly string[]) => string[]) => {
+    if (!snapshotWf || activeWf?.currentStatus === "running") return;
+    const current = getLatestNodes(snapshotWf);
+    const updated = current.map((node, index) => ({ ...node, dependsOn: update(node, workflowDependencies(current, index)) }));
+    try {
+      workflowOrder(updated);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    setLive(null);
+    persist(snapshotWf, updated);
+  };
+
+  const onConnect: OnConnect = ({ source, target }) => {
+    changeDependencies((node, inputs) => node.id === target ? [...inputs, source] : [...inputs]);
+  };
+
+  const applyPreviousConnections = () => {
+    if (!snapshotWf) return;
+    const ids = new Set(getLatestNodes(snapshotWf).map((node) => node.id));
+    const visible = previousConnections.filter((edge) => ids.has(edge.source) && ids.has(edge.target));
+    if (visible.length === 0 || visible.some((edge) => edge.fromPause)) {
+      setToast("Review and reconnect the previous canvas links manually before using them in a run.");
+      return;
+    }
+    changeDependencies((node) => visible.filter((edge) => edge.target === node.id).map((edge) => edge.source));
+  };
+
+  const onEdgesChange: OnEdgesChange = (changes) => {
+    const removed = new Set(changes.filter((change) => change.type === "remove").map((change) => change.id));
+    setEdges((current) => applyEdgeChanges(changes.filter((change) => change.type === "select"), current));
+    if (removed.size > 0) {
+      changeDependencies((node, inputs) => inputs.filter((source) => !removed.has(JSON.stringify([source, node.id]))));
+    }
   };
 
   // Execution Statistics
@@ -1177,7 +1165,10 @@ export default function WorkflowsStudio() {
     if (!snapshotWf) return;
     const currentNodes = getLatestNodes(snapshotWf);
     if (currentNodes.length <= 1) return;
-    const nextNodes = currentNodes.filter((n) => n.id !== nodeId);
+    const explicit = currentNodes.some((node) => node.dependsOn !== undefined);
+    const nextNodes = currentNodes.flatMap((node, index) => node.id === nodeId ? [] : [explicit
+      ? { ...node, dependsOn: workflowDependencies(currentNodes, index).filter((parent) => parent !== nodeId) }
+      : node]);
     setLive(null);
     if (inspectorNodeId === nodeId) {
       setShowInspectorModal(false);
@@ -1198,6 +1189,7 @@ export default function WorkflowsStudio() {
       name: `${source.name} (Copy)`,
       status: "pending",
       latencyMs: 0,
+      dependsOn: source.dependsOn?.slice(),
       skillIds: source.skillIds ? [...source.skillIds] : undefined,
       pluginIds: source.pluginIds ? [...source.pluginIds] : undefined,
       mcpServerIds: source.mcpServerIds ? [...source.mcpServerIds] : undefined,
@@ -1238,7 +1230,7 @@ export default function WorkflowsStudio() {
   const handleAutoLayoutDAG = () => {
     if (!activeWf) return;
     const updatedPositions: Record<string, { x: number; y: number }> = {};
-    activeWf.nodes.forEach((n, idx) => {
+    orderedNodes.forEach((n, idx) => {
       const isBranch = n.kind === "approval_gate" || n.kind === "wallet_execution";
       updatedPositions[n.id] = {
         x: 80 + idx * 360,
@@ -1308,10 +1300,14 @@ export default function WorkflowsStudio() {
     if (result) setShowYamlModal(false);
   };
 
-  const handleSaveSchedule = async (enabled = snapshotWf?.scheduleEnabled ?? true) => {
+  const handleSaveSchedule = async () => {
     if (!snapshotWf) return;
-    const result = await run("update_workflow", { patch: { id: snapshotWf.id, schedule: scheduleDraft, scheduleEnabled: enabled } });
-    if (result) setShowScheduleModal(false);
+    const schedule = scheduleDraft.trim();
+    if (schedule !== savedSchedule.trim()) {
+      const result = await run("update_workflow", { patch: { id: snapshotWf.id, schedule } });
+      if (!result) return;
+    }
+    if (schedule.toLowerCase() !== "webhook") setShowScheduleModal(false);
   };
 
   const handleExport = async () => {
@@ -1527,10 +1523,16 @@ export default function WorkflowsStudio() {
             }}
             disabled={!snapshotWf || busy || activeWf?.currentStatus === "running"}
             className="px-3.5 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 shadow-xs active:scale-98"
-            title="Execute entire workflow graph"
+            title="Run the steps in connection order"
           >
             <Play size={12} className={activeWf?.currentStatus === "running" ? "animate-spin" : "fill-current"} />
-            <span>{activeWf?.currentStatus === "running" ? "Running..." : "Test workflow"}</span>
+            <span>
+              {activeWf?.currentStatus === "running"
+                ? (liveForThis?.stepIndex && liveForThis?.stepTotal
+                    ? `Running ${liveForThis.stepIndex}/${liveForThis.stepTotal}...`
+                    : "Running...")
+                : "Run workflow"}
+            </span>
           </button>
 
           <button
@@ -1591,10 +1593,10 @@ export default function WorkflowsStudio() {
           </button>
 
           <button
-            onClick={() => { setSelectedRun(activeRuns[0] ?? null); setShowHistoryModal(true); }}
+            onClick={() => { setSelectedRunId(activeRuns[0]?.id ?? null); setShowHistoryModal(true); }}
             disabled={!snapshotWf}
             className={`p-1.5 rounded-lg border transition cursor-pointer ${isDark ? "bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700" : "bg-white hover:bg-slate-100 text-slate-700 border-slate-200"}`}
-            title="Execution history and diagnostics"
+            title={queuedRuns ? `Run history, ${queuedRuns} queued` : "Execution history and diagnostics"}
           >
             <History size={14} />
           </button>
@@ -1735,6 +1737,8 @@ export default function WorkflowsStudio() {
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
+          nodesConnectable={activeWf?.currentStatus !== "running"}
+          deleteKeyCode={["Backspace", "Delete"]}
           nodeTypes={nodeTypes}
           fitView
           fitViewOptions={{ padding: 0.2 }}
@@ -1778,6 +1782,15 @@ export default function WorkflowsStudio() {
                 : "!bg-white !border !border-slate-200 !rounded-xl !shadow-md"
             }
           />
+
+          {previousConnections.length > 0 && (
+            <Panel position="top-left" className="m-4">
+              <button type="button" onClick={applyPreviousConnections} disabled={busy || activeWf?.currentStatus === "running"}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg border shadow-sm disabled:opacity-50 ${isDark ? "bg-slate-900 border-slate-800 text-slate-200" : "bg-white border-slate-200 text-slate-700"}`}>
+                Use previous canvas connections
+              </button>
+            </Panel>
+          )}
 
           {/* Canvas Bottom-Left Gesture & Zoom Guide */}
           <Panel position="bottom-left" className="m-4">
@@ -2756,15 +2769,26 @@ export default function WorkflowsStudio() {
               <input
                 value={scheduleDraft}
                 onChange={(event) => setScheduleDraft(event.target.value)}
-                placeholder="every 15m, every 1h, daily 09:00, or 0 9 * * *"
+                placeholder="every 15m, every 1h, daily 09:00, weekdays at 08:00, 0 8 * * 1, 0 8 1 * *, in 2h, or webhook"
                 className={`w-full px-3 py-2.5 text-sm rounded-xl border outline-none focus:ring-1 focus:ring-indigo-500 ${isDark ? "bg-slate-950 border-slate-700 text-white" : "bg-slate-50 border-slate-200"}`}
               />
             </label>
             <label className="flex items-center gap-2.5 text-xs font-semibold cursor-pointer">
-              <input type="checkbox" checked={snapshotWf.scheduleEnabled} onChange={(event) => void handleSaveSchedule(event.target.checked)} />
+              <input
+                type="checkbox"
+                checked={snapshotWf.scheduleEnabled}
+                disabled={busy || activeWf?.currentStatus === "running"}
+                onChange={(event) => void run("update_workflow", { patch: { id: snapshotWf.id, scheduleEnabled: event.target.checked } })}
+              />
               Automation enabled
             </label>
-            <p className="text-xs text-slate-500 leading-relaxed">Runs in the background while Ronic OS is open and the vault is unlocked. One due job runs at a time. Closing the app pauses automation; interrupted runs are quarantined rather than replayed automatically.</p>
+            <p className="text-xs text-slate-500 leading-relaxed">Runs while Ronic OS is open and the vault is unlocked. One due job runs at a time. A missed slot runs once when you reopen the app. If a chat is still answering, the skip is recorded and the job stays due. Closing the app pauses the clock. An interrupted run is not replayed. Type webhook for a loopback POST on this computer. A wallet step still waits for approval.</p>
+            {snapshotWf.hookUrl && snapshotWf.hookSecret ? (
+              <div className="space-y-2 text-xs text-slate-500 leading-relaxed">
+                <p className="break-all">POST {snapshotWf.hookUrl} with header X-Ronic-Secret: {snapshotWf.hookSecret}</p>
+                <p>Accepted requests appear in Run history with a run ID. They wait for the runner and for any pause on this workflow.</p>
+              </div>
+            ) : null}
             {snapshotWf.lastFiredAt > 0 && <p className="text-xs text-slate-500">Last scheduled attempt: {new Date(snapshotWf.lastFiredAt).toLocaleString()}</p>}
             <div className="flex justify-end gap-2">
               <button onClick={() => { setScheduleDraft(""); void run("update_workflow", { patch: { id: snapshotWf.id, schedule: "", scheduleEnabled: false } }).then((result) => { if (result) setShowScheduleModal(false); }); }} className="px-3 py-1.5 text-xs font-semibold text-rose-500">Clear schedule</button>
@@ -2785,7 +2809,7 @@ export default function WorkflowsStudio() {
               <div className={`overflow-y-auto border-r ${isDark ? "border-slate-800" : "border-slate-200"}`}>
                 {activeRuns.length === 0 && <p className="p-5 text-xs text-slate-500">No recorded runs yet.</p>}
                 {activeRuns.map((run) => (
-                  <button key={run.id} onClick={() => setSelectedRun(run)} className={`w-full text-left px-4 py-3 border-b transition ${selectedRun?.id === run.id ? "bg-indigo-600/10" : ""} ${isDark ? "border-slate-800 hover:bg-slate-800" : "border-slate-100 hover:bg-slate-50"}`}>
+                  <button key={run.id} onClick={() => setSelectedRunId(run.id)} className={`w-full text-left px-4 py-3 border-b transition ${selectedRun?.id === run.id ? "bg-indigo-600/10" : ""} ${isDark ? "border-slate-800 hover:bg-slate-800" : "border-slate-100 hover:bg-slate-50"}`}>
                     <div className="flex items-center gap-2"><span className={`w-2 h-2 rounded-full ${run.status === "completed" ? "bg-emerald-500" : run.status === "error" || run.status === "interrupted" ? "bg-rose-500" : "bg-amber-500"}`} /><span className="text-xs font-semibold capitalize">{run.status.replaceAll("_", " ")}</span></div>
                     <p className="mt-1 text-[11px] text-slate-500">{new Date(run.startedAt).toLocaleString()}</p>
                     <p className="mt-0.5 text-[10px] text-slate-400">{run.triggerKind.replaceAll("_", " ")}</p>
@@ -2795,6 +2819,7 @@ export default function WorkflowsStudio() {
               <div className="overflow-y-auto p-5 space-y-4">
                 {!selectedRun ? <p className="text-xs text-slate-500">Select a run to inspect its steps and outputs.</p> : <>
                   <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-500"><span>Run {selectedRun.id}</span><span>{selectedRun.triggerKind}</span>{selectedRun.finishedAt && <span>{Math.max(0, selectedRun.finishedAt - selectedRun.startedAt)} ms</span>}</div>
+                  {selectedRun.status === "queued" && <p className="text-xs text-slate-500">Waiting until this workflow can start.</p>}
                   {selectedRun.error && <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-500">{selectedRun.error}</div>}
                   {selectedRun.status === "interrupted" && <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-600">This run was interrupted. Start a new run instead of replaying side effects automatically.</div>}
                   {selectedRun.nodes.map((node) => <div key={node.id} className={`p-3 rounded-xl border ${isDark ? "border-slate-800" : "border-slate-200"}`}>
@@ -2936,6 +2961,7 @@ function emitYaml(
         `    latency_ms: ${n.latencyMs}`,
         `    prompt: ${yamlStr(n.prompt)}`,
       ];
+      if (n.dependsOn !== undefined) lines.push(`    depends_on: ${JSON.stringify(n.dependsOn)}`);
       if (n.skillIds?.length) lines.push(`    skills: ${JSON.stringify(n.skillIds)}`);
       if (n.pluginIds?.length) lines.push(`    plugins: ${JSON.stringify(n.pluginIds)}`);
       if (n.mcpServerIds?.length) lines.push(`    mcps: ${JSON.stringify(n.mcpServerIds)}`);

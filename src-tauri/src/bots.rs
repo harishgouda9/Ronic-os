@@ -567,7 +567,7 @@ pub fn write_task(conn: &Connection, thread_id: &str, status: &str, goal: &str, 
 pub fn open_work(conn: &Connection, thread_id: &str, prompt: &str) -> Result<()> {
     let head = prompt.split("\n\nAttached files:").next().unwrap_or(prompt);
     let lower = head.trim().to_ascii_lowercase();
-    if lower.is_empty() || crate::coworker::is_greeting(&lower) || !crate::coworker::asks_for_work(&lower) {
+    if lower.is_empty() || crate::coworker::is_greeting(&lower) || (!crate::coworker::asks_for_work(&lower) && !crate::capabilities::video_request(&lower)) {
         return Ok(());
     }
     let (status, goal, _) = read_task(conn, thread_id);
@@ -604,6 +604,13 @@ pub fn task_prompt(conn: &Connection, thread_id: &str) -> Option<String> {
     let (status, goal, next) = read_task(conn, thread_id);
     if !matches!(status.as_str(), "doing" | "blocked" | "waiting") {
         return None;
+    }
+    let lower_goal = goal.to_ascii_lowercase();
+    if !crate::coworker::question_only(&lower_goal) && crate::capabilities::video_request(&lower_goal) {
+        if !crate::capabilities::video_has_subject(&lower_goal) {
+            return Some(format!("Open task ({status}): {goal}\nThe user has not given a topic or script. If their latest message names what the video is about, render that MP4 with HyperFrames and deliver it with workspace_file action=deliver. If it does not, ask for the topic or script and do not invent one."));
+        }
+        return Some(format!("Open task ({status}): {goal}\nNext step: render the MP4 with HyperFrames and deliver it with workspace_file action=deliver.\nContinue until the MP4 is delivered; do not stop at lint or a plan."));
     }
     Some(format!("Open task ({status}): {goal}\nNext step: {next}\nContinue this task. A greeting does not close it."))
 }
@@ -643,19 +650,14 @@ pub fn settle_task(conn: &Connection, thread_id: &str, turn_id: &str, user_text:
     Ok(())
 }
 
-/// A new chat for one assignment. Does not bury the work in the assignee's latest personal chat.
-pub fn open_assignment(conn: &Connection, bot_id: &str, goal: &str) -> Result<String> {
-    let id = nid("thread");
+pub(crate) fn queue_assignment(conn: &Connection, thread_id: &str, bot_id: &str, goal: &str) -> Result<()> {
     let title: String = goal.trim().chars().take(36).collect();
     let title = if title.trim().is_empty() { "Assignment".to_string() } else { title };
     conn.execute(
-        "INSERT INTO chat_threads (id, bot_profile_id, title, active_model_override_id, status, compacted_context_capsule, is_pinned, updated_at) VALUES (?1,?2,?3,NULL,'doing','',0,?4)",
-        params![id, bot_id, title, now_ms()],
+        "INSERT INTO chat_threads (id, bot_profile_id, title, status, updated_at, task_status, task_goal, task_next) VALUES (?1,?2,?3,'queued',?4,'waiting',?5,'Waiting for the assignee to be available.')",
+        params![thread_id, bot_id, title, now_ms(), goal],
     )?;
-    write_task(conn, &id, "doing", goal, "Start this assignment.")?;
-    kv_set(conn, "active_thread", &id)?;
-    kv_set(conn, "active_profile", bot_id)?;
-    Ok(id)
+    Ok(())
 }
 
 pub fn teach(conn: &Connection, home: &Path, bot_id: &str, title: &str, notes: &str, url: &str) -> Result<String> {
@@ -977,6 +979,27 @@ mod tests {
             .query_row("SELECT engine_kind, api_base, api_model FROM bot_profiles WHERE id = 'bot_x'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap();
         assert_eq!((kind.as_str(), base.as_str(), model.as_str()), ("openai_api", "https://api.x.ai/v1", "grok-4"));
+    }
+
+    #[test]
+    fn a_video_task_prompt_names_the_video_next_step() {
+        let (_home, conn) = temp_db();
+        bot(&conn, "bot_v", "@video");
+        conn.execute(
+            "INSERT INTO chat_threads (id, bot_profile_id, title, active_model_override_id, status, compacted_context_capsule, is_pinned, updated_at) VALUES ('thread_v','bot_v','Video','','blocked','',0,1)",
+            [],
+        ).unwrap();
+        write_task(&conn, "thread_v", "blocked", "generate a launch video", "a schedule on this chat; a workflow; a file diff").unwrap();
+        let prompt = task_prompt(&conn, "thread_v").unwrap();
+        assert!(prompt.contains("render the MP4"), "{prompt}");
+        assert!(!prompt.contains("a schedule on this chat"), "{prompt}");
+        write_task(&conn, "thread_v", "blocked", "create a video using hyperframes", "render it").unwrap();
+        let waiting = task_prompt(&conn, "thread_v").unwrap();
+        assert!(waiting.contains("topic or script"), "{waiting}");
+        assert!(!waiting.contains("render the MP4"), "{waiting}");
+        write_task(&conn, "thread_v", "blocked", "fix the login bug", "run the tests").unwrap();
+        let prompt = task_prompt(&conn, "thread_v").unwrap();
+        assert!(prompt.contains("run the tests"), "{prompt}");
     }
 
     #[test]

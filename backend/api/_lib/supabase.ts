@@ -1,8 +1,16 @@
 // Service-role Supabase access over REST. The desktop never holds these
 // keys — only this server does.
 
-const SUPABASE_URL = process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "";
-const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY ?? "";
+function firstEnv(...names: string[]): string {
+  for (const name of names) {
+    const value = process.env[name]?.trim();
+    if (value) return value;
+  }
+  return "";
+}
+
+const SUPABASE_URL = firstEnv("SUPABASE_URL", "VITE_SUPABASE_URL");
+const SERVICE_KEY = firstEnv("SUPABASE_SERVICE_ROLE_KEY");
 
 export function serviceConfigured(): boolean {
   return Boolean(SUPABASE_URL && SERVICE_KEY);
@@ -51,10 +59,20 @@ export async function selectOne<T>(table: string, query: string): Promise<T | nu
   return rows.length > 0 ? rows[0] : null;
 }
 
+/** Like selectOne, but a transport or HTTP failure is an error, not an empty row. */
+export async function selectRow<T>(table: string, query: string): Promise<T | null> {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}?${query}`, {
+    headers: { ...headers(), accept: "application/json" },
+  });
+  if (!res.ok) throw new Error(`select ${table} failed: ${res.status}`);
+  const rows = (await res.json()) as T[];
+  return rows.length > 0 ? rows[0] : null;
+}
+
 // Verify a caller's Supabase JWT and return the user id. Uses GoTrue with the
 // caller's own token — the service key never leaves the server.
 export async function userIdFromToken(token: string): Promise<string | null> {
-  const anonKey = process.env.VITE_SUPABASE_ANON_KEY ?? process.env.SUPABASE_ANON_KEY ?? "";
+  const anonKey = firstEnv("SUPABASE_ANON_KEY", "VITE_SUPABASE_ANON_KEY");
   const res = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
     headers: { apikey: anonKey, authorization: `Bearer ${token}` },
   });
@@ -63,8 +81,11 @@ export async function userIdFromToken(token: string): Promise<string | null> {
   return user.id ?? null;
 }
 
+const EVENT_KEY = /^[A-Za-z0-9_.:-]{1,200}$/;
+
 // Idempotency gate: returns true when this provider event is new work.
 export async function claimBillingEvent(provider: string, eventId: string): Promise<boolean> {
+  if (!EVENT_KEY.test(provider) || !EVENT_KEY.test(eventId)) throw new Error("bad billing event id");
   const res = await fetch(`${SUPABASE_URL}/rest/v1/billing_events`, {
     method: "POST",
     headers: headers(),
@@ -76,4 +97,14 @@ export async function claimBillingEvent(provider: string, eventId: string): Prom
   const text = await res.text();
   if (/23505|unique/i.test(text)) return false;
   throw new Error(`billing_events insert failed: ${res.status} ${text}`);
+}
+
+/** Drop a claim when fulfillment threw, so the provider retry is not a silent no-op. */
+export async function releaseBillingEvent(provider: string, eventId: string): Promise<void> {
+  if (!EVENT_KEY.test(provider) || !EVENT_KEY.test(eventId)) return;
+  const res = await fetch(
+    `${SUPABASE_URL}/rest/v1/billing_events?provider=eq.${encodeURIComponent(provider)}&event_id=eq.${encodeURIComponent(eventId)}`,
+    { method: "DELETE", headers: { ...headers(), prefer: "return=minimal" } },
+  );
+  if (!res.ok) console.error("release billing event failed", res.status);
 }

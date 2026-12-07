@@ -51,7 +51,6 @@ pub fn remember(conn: &Connection, input: &MemoryInput) -> Result<MemorySaved> {
     }
     let source = if input.source_type.trim().is_empty() { "manual".to_string() } else { input.source_type.trim().to_string() };
     let links = wikilinks(&content);
-    let emb = embed::embed(&content);
     let now = now_ms();
     let engine = resolve_requested_engine(conn, input.engine_id.as_deref(), input.scoped_bot_id.as_deref())?;
     let caller = input.scoped_bot_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
@@ -62,7 +61,6 @@ pub fn remember(conn: &Connection, input: &MemoryInput) -> Result<MemorySaved> {
     }
     let links_json = serde_json::to_string(&links)?;
     let hash = content_hash(&content);
-    let emb_json = serde_json::to_string(&emb)?;
     let tx = conn.unchecked_transaction()?;
     let (id, replaced, write_path, has_obsidian_copy) = if let Some(row) = existing {
         let path = if input.keep_identity || input.file_path_or_uri.trim().is_empty() {
@@ -92,10 +90,13 @@ pub fn remember(conn: &Connection, input: &MemoryInput) -> Result<MemorySaved> {
         )?;
         (id, false, input.file_path_or_uri.clone(), false)
     };
+    let emb = note_embedding(&tx, &id, &title, &content, &links);
+    let emb_json = serde_json::to_string(&emb)?;
     tx.execute(
         "INSERT INTO memory_embeddings (memory_id, embedding_json) VALUES (?1,?2) ON CONFLICT(memory_id) DO UPDATE SET embedding_json=excluded.embedding_json",
         params![id, emb_json],
     )?;
+    let _ = db::kv_set(&tx, "memory_embed_v", "2");
     let op = if replaced { "replace" } else { "remember" };
     tx.execute(
         "INSERT INTO memory_events (id, op, memory_id, payload_json, created_at) VALUES (?1,?2,?3,?4,?5)",
@@ -170,20 +171,171 @@ pub fn prompt_context(conn: &Connection, prompt: &str, bot_id: Option<&str>) -> 
     format!("{}\n\nVault notes:\n{vault}", super::curated::preface(conn, bot_id))
 }
 
+pub fn search_notes_for(conn: &Connection, query: &str, caller: Option<&str>, limit: usize) -> Vec<builtin::RankedNote> {
+    let engine = resolve_engine(conn, caller).unwrap_or_else(|_| builtin_engine());
+    builtin::search_notes(conn, query, &engine, caller, limit)
+}
+
 pub fn search_vault(conn: &Connection, query: &str) -> Result<Value> {
     let engine = resolve_engine(conn, None).unwrap_or_else(|_| builtin_engine());
-    let hits = builtin::search_notes(conn, query, &engine, 20)
-        .into_iter()
-        .map(|note| {
-            json!({
-                "id": note.id,
-                "title": note.title,
-                "content": clip_note(&note.content, 280),
-                "score": note.score,
-            })
-        })
-        .collect::<Vec<_>>();
-    Ok(json!({ "hits": hits, "engine": engine }))
+    let ranked = builtin::rank_notes(conn, query, &engine, None, false, 20, 0.05);
+    let mut hits = Vec::with_capacity(ranked.len());
+    let mut neighbors = Vec::new();
+    let mut seen_edges = HashSet::new();
+    for (idx, note) in ranked.iter().enumerate() {
+        let rels: Vec<Value> = query_pairs(conn, "SELECT relation, target FROM memory_edges WHERE memory_id=?1 ORDER BY updated_at", params![note.id])
+            .into_iter()
+            .map(|(relation, target)| json!({ "relation": relation, "target": target }))
+            .collect();
+        hits.push(json!({
+            "id": note.id,
+            "title": note.title,
+            "content": clip_note(&note.content, 280),
+            "score": note.score,
+            "scope": note.scope,
+            "wikilinks": note.wikilinks,
+            "relations": rels,
+        }));
+        if idx < 5 && neighbors.len() < 8 {
+            if let Some(items) = graph_neighbors(conn, &note.title).as_array() {
+                for edge in items {
+                    if neighbors.len() >= 8 {
+                        break;
+                    }
+                    let src = edge.get("source").and_then(Value::as_str).unwrap_or("");
+                    let rel = edge.get("relation").and_then(Value::as_str).unwrap_or("");
+                    let tgt = edge.get("target").and_then(Value::as_str).unwrap_or("");
+                    let key = format!("{}|{}|{}", src.to_lowercase(), rel.to_lowercase(), tgt.to_lowercase());
+                    if seen_edges.insert(key) {
+                        neighbors.push(edge.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({ "hits": hits, "neighbors": neighbors, "engine": engine }))
+}
+
+pub fn read_note(conn: &Connection, key: &str, caller: Option<&str>) -> Result<String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(err("read_memory needs a note id or title"));
+    }
+    let engine = resolve_engine(conn, caller).unwrap_or_else(|_| builtin_engine());
+    let row = resolve_accessible_note(conn, key, caller, &engine)?;
+    let (title, body, scope, source, updated_at): (String, String, String, String, i64) = conn.query_row(
+        "SELECT title, content_markdown, COALESCE(scoped_bot_id, ''), source_type, updated_at FROM memory_items WHERE id=?1 AND invalid_at IS NULL",
+        params![row.id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let scope_label = if scope.trim().is_empty() { "workspace" } else { scope.trim() };
+    let edges = query_pairs(conn, "SELECT relation, target FROM memory_edges WHERE memory_id=?1 ORDER BY updated_at", params![row.id]);
+    let neighbors = graph_neighbors_for(conn, &title, caller);
+    let mut out = format!(
+        "---\nid: {}\ntitle: {}\nscope: {}\nsource: {}\nupdated: {}\n---\n{}",
+        row.id,
+        title,
+        scope_label,
+        source,
+        updated_at,
+        redact(&body).trim()
+    );
+    if !edges.is_empty() {
+        out.push_str("\n\n## links");
+        for (rel, target) in edges {
+            out.push_str(&format!("\n- {rel} {target}"));
+        }
+    }
+    if let Some(items) = neighbors.as_array().filter(|a| !a.is_empty()) {
+        out.push_str("\n\n## related graph context");
+        for edge in items.iter().take(6) {
+            let src = edge.get("source").and_then(Value::as_str).unwrap_or("");
+            let rel = edge.get("relation").and_then(Value::as_str).unwrap_or("");
+            let tgt = edge.get("target").and_then(Value::as_str).unwrap_or("");
+            let ex = edge.get("excerpt").and_then(Value::as_str).unwrap_or("");
+            if ex.is_empty() {
+                out.push_str(&format!("\n- ({src}) —[{rel}]→ {tgt}"));
+            } else {
+                out.push_str(&format!("\n- ({src}) —[{rel}]→ {tgt}: {ex}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn invalidate(conn: &Connection, key: &str, caller: Option<&str>) -> Result<String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(err("forget_memory needs a note id or title"));
+    }
+    let engine = resolve_engine(conn, caller).unwrap_or_else(|_| builtin_engine());
+    let row = resolve_accessible_note(conn, key, caller, &engine)?;
+    let title: String = conn.query_row("SELECT title FROM memory_items WHERE id=?1", params![row.id], |r| r.get(0))?;
+    if row.origin == "obsidian_khoj" || synced(&row.sync_json, "obsidian_khoj") {
+        if let Some(vault) = vault_dir(conn) {
+            let _ = obsidian::remove_note(&vault, &row.path);
+        }
+    }
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM memory_embeddings WHERE memory_id=?1", params![row.id])?;
+    tx.execute("UPDATE memory_items SET invalid_at=?1, updated_at=?1 WHERE id=?2", params![now, row.id])?;
+    tx.execute(
+        "INSERT INTO memory_events (id, op, memory_id, payload_json, created_at) VALUES (?1,'invalidate',?2,?3,?4)",
+        params![nid("mev"), row.id, serde_json::to_string(&json!({ "title": title, "source": "bot" }))?, now],
+    )?;
+    tx.commit()?;
+    let _ = super::sheet::remove_note(conn, &row.id);
+    Ok(format!("Forgot memory \"{title}\" ({}). It will no longer appear in active recall.", row.id))
+}
+
+fn resolve_accessible_note(conn: &Connection, key: &str, caller: Option<&str>, engine: &str) -> Result<StoredMemory> {
+    if let Some(row) = load_memory(conn, key)? {
+        if !caller_may_edit(&row, caller) {
+            return Err(err("that note belongs to another bot"));
+        }
+        return Ok(row);
+    }
+    if let Some(row) = locate_memory(conn, None, Some(key), caller, engine)? {
+        return Ok(row);
+    }
+    // Check if an unowned-title note exists on another bot to give a clear permission message.
+    let exists_elsewhere: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM memory_items WHERE invalid_at IS NULL AND lower(title)=lower(?1)",
+            params![key],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+    if exists_elsewhere && caller.is_some() {
+        return Err(err("that note belongs to another bot"));
+    }
+    Err(err("memory was not found"))
+}
+
+fn note_embedding(conn: &Connection, id: &str, title: &str, content: &str, links: &[String]) -> Vec<f32> {
+    let mut all_links = links.to_vec();
+    all_links.extend(query_pairs(conn, "SELECT target, relation FROM memory_edges WHERE memory_id=?1", params![id]).into_iter().map(|(target, _)| target));
+    embed::embed(&embed::note_text(title, content, &all_links))
+}
+
+pub(crate) fn refresh_note_embedding(conn: &Connection, id: &str) {
+    let Ok((title, content, links_raw)): std::result::Result<(String, String, String), _> = conn.query_row(
+        "SELECT title, content_markdown, wikilinks_json FROM memory_items WHERE id=?1 AND invalid_at IS NULL",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ) else {
+        return;
+    };
+    let links: Vec<String> = serde_json::from_str(&links_raw).unwrap_or_default();
+    let emb = note_embedding(conn, id, &title, &content, &links);
+    if let Ok(json) = serde_json::to_string(&emb) {
+        let _ = conn.execute(
+            "INSERT INTO memory_embeddings (memory_id, embedding_json) VALUES (?1,?2) ON CONFLICT(memory_id) DO UPDATE SET embedding_json=excluded.embedding_json",
+            params![id, json],
+        );
+    }
 }
 
 pub fn journal(conn: &Connection) -> Result<Value> {
@@ -211,7 +363,7 @@ pub fn journal(conn: &Connection) -> Result<Value> {
 
 fn load_memory(conn: &Connection, id: &str) -> Result<Option<StoredMemory>> {
     let found = conn.query_row(
-        "SELECT id, sync_json, engine_origin, scoped_bot_id, file_path_or_uri FROM memory_items WHERE id=?1",
+        "SELECT id, sync_json, engine_origin, scoped_bot_id, file_path_or_uri FROM memory_items WHERE id=?1 AND invalid_at IS NULL",
         params![id],
         |row| {
             Ok(StoredMemory {
@@ -337,6 +489,7 @@ pub fn link_graph(conn: &Connection, key: &str, target: &str, relation: &str, re
         params![nid("mev"), op, row.id, serde_json::to_string(&json!({"title": title, "target": target, "relation": relation}))?, now],
     )?;
     tx.commit()?;
+    refresh_note_embedding(conn, &row.id);
     if let Err(error) = super::sheet::publish_note(conn, &row.id) {
         note.push_str(&format!(" Sheet was not written: {error}"));
     }
@@ -344,10 +497,15 @@ pub fn link_graph(conn: &Connection, key: &str, target: &str, relation: &str, re
 }
 
 pub fn graph_neighbors(conn: &Connection, entity: &str) -> Value {
+    graph_neighbors_for(conn, entity, None)
+}
+
+pub fn graph_neighbors_for(conn: &Connection, entity: &str, caller: Option<&str>) -> Value {
     let entity = entity.trim();
     if entity.is_empty() {
         return json!([]);
     }
+    let scope_caller = caller.map(str::trim).filter(|id| !id.is_empty());
     let needle = entity.to_lowercase();
     let mut triples: Vec<(String, String, String)> = Vec::new();
     let mut seen = HashSet::new();
@@ -360,11 +518,20 @@ pub fn graph_neighbors(conn: &Connection, entity: &str) -> Value {
             triples.push((source, relation, target));
         }
     };
-    let titled = query_triples(
-        conn,
-        "SELECT id, title, content_markdown FROM memory_items WHERE invalid_at IS NULL AND lower(title)=lower(?1)",
-        params![entity],
-    );
+    let caller_id = scope_caller.unwrap_or("");
+    let titled = if scope_caller.is_some() {
+        query_triples(
+            conn,
+            "SELECT id, title, content_markdown FROM memory_items WHERE invalid_at IS NULL AND lower(title)=lower(?1) AND (scoped_bot_id IS NULL OR scoped_bot_id='' OR scoped_bot_id=?2)",
+            params![entity, caller_id],
+        )
+    } else {
+        query_triples(
+            conn,
+            "SELECT id, title, content_markdown FROM memory_items WHERE invalid_at IS NULL AND lower(title)=lower(?1)",
+            params![entity],
+        )
+    };
     for (id, title, body) in &titled {
         for link in wikilinks(body) {
             push(title.clone(), "wikilink".into(), link);
@@ -373,19 +540,37 @@ pub fn graph_neighbors(conn: &Connection, entity: &str) -> Value {
             push(title.clone(), relation, target);
         }
     }
-    for (title, relation, target) in query_triples(
-        conn,
-        "SELECT m.title, e.relation, e.target FROM memory_edges e JOIN memory_items m ON m.id = e.memory_id WHERE m.invalid_at IS NULL AND lower(e.target)=lower(?1)",
-        params![entity],
-    ) {
+    let incoming = if scope_caller.is_some() {
+        query_triples(
+            conn,
+            "SELECT m.title, e.relation, e.target FROM memory_edges e JOIN memory_items m ON m.id = e.memory_id WHERE m.invalid_at IS NULL AND lower(e.target)=lower(?1) AND (m.scoped_bot_id IS NULL OR m.scoped_bot_id='' OR m.scoped_bot_id=?2)",
+            params![entity, caller_id],
+        )
+    } else {
+        query_triples(
+            conn,
+            "SELECT m.title, e.relation, e.target FROM memory_edges e JOIN memory_items m ON m.id = e.memory_id WHERE m.invalid_at IS NULL AND lower(e.target)=lower(?1)",
+            params![entity],
+        )
+    };
+    for (title, relation, target) in incoming {
         push(title, relation, target);
     }
     let like = format!("%{}%", needle.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-    for (title, body) in query_pairs(
-        conn,
-        "SELECT title, content_markdown FROM memory_items WHERE invalid_at IS NULL AND lower(wikilinks_json) LIKE ?1 ESCAPE '\\' LIMIT 24",
-        params![like],
-    ) {
+    let wiki_rows = if scope_caller.is_some() {
+        query_pairs(
+            conn,
+            "SELECT title, content_markdown FROM memory_items WHERE invalid_at IS NULL AND (scoped_bot_id IS NULL OR scoped_bot_id='' OR scoped_bot_id=?2) AND lower(wikilinks_json) LIKE ?1 ESCAPE '\\' LIMIT 24",
+            params![like, caller_id],
+        )
+    } else {
+        query_pairs(
+            conn,
+            "SELECT title, content_markdown FROM memory_items WHERE invalid_at IS NULL AND lower(wikilinks_json) LIKE ?1 ESCAPE '\\' LIMIT 24",
+            params![like],
+        )
+    };
+    for (title, body) in wiki_rows {
         for link in wikilinks(&body) {
             if link.to_lowercase() == needle {
                 push(title.clone(), "wikilink".into(), link);
@@ -397,7 +582,7 @@ pub fn graph_neighbors(conn: &Connection, entity: &str) -> Value {
             .into_iter()
             .map(|(source, relation, target)| {
                 let other = if source.to_lowercase() == needle { target.as_str() } else { source.as_str() };
-                json!({ "source": source, "relation": relation, "target": target, "excerpt": note_excerpt(conn, other) })
+                json!({ "source": source, "relation": relation, "target": target, "excerpt": note_excerpt(conn, other, scope_caller) })
             })
             .collect(),
     )
@@ -417,14 +602,22 @@ fn query_triples(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> V
         .unwrap_or_default()
 }
 
-fn note_excerpt(conn: &Connection, title: &str) -> String {
-    let body: String = conn
-        .query_row(
+fn note_excerpt(conn: &Connection, title: &str, caller: Option<&str>) -> String {
+    let body: String = if let Some(bot) = caller.map(str::trim).filter(|id| !id.is_empty()) {
+        conn.query_row(
+            "SELECT content_markdown FROM memory_items WHERE invalid_at IS NULL AND lower(title)=lower(?1) AND (scoped_bot_id IS NULL OR scoped_bot_id='' OR scoped_bot_id=?2) ORDER BY CASE WHEN scoped_bot_id=?2 THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
+            params![title, bot],
+            |row| row.get(0),
+        )
+        .unwrap_or_default()
+    } else {
+        conn.query_row(
             "SELECT content_markdown FROM memory_items WHERE invalid_at IS NULL AND lower(title)=lower(?1) ORDER BY updated_at DESC LIMIT 1",
             params![title],
             |row| row.get(0),
         )
-        .unwrap_or_default();
+        .unwrap_or_default()
+    };
     clip_note(&redact(&body), 180)
 }
 
@@ -446,11 +639,14 @@ pub fn set_route(conn: &Connection, scope: &str, engine_id: &str) -> Result<Stri
         ("global".to_string(), "global")
     } else {
         let scope = scope.trim();
-        let found: i64 = conn.query_row("SELECT COUNT(*) FROM bot_profiles WHERE id=?1", params![scope], |row| row.get(0))?;
-        if found == 0 {
-            return Err(err("unknown bot profile"));
-        }
-        (scope.to_string(), "bot")
+        let resolved: String = conn
+            .query_row(
+                "SELECT id FROM bot_profiles WHERE id=?1 OR lower(handle)=lower(?1) LIMIT 1",
+                params![scope],
+                |row| row.get(0),
+            )
+            .map_err(|_| err("unknown bot profile"))?;
+        (resolved, "bot")
     };
     let availability: String = conn
         .query_row("SELECT availability FROM memory_engines WHERE id=?1", params![engine_id], |row| row.get(0))
@@ -662,12 +858,13 @@ fn collect_obsidian_files(vault: &Path, dir: &Path, files: &mut ObsidianFiles) -
 fn import_obsidian_note(conn: &Connection, relative: &str, content: &str) -> Result<ImportOutcome> {
     let existing = existing_obsidian_item(conn, relative)?;
     let links = wikilinks(content);
+    let title = title_from_path(relative);
     if let Some((id, _origin, sync_json, old_content)) = existing {
         let changed = old_content != content;
         if changed {
-            let embedding = embed::embed(content);
+            let embedding = note_embedding(conn, &id, &title, content, &links);
             conn.execute(
-                "UPDATE memory_items SET source_type=CASE WHEN engine_origin='obsidian_khoj' THEN 'obsidian_md' ELSE source_type END, content_markdown=?1, wikilinks_json=?2, content_hash=?3, updated_at=?4, external_id=CASE WHEN engine_origin='obsidian_khoj' THEN ?5 ELSE external_id END WHERE id=?6",
+                "UPDATE memory_items SET source_type=CASE WHEN engine_origin='obsidian_khoj' THEN 'obsidian_md' ELSE source_type END, content_markdown=?1, wikilinks_json=?2, content_hash=?3, updated_at=?4, invalid_at=NULL, external_id=CASE WHEN engine_origin='obsidian_khoj' THEN ?5 ELSE external_id END WHERE id=?6",
                 params![content, serde_json::to_string(&links)?, content_hash(content), now_ms(), relative, id],
             )?;
             conn.execute(
@@ -684,8 +881,7 @@ fn import_obsidian_note(conn: &Connection, relative: &str, content: &str) -> Res
         return Ok(if changed { ImportOutcome::Updated } else { ImportOutcome::Unchanged });
     }
     let id = nid("mem");
-    let title = title_from_path(relative);
-    let embedding = embed::embed(content);
+    let embedding = embed::embed(&embed::note_text(&title, content, &links));
     conn.execute(
         "INSERT INTO memory_items (id, source_type, scoped_bot_id, file_path_or_uri, title, content_markdown, wikilinks_json, content_hash, updated_at, engine_origin, valid_from, invalid_at, external_id, sync_json) VALUES (?1,'obsidian_md',NULL,?2,?3,?4,?5,?6,?7,'obsidian_khoj',?7,NULL,?2,'{}')",
         params![id, relative, title, content, serde_json::to_string(&links)?, content_hash(content), now_ms()],
@@ -803,6 +999,10 @@ fn vault_dir(conn: &Connection) -> Option<std::path::PathBuf> {
 fn global_companion(conn: &Connection) -> Result<bool> {
     let companion: Option<String> = conn.query_row("SELECT companion_engine_id FROM memory_routes WHERE id='global'", [], |row| row.get(0)).unwrap_or(None);
     Ok(companion.as_deref() == Some("obsidian_khoj"))
+}
+
+pub(crate) fn resolve_engine_id(conn: &Connection, bot_id: Option<&str>) -> String {
+    resolve_engine(conn, bot_id).unwrap_or_else(|_| builtin_engine())
 }
 
 fn resolve_engine(conn: &Connection, bot_id: Option<&str>) -> Result<String> {
@@ -1078,6 +1278,44 @@ mod tests {
         assert!(attached.0.contains("not attached"), "{}", attached.0);
         let still: String = conn.query_row("SELECT engine_id FROM memory_routes WHERE id='global'", [], |row| row.get(0)).unwrap();
         assert_eq!(still, "mem0_builtin");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hybrid_search_graph_hop_isolation_and_invalidate() {
+        let (dir, conn) = temp_conn();
+        // Title/subword recall + noise threshold
+        let db_cfg = remember(&conn, &sample("PostgreSQL Auth Config", "Use port 5433 and sslmode=require.")).unwrap();
+        let linked = remember(&conn, &sample("Staging Tunnel", "Open ssh tunnel on 127.0.0.1:15433 before connecting.")).unwrap();
+        link_graph(&conn, &db_cfg.id, "Staging Tunnel", "DEPENDS_ON", false, None).unwrap();
+
+        let _noise = remember(&conn, &sample("Coffee Recipe", "Grind espresso beans finely.")).unwrap();
+        let ctx = prompt_context(&conn, "postgresql auth", None);
+        assert!(ctx.contains("PostgreSQL Auth Config"), "{ctx}");
+        assert!(ctx.contains("Staging Tunnel"), "expected 1-hop graph context: {ctx}");
+        assert!(!ctx.contains("Coffee Recipe"), "unrelated noise should be filtered: {ctx}");
+
+        let vault = search_vault(&conn, "auth config").unwrap();
+        assert!(!vault["hits"].as_array().unwrap().is_empty());
+        assert!(!vault["neighbors"].as_array().unwrap().is_empty());
+
+        // Scoped isolation & full read_note
+        let mut private = sample("Private Secret Plan", "Roll out v2 token key rotation across prod cluster.");
+        private.scoped_bot_id = Some("bot_a".into());
+        let a_note = remember(&conn, &private).unwrap();
+        let full = read_note(&conn, &a_note.id, Some("bot_a")).unwrap();
+        assert!(full.contains("Roll out v2 token key rotation"), "{full}");
+        assert!(read_note(&conn, &a_note.id, Some("bot_b")).is_err());
+        assert!(invalidate(&conn, &a_note.id, Some("bot_b")).is_err());
+
+        // Invalidate removes from active recall while preserving audit journal
+        let msg = invalidate(&conn, &linked.id, None).unwrap();
+        assert!(msg.contains("Forgot memory"), "{msg}");
+        let ctx_after = prompt_context(&conn, "Staging Tunnel ssh", None);
+        assert!(!ctx_after.contains("Open ssh tunnel"), "{ctx_after}");
+        assert_eq!(builtin::event_count(&conn, "invalidate").unwrap(), 1);
+
         drop(conn);
         let _ = std::fs::remove_dir_all(dir);
     }

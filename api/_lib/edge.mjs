@@ -5,7 +5,9 @@ const UPSTREAM = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
 const PATHS = new Set([
   "/mcp",
   "/authorize",
+  "/oauth/pending",
   "/token",
+  "/revoke",
   "/register",
   "/.well-known/oauth-protected-resource",
   "/.well-known/oauth-protected-resource/mcp",
@@ -25,11 +27,20 @@ export function doorEnv() {
   return { url, key, secret: process.env.MCP_DOOR_SECRET || "" };
 }
 
+/** The service-role read failed; name the side that has to change. */
+export function doorRejectError(status) {
+  if (status === 401 || status === 403) return "door database key is not authorized";
+  if (status === 404) return "door database schema is not deployed";
+  return "door rejected the tunnel";
+}
+
 /** The register call must present the Vercel secret. The bridge token is not that secret. */
 export function sameSecret(expected, presented) {
   if (typeof expected !== "string" || typeof presented !== "string") return false;
-  if (expected.length < 16 || expected.length > 200 || expected.length !== presented.length) return false;
-  return timingSafeEqual(Buffer.from(expected), Buffer.from(presented));
+  const left = Buffer.from(expected);
+  const right = Buffer.from(presented);
+  if (left.length < 16 || left.length > 200 || left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
 }
 
 export function targetUrl(upstream, requestUrl) {
@@ -40,7 +51,7 @@ export function targetUrl(upstream, requestUrl) {
   } catch {
     return null;
   }
-  const path = url.searchParams.get("ronic_path") || "";
+  const path = url.pathname === "/api/mcp" ? url.searchParams.get("ronic_path") || "/mcp" : url.pathname.replace(/\/$/, "");
   if (!PATHS.has(path) || path.includes("..") || path.includes("\\")) return null;
   url.searchParams.delete("ronic_path");
   const query = url.searchParams.toString();

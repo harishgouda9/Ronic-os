@@ -17,7 +17,7 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { base64ToBlob, blobToBase64, errorMessage, formatBytes, formatWhen, ipc } from "../ipc";
+import { errorMessage, formatBytes, formatWhen, ipc } from "../ipc";
 import type { MiniFsEntry, MiniFsListing, MiniFsRead, ShellBoot } from "../types";
 import { MediaTools } from "./MediaTools";
 
@@ -28,6 +28,17 @@ type Detail =
   | { kind: "image"; path: string; name: string; mime: string; base64: string };
 
 const ICONS: Record<string, typeof FileIcon> = { video: Video, audio: Music, image: ImageIcon };
+
+function mediaMime(ext: string): string {
+  if (["mp4", "mov", "m4a", "aac"].includes(ext)) return "video/mp4";
+  if (ext === "webm") return "video/webm";
+  if (ext === "mkv") return "video/x-matroska";
+  if (ext === "mp3") return "audio/mpeg";
+  if (ext === "wav") return "audio/wav";
+  if (ext === "ogg") return "audio/ogg";
+  if (ext === "flac") return "audio/flac";
+  return "application/octet-stream";
+}
 
 function entryIcon(entry: MiniFsEntry): typeof FileIcon {
   if (entry.kind === "dir") return Folder;
@@ -48,6 +59,9 @@ export function FilesApp({ boot, active, compact = false }: { boot: ShellBoot; a
   const [newName, setNewName] = useState("");
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  // Delete takes two clicks: this WebView2 runtime shows no default confirm()
+  // dialog, so a native-behaving confirm would delete with no warning.
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const rootPaths: Record<string, string> = { workspace: boot.workspacePath, memory: boot.memoryPath };
 
   const refresh = useCallback(
@@ -79,9 +93,8 @@ export function FilesApp({ boot, active, compact = false }: { boot: ShellBoot; a
       setDetail({ kind: "loading", path: child, name: entry.name });
       void (async () => {
         try {
-          const read = await ipc.fsRead(root, child, 96 * 1024 * 1024, true, boot.botId);
-          if (!read.base64) throw new Error("could not read the file");
-          setDetail({ kind: "media", path: child, name: entry.name, size: read.size, ext: entry.ext, blob: base64ToBlob(read.base64, read.mime) });
+          const bytes = await ipc.fsBytes(root, child, boot.botId);
+          setDetail({ kind: "media", path: child, name: entry.name, size: bytes.byteLength, ext: entry.ext, blob: new Blob([bytes], { type: mediaMime(entry.ext) }) });
         } catch (e) {
           setError(errorMessage(e));
           setDetail(null);
@@ -149,6 +162,7 @@ export function FilesApp({ boot, active, compact = false }: { boot: ShellBoot; a
     try {
       const target = path ? `${path}/${entry.name}` : entry.name;
       await ipc.fsDelete(root, target, boot.botId);
+      setConfirmDelete(null);
       if (detail && (detail.path === target || detail.path.startsWith(`${target}/`))) setDetail(null);
       void refresh();
     } catch (e) {
@@ -283,6 +297,21 @@ export function FilesApp({ boot, active, compact = false }: { boot: ShellBoot; a
                       <button className="msh-tool ok" aria-label="Rename" onClick={() => void rename(entry)}>
                         <Check size={13} aria-hidden />
                       </button>
+                      <button className="msh-tool" aria-label="Cancel rename" onClick={() => setRenaming(null)}>
+                        <X size={13} aria-hidden />
+                      </button>
+                    </span>
+                  ) : confirmDelete === entry.name ? (
+                    <span className="msh-inline-row grow msh-confirm">
+                      <span className="msh-confirm-text">
+                        Delete {entry.kind === "dir" ? "folder" : "file"} &ldquo;{entry.name}&rdquo;? This cannot be undone.
+                      </span>
+                      <button className="msh-tool danger" aria-label={`Confirm delete ${entry.name}`} onClick={() => void remove(entry)}>
+                        <Trash size={12} aria-hidden /> Delete
+                      </button>
+                      <button className="msh-tool" aria-label="Cancel delete" onClick={() => setConfirmDelete(null)}>
+                        <X size={12} aria-hidden />
+                      </button>
                     </span>
                   ) : (
                     <>
@@ -310,7 +339,11 @@ export function FilesApp({ boot, active, compact = false }: { boot: ShellBoot; a
                       >
                         <Pencil size={12} aria-hidden />
                       </button>
-                      <button className="msh-row-act danger" aria-label={`Delete ${entry.name}`} onClick={() => void remove(entry)}>
+                      <button
+                        className="msh-row-act danger"
+                        aria-label={`Delete ${entry.name}`}
+                        onClick={() => setConfirmDelete(entry.name)}
+                      >
                         <Trash size={12} aria-hidden />
                       </button>
                     </>

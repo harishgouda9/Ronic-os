@@ -20,11 +20,12 @@ use crate::error::{err, Result};
 use crate::util::safe_id_component;
 use crate::workspace_apps::WebAppBounds;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Emitter, Manager, Webview, WebviewBuilder, WebviewUrl, WebviewWindowBuilder};
 
 // ---------------------------------------------------------------------------
@@ -32,15 +33,57 @@ use tauri::{AppHandle, Emitter, Manager, Webview, WebviewBuilder, WebviewUrl, We
 // only receives a DB connection) can reach the same registries.
 // ---------------------------------------------------------------------------
 
-static SOM_MARKS: OnceLock<Mutex<HashMap<u32, UIAControlNode>>> = OnceLock::new();
+static SOM_MARKS: OnceLock<Mutex<DesktopMarks>> = OnceLock::new();
 static MINI_WINDOWS: OnceLock<Mutex<HashMap<String, BotMiniWindowInstance>>> = OnceLock::new();
 static SHELL_STATES: OnceLock<Mutex<HashMap<String, ShellState>>> = OnceLock::new();
 static EXPANDED_MINI_WINDOWS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-static LAST_UIA_FILTER: Mutex<String> = Mutex::new(String::new());
+static SPAWNING_MINI_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static EMERGENCY_HALT: AtomicBool = AtomicBool::new(false);
+pub(crate) const BROWSER_CONTROL_IDS: std::ops::RangeInclusive<i64> = 1..=9_007_199_254_740_991;
 
-fn som_marks() -> MutexGuard<'static, HashMap<u32, UIAControlNode>> {
-    SOM_MARKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poison| poison.into_inner())
+#[derive(Clone, Default)]
+struct DesktopWindow {
+    title: String,
+    #[cfg(windows)]
+    hwnd: isize,
+    #[cfg(windows)]
+    process_id: u32,
+}
+
+#[cfg(windows)]
+impl DesktopWindow {
+    fn live_hwnd(&self) -> Option<windows::Win32::Foundation::HWND> {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+        let hwnd = native_hwnd(self.hwnd);
+        let mut process_id = 0;
+        let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
+        (thread_id != 0 && process_id == self.process_id).then_some(hwnd)
+    }
+}
+
+#[derive(Default)]
+struct DesktopMarks {
+    window: DesktopWindow,
+    nodes: Vec<UIAControlNode>,
+    last_id: u32,
+}
+
+impl DesktopMarks {
+    fn replace(&mut self, window: DesktopWindow, nodes: &mut [UIAControlNode]) -> Result<()> {
+        let next = self.last_id.checked_add(nodes.len() as u32).ok_or_else(|| err("desktop mark ids exhausted"))?;
+        for (id, node) in (self.last_id..next).zip(nodes.iter_mut()) {
+            node.mark_id = id + 1;
+        }
+        self.last_id = next;
+        self.window = window;
+        self.nodes = nodes.to_vec();
+        Ok(())
+    }
+}
+
+fn som_marks() -> MutexGuard<'static, DesktopMarks> {
+    SOM_MARKS.get_or_init(|| Mutex::new(DesktopMarks::default())).lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 fn mini_windows() -> MutexGuard<'static, HashMap<String, BotMiniWindowInstance>> {
@@ -51,55 +94,109 @@ fn shell_states() -> MutexGuard<'static, HashMap<String, ShellState>> {
     SHELL_STATES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// Bots whose window is mid-spawn. Their registry entry is pre-inserted before
+/// the window exists (mini_shell_boot reads the handle from it), so the
+/// dead-window prune must not eat it — a pruned handle makes the shell boot as
+/// "@bot". Cleared by the guard's Drop, so a failed spawn self-cleans.
+fn spawning_windows() -> MutexGuard<'static, HashSet<String>> {
+    SPAWNING_MINI_WINDOWS.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+struct SpawnGuard(String);
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        spawning_windows().remove(&self.0);
+    }
+}
+
 pub fn mini_is_expanded(app: &AppHandle, bot_id: &str) -> bool {
     app.get_window(&mini_label(bot_id).unwrap_or_default()).is_some()
-        && EXPANDED_MINI_WINDOWS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poison| poison.into_inner()).get(bot_id.trim()).copied().unwrap_or(true)
+        && EXPANDED_MINI_WINDOWS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poison| poison.into_inner()).get(bot_id.trim()).copied().unwrap_or(false)
 }
 
 fn mark_mini_expanded(bot_id: &str, expanded: bool) {
-    EXPANDED_MINI_WINDOWS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poison| poison.into_inner()).insert(bot_id.trim().to_string(), expanded);
+    let changed = {
+        let mut expanded_map = EXPANDED_MINI_WINDOWS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poison| poison.into_inner());
+        let changed = expanded_map.get(bot_id.trim()).copied() != Some(expanded);
+        expanded_map.insert(bot_id.trim().to_string(), expanded);
+        changed
+    };
+    if changed {
+        // Ownership just switched hosts. The old host's hole is meaningless in
+        // the new one — applying it is what painted the page over the wrong
+        // window — so park until the new host reports its own rect.
+        update_shell_state(bot_id, |state| {
+            state.expanded = expanded;
+            state.expanded_content = [0.0, 0.0, 0.0, 0.0];
+            state.embedded_host_visible = false;
+        });
+    }
 }
 
 #[cfg(windows)]
+/// True only while the browser's own HWND is a real window. A browser left
+/// parented to a mini computer window that died stays registered in Tauri but
+/// its HWND is gone: it never paints again, and reparenting into it fails with
+/// E_INVALIDARG (0x80070057).
+fn chrome_webview_is_live(webview: &Webview<tauri::Wry>) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        // with_webview dispatches on the main thread; the runtime has a fast
+        // path when the caller already is the main thread, so this is safe to
+        // call from a window-event handler or a blocking command thread.
+        if webview
+            .with_webview(move |view| {
+                let mut container = HWND::default();
+                let resolved = unsafe { view.controller().ParentWindow(&mut container).is_ok() };
+                let live = resolved && unsafe { IsWindow(Some(container)).as_bool() };
+                let _ = tx.send(live);
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.recv().unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = webview;
+        true
+    }
+}
+
+/// Closes a dead-but-registered browser so the next ensure_chrome builds a
+/// fresh one instead of reusing a corpse. Returns true when one was dropped.
+fn drop_dead_browser(app: &AppHandle, bot_id: &str) -> bool {
+    let Ok(label) = chrome_label(bot_id) else { return false };
+    let Some(webview) = app.get_webview(&label) else { return false };
+    if chrome_webview_is_live(&webview) {
+        return false;
+    }
+    let _ = webview.close();
+    true
+}
+
 fn reparent_chrome(app: &AppHandle, bot_id: &str, expanded: bool) -> Result<()> {
+    // A corpse can't be moved, and trying fails with E_INVALIDARG — drop it so
+    // the caller recreates a fresh one inside the new window.
+    if drop_dead_browser(app, bot_id) {
+        return Ok(());
+    }
     let Some(chrome) = app.get_webview(&chrome_label(bot_id)?) else { return Ok(()) };
     let parent_label = if expanded { mini_label(bot_id)? } else { "main".to_string() };
-    let app_clone = app.clone();
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    chrome.with_webview(move |view: tauri::webview::PlatformWebview| {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{SetParent, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER};
-        // Re-fetch the parent window inside the closure to avoid capturing HWND (not Send)
-        let parent = match app_clone.get_window(&parent_label) {
-            Some(p) => p,
-            None => { let _ = tx.send(Err(err("parent window not found"))); return; }
-        };
-        let parent_hwnd = match parent.hwnd() {
-            Ok(h) => h,
-            Err(e) => { let _ = tx.send(Err(err(e.to_string()))); return; }
-        };
-        let result = unsafe {
-            let mut container = HWND::default();
-            view.controller().ParentWindow(&mut container).map_err(|error| err(error.to_string())).and_then(|_| {
-                SetParent(container, Some(parent_hwnd)).map_err(|error| err(error.to_string()))?;
-                view.controller().SetParentWindow(parent_hwnd).map_err(|error| err(error.to_string()))?;
-                SetWindowPos(container, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER).map_err(|error| err(error.to_string()))
-            })
-        };
-        let _ = tx.send(result);
-    }).map_err(|error| err(error.to_string()))?;
-    rx.recv().map_err(|_| err("the browser could not change screens"))?.map_err(|e| err(e.0))?;
+    if chrome.window().label() == parent_label {
+        mark_mini_expanded(bot_id, expanded);
+        return Ok(());
+    }
+    let parent = app.get_window(&parent_label).ok_or_else(|| err("parent window not found"))?;
+    // Move the child webview via Tauri so wry keeps controller ownership on WRY_WEBVIEW and Tauri updates its parent window.
+    chrome.reparent(&parent).map_err(|error| err(error.to_string()))?;
     mark_mini_expanded(bot_id, expanded);
     Ok(())
-}
-
-#[cfg(not(windows))]
-fn reparent_chrome(_app: &AppHandle, _bot_id: &str, _expanded: bool) -> Result<()> {
-    Err(err("moving a bot computer between screens is currently supported on Windows"))
-}
-
-fn last_uia_filter() -> MutexGuard<'static, String> {
-    LAST_UIA_FILTER.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 fn clip80(text: &str) -> String {
@@ -213,8 +310,7 @@ pub fn resolve_desktop_mark(args: &serde_json::Value) -> std::result::Result<u32
     if query.is_empty() {
         return Err("pass a mark id from the last inspect, or match the control's name".into());
     }
-    let nodes: Vec<UIAControlNode> = som_marks().values().cloned().collect();
-    pick_mark(&nodes, &query)
+    pick_mark(&som_marks().nodes, &query)
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +326,7 @@ pub struct UIAControlNode {
     pub name: String,
     pub automation_id: String,
     pub class_name: String,
-    /// [x, y, width, height] in the annotated snapshot's pixel space.
+    /// [x, y, width, height] in Windows screen coordinates.
     pub bounds: [i32; 4],
     /// Exact pixel center the SoM engine resolves a mark to.
     pub center_xy: [i32; 2],
@@ -238,6 +334,9 @@ pub struct UIAControlNode {
     pub supports_background_value: bool,
     /// "uia" for live OS accessibility nodes, "simulated" for the offline fallback set.
     pub origin: String,
+    #[cfg(windows)]
+    #[serde(skip)]
+    runtime_id: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +395,8 @@ pub struct MiniWindowHit {
     pub title: String,
     pub text: String,
     pub nodes: Vec<MiniWindowNode>,
+    #[serde(default, skip_serializing)]
+    document_token: i64,
     #[serde(default)]
     pub media: Option<MiniWindowMedia>,
     #[serde(default)]
@@ -307,6 +408,24 @@ pub struct MiniWindowHit {
     #[serde(default)]
     pub blocker: String,
     pub ms: i64,
+    /// Character index this text slice started at. 0 when the page script is old.
+    #[serde(default)]
+    pub text_from: i64,
+    /// Character index just past this slice. Equals `text_len` when nothing remains.
+    #[serde(default)]
+    pub text_next: i64,
+    /// Full page text length before the 1200-character slice.
+    #[serde(default)]
+    pub text_len: i64,
+    /// How many visible controls were skipped before this slice.
+    #[serde(default)]
+    pub control_from: i64,
+    /// Control index just past this slice.
+    #[serde(default)]
+    pub control_next: i64,
+    /// Visible controls on the page, before the 40-control slice.
+    #[serde(default)]
+    pub control_count: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -316,6 +435,11 @@ pub struct MiniWindowHit {
 // ---------------------------------------------------------------------------
 
 /// One Chrome tab in the bot's mini computer.
+///
+/// Tabs share one webview. wry 0.57 builds a fresh WebView2 environment per
+/// webview, and WebView2 forbids two environments on one user-data folder, so
+/// a background tab cannot keep a live page. Switching tabs reloads the saved
+/// URL. That is a platform limit, not a missing call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellTab {
@@ -324,8 +448,17 @@ pub struct ShellTab {
     pub title: String,
 }
 
+/// A file Chrome saved into this bot's workspace `downloads` folder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellDownload {
+    pub name: String,
+    pub path: String,
+    pub bytes: u64,
+}
+
 /// Shell desktop state for one bot's mini computer.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellState {
     /// "desktop" | "chrome" | "files" | "terminal"
@@ -333,16 +466,31 @@ pub struct ShellState {
     pub tabs: Vec<ShellTab>,
     pub active_tab: String,
     pub chrome_visible: bool,
-    /// [x, y, w, h] in CSS px — the Chrome content area the shell reports.
+    /// [x, y, w, h] in CSS px — the dock's Chrome hole. Empty until that shell reports it.
     pub content: [f64; 4],
+    /// The expanded window's Chrome hole. Never reuse `content` here: those numbers
+    /// belong to the main window and paint the page in the wrong place.
+    #[serde(default)]
+    pub expanded_content: [f64; 4],
     /// The shell's real devicePixelRatio (window.scale_factor() can lie for
     /// freshly created windows on Windows — trust the page's own value).
     pub dpr: f64,
     /// True only while the chat dock reports a visible Chrome content slot.
     pub embedded_host_visible: bool,
+    /// True while this computer is expanded to its own window. Flows to the
+    /// shells so the dock can say "running in its own window" instead of
+    /// showing an empty Chrome hole.
+    #[serde(default)]
+    pub expanded: bool,
     /// Recent page navigations (newest first, capped) — the Chrome app's
     /// history button reads this.
     pub history: Vec<String>,
+    /// Files this Chrome saved into the bot workspace (newest first, capped).
+    #[serde(default)]
+    pub downloads: Vec<ShellDownload>,
+    /// Last ZoomFactor applied to the Chrome webview (runtime-only).
+    #[serde(skip)]
+    pub applied_zoom: f64,
 }
 
 impl Default for ShellState {
@@ -352,10 +500,14 @@ impl Default for ShellState {
             tabs: Vec::new(),
             active_tab: String::new(),
             chrome_visible: false,
-            content: [0.0, 111.0, 980.0, 505.0],
+            content: [0.0, 0.0, 0.0, 0.0],
+            expanded_content: [0.0, 0.0, 0.0, 0.0],
             dpr: 1.0,
             embedded_host_visible: false,
+            expanded: false,
             history: Vec::new(),
+            downloads: Vec::new(),
+            applied_zoom: 0.0,
         }
     }
 }
@@ -421,7 +573,11 @@ pub fn hide_embedded_chrome(app: &AppHandle, bot_id: &str) {
 /// Pushes the full shell + instance snapshot to every window listening on
 /// `ronic://mini-computer` (the shell webview syncs its UI from this).
 pub fn broadcast_shell(app: &AppHandle, bot_id: &str, action: &str) {
-    let shell = shell_state(bot_id);
+    let mut shell = shell_state(bot_id);
+    // The shells read expansion from this broadcast — report the real thing
+    // (window actually open), so a window that died without an event can't
+    // leave the dock stuck on "running in its own window".
+    shell.expanded = mini_is_expanded(app, bot_id);
     let instance = mini_windows().get(bot_id.trim()).cloned();
     let _ = app.emit(
         "ronic://mini-computer",
@@ -432,6 +588,7 @@ pub fn broadcast_shell(app: &AppHandle, bot_id: &str, action: &str) {
             "instance": instance,
         }),
     );
+    persist_shell(app, bot_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -481,6 +638,7 @@ pub const BOT_MINI_WINDOW_HUD_SCRIPT: &str = r#"(function(){
         overlay.textContent = '🛑 HALT REQUESTED — drivers paused from the studio';
         document.body && document.body.appendChild(overlay);
         try { window.stop(); } catch (_) {}
+        // shortcut: a page that replaces location.href swallows this, and the halt never reaches the host. Upgrade when the webview key event is handled outside the page.
         try { location.href = 'ronic-halt:engage'; } catch (_) {}
       } else {
         overlay.remove();
@@ -500,10 +658,17 @@ pub fn shell_label(bot_id: &str) -> Result<String> {
     mini_label(bot_id)
 }
 
+/// Prefix for the browser webview label. Deliberately NOT `ronic_mini_comp_*`:
+/// the mini-shell capability grants that glob to the desktop shell, and the
+/// browser child renders arbitrary remote pages — keeping its label outside the
+/// glob means those pages get zero Tauri permissions.
+pub const BROWSER_LABEL_PREFIX: &str = "ronic_botbrowser_";
+
 /// The mini computer's browser page webview (isolated profile). The agent's
 /// browser tools eval into this one.
 pub fn chrome_label(bot_id: &str) -> Result<String> {
-    Ok(format!("{}_chrome", mini_label(bot_id)?))
+    let id = safe_id_component(bot_id)?;
+    Ok(format!("{BROWSER_LABEL_PREFIX}{id}_chrome"))
 }
 
 fn squad_label(bot_id: &str) -> Result<String> {
@@ -563,6 +728,12 @@ fn spawn_bot_mini_computer_window_inner(
     if bot_id.is_empty() {
         return Err(err("give the bot an id"));
     }
+    // Expanding needs the Chrome child reparented into the new window, which is
+    // a Windows-only operation. Fail BEFORE the window is built — the old order
+    // left a shell window open and then errored, stranding the user mid-spawn.
+    if cfg!(not(windows)) {
+        return Err(err("the mini computer window needs Windows to expand; the chat dock panel still works"));
+    }
     let parsed = match initial_url.trim() {
         "" => None,
         trimmed => {
@@ -597,12 +768,24 @@ fn spawn_mini_window(
     always_on_top: bool,
 ) -> Result<BotMiniWindowInstance> {
     let label = mini_label(bot_id)?;
+    let _spawning = SpawnGuard(bot_id.trim().to_string());
     let existing_count = mini_windows().len();
-    if app.get_window(&label).is_none() {
-        let was_embedded = app.get_webview(&chrome_label(bot_id)?).is_some();
+    let had_instance = mini_windows().contains_key(bot_id);
+    let created_window = app.get_window(&label).is_none();
+    if created_window {
+        // Mark expanded before the shell loads so mini_shell_boot never broadcasts
+        // expanded=false while the window is coming up.
+        mark_mini_expanded(bot_id, true);
         let dir = mini_browser_dir(home, bot_id)?;
         let _ = std::fs::create_dir_all(&dir);
-        let (x, y) = cascade_position(app, existing_count, 980.0, 660.0);
+        let saved = window_frames().get(bot_id).cloned();
+        let (x, y, width, height) = match saved.filter(|frame| frame_is_usable(app, frame)) {
+            Some(frame) => (frame.x, frame.y, frame.width, frame.height),
+            None => {
+                let (x, y) = cascade_position(app, existing_count, 980.0, 660.0);
+                (x, y, 980.0, 660.0)
+            }
+        };
         // Pre-insert the registry so the shell's mini_shell_boot (which can
         // fire while this function is still opening Chrome) sees the handle.
         mini_windows().insert(
@@ -625,29 +808,51 @@ fn spawn_mini_window(
         // how the centered main window avoids it.
         let mut builder = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App("mini-shell.html".into()))
             .title(format!("{bot_handle} — Ronic Mini Computer"))
-            .inner_size(980.0, 660.0)
+            .inner_size(width, height)
             .min_inner_size(680.0, 500.0)
             .resizable(true);
         if always_on_top {
             builder = builder.always_on_top(true);
         }
-        let win = builder
-            .build()
-            .map_err(|e| err(format!("failed to spawn the mini computer window: {e}")))?;
+        let win = match builder.build() {
+            Ok(win) => win,
+            Err(e) => {
+                if !had_instance {
+                    mini_windows().remove(bot_id);
+                }
+                mark_mini_expanded(bot_id, false);
+                broadcast_shell(app, bot_id, "embedded");
+                return Err(err(format!("failed to spawn the mini computer window: {e}")));
+            }
+        };
         let _ = win.set_position(tauri::LogicalPosition::new(x, y));
-        if !was_embedded {
-            update_shell_state(bot_id, |s| *s = ShellState::default());
-        }
         let close_app = app.clone();
         let close_id = bot_id.to_string();
+        let close_label = label.clone();
         win.on_window_event(move |event| {
-            if matches!(event, tauri::WindowEvent::Destroyed) {
-                if close_app.get_webview(&chrome_label(&close_id).unwrap_or_default()).is_some() {
-                    let _ = reparent_chrome(&close_app, &close_id, false);
+            match event {
+                // The window is still alive on CloseRequested, so the browser
+                // can be moved home while its HWND is valid. Doing this on
+                // Destroyed instead — as before — strands it in a dying window.
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    persist_shell(&close_app, &close_id);
+                    park_browser_in_dock(&close_app, &close_id);
+                    broadcast_shell(&close_app, &close_id, "embedded");
                 }
-                mini_windows().remove(&close_id);
-                mark_mini_expanded(&close_id, false);
-                broadcast_shell(&close_app, &close_id, "embedded");
+                tauri::WindowEvent::Destroyed => {
+                    if let Ok(chrome_id) = chrome_label(&close_id) {
+                        if let Some(chrome) = close_app.get_webview(&chrome_id) {
+                            if chrome.window().label() == close_label {
+                                drop_dead_browser(&close_app, &close_id);
+                            }
+                        }
+                    }
+                    mini_windows().remove(&close_id);
+                    mark_mini_expanded(&close_id, false);
+                    apply_chrome_visibility(&close_app, &close_id);
+                    broadcast_shell(&close_app, &close_id, "embedded");
+                }
+                _ => {}
             }
         });
         // Observed on this WebView2 build: a freshly created webview can sit
@@ -663,11 +868,31 @@ fn spawn_mini_window(
         let _ = win.show();
     }
     mark_mini_expanded(bot_id, true);
-    reparent_chrome(app, bot_id, true)?;
+    if let Err(error) = reparent_chrome(app, bot_id, true) {
+        // Don't strand the shell as "expanded" with nothing showing — that is
+        // what left the dock stuck on "running in its own window" while the
+        // browser was unreachable. Close any newly-created window, hand the
+        // browser back to the dock, and let the caller report the failure.
+        mark_mini_expanded(bot_id, false);
+        if created_window {
+            if let Some(win) = app.get_window(&label) {
+                let _ = win.destroy();
+            }
+            if !had_instance {
+                mini_windows().remove(bot_id);
+            }
+        }
+        apply_chrome_visibility(app, bot_id);
+        broadcast_shell(app, bot_id, "embedded");
+        return Err(error);
+    }
 
     if let Some(target) = parsed {
         open_chrome_tab(app, home, bot_id, bot_handle, target, true)?;
+    } else if let Err(error) = resume_active_tab(app, home, bot_id) {
+        eprintln!("mini chrome did not restore its tab: {error}");
     }
+    apply_chrome_visibility(app, bot_id);
 
     let shell = shell_state(bot_id);
     let current = shell
@@ -731,6 +956,9 @@ pub fn ensure_chrome(app: &AppHandle, home: &std::path::Path, bot_id: &str, url:
     let label = chrome_label(bot_id)?;
     let win_label = mini_label(bot_id)?;
     let expanded = mini_is_expanded(app, bot_id);
+    // Never reuse a browser whose HWND died with its window — it can never
+    // paint again, and reparenting into it fails with E_INVALIDARG.
+    drop_dead_browser(app, bot_id);
     if app.get_webview(&label).is_none() {
         let window = app
             .get_window(if expanded { &win_label } else { "main" })
@@ -742,8 +970,16 @@ pub fn ensure_chrome(app: &AppHandle, home: &std::path::Path, bot_id: &str, url:
         let nav_app = app.clone();
         let export_label = label.clone();
         let export_app = app.clone();
+        let popup_app = app.clone();
+        let popup_bot = bot_id.trim().to_string();
+        let dl_app = app.clone();
+        let dl_home = home.to_path_buf();
+        let dl_bot = bot_id.trim().to_string();
+        let load_app = app.clone();
+        let load_bot = bot_id.trim().to_string();
         let builder = WebviewBuilder::new(label.clone(), WebviewUrl::External(url.clone().unwrap_or(blank)))
             .initialization_script(BOT_MINI_WINDOW_HUD_SCRIPT)
+            .initialization_script(MEDIA_PLAY_GUARD_JS)
             .initialization_script(crate::workspace_bridge::PAGE_SCRIPT)
             .data_directory(dir)
             .on_navigation(move |nav_url| {
@@ -778,18 +1014,63 @@ pub fn ensure_chrome(app: &AppHandle, home: &std::path::Path, bot_id: &str, url:
                     crate::site_session::schedule_export(&export_app, &export_label);
                 }
                 true
-            });
+            })
+            .on_page_load(move |view, payload| {
+                if chrome_is_showing(&load_app, &load_bot) {
+                    if payload.event() == PageLoadEvent::Finished {
+                        let state = shell_state(&load_bot);
+                        let expanded = mini_is_expanded(&load_app, &load_bot);
+                        if let Some(rect) = placed_rect(expanded, state.content, state.expanded_content) {
+                            let zoom = chrome_zoom_for(expanded, rect);
+                            if view.set_zoom(zoom).is_ok() {
+                                update_shell_state(&load_bot, |s| s.applied_zoom = zoom);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if payload.event() == PageLoadEvent::Finished {
+                    // Cross-origin loads reset WebView2 zoom to 1.0; force the next layout pass to re-apply dock zoom.
+                    update_shell_state(&load_bot, |s| s.applied_zoom = 0.0);
+                }
+                // Started runs before the page's own scripts, so a hidden player never gets a clean play().
+                if matches!(payload.event(), PageLoadEvent::Started | PageLoadEvent::Finished) {
+                    let _ = view.eval(QUIET_MEDIA_JS);
+                }
+            })
+            // shortcut: about:blank popups are denied, so a script that opens a blank window and then navigates it gets nothing. Upgrade when a blank tab can be adopted.
+            .on_new_window(move |next, _features| {
+                match agent_url_allowed(next.as_str()) {
+                    Ok(target) => {
+                        let app = popup_app.clone();
+                        let bot = popup_bot.clone();
+                        // WebView2 opens a real window if this callback navigates before it returns Deny.
+                        // Queue the tab for after SetHandled.
+                        thread::spawn(move || {
+                            let handle = app.clone();
+                            if let Err(error) = app.run_on_main_thread(move || {
+                                if let Err(error) = open_popup_tab(&handle, &bot, target) {
+                                    eprintln!("mini chrome popup did not open as a tab: {error}");
+                                }
+                            }) {
+                                eprintln!("mini chrome popup was not queued: {error}");
+                            }
+                        });
+                    }
+                    Err(error) => eprintln!("mini chrome blocked a popup to {}: {error}", next.as_str()),
+                }
+                NewWindowResponse::Deny
+            })
+            .on_download(move |_webview, event| accept_download(&dl_app, &dl_home, &dl_bot, event));
         let state = shell_state(bot_id);
         let scale = if state.dpr > 0.0 { state.dpr } else { 1.0 };
-        let content = state.content;
+        let content = placed_rect(expanded, state.content, state.expanded_content).unwrap_or([-10000.0, -10000.0, 1.0, 1.0]);
         let inner = window.inner_size().unwrap_or(tauri::PhysicalSize::new(980, 660));
-        let px = (content[0] * scale).round() as i32;
-        let py = (content[1] * scale).round() as i32;
-        let pw = ((content[2] * scale).round() as u32).clamp(1, inner.width.saturating_sub(px.max(0) as u32).max(1));
-        let ph = ((content[3] * scale).round() as u32).clamp(1, inner.height.saturating_sub(py.max(0) as u32).max(1));
+        let (px, py, pw, ph) = chrome_pixels(content, scale, inner.width, inner.height);
         let webview = window
             .add_child(builder, tauri::PhysicalPosition::new(px, py), tauri::PhysicalSize::new(pw, ph))
             .map_err(|e| err(format!("failed to open the mini computer browser: {e}")))?;
+        update_shell_state(bot_id, |s| s.applied_zoom = 0.0);
         let _ = webview.eval(crate::workspace_bridge::PAGE_SCRIPT);
         apply_chrome_visibility(app, bot_id);
         // Sign-in from any other bot is applied before the first request.
@@ -812,6 +1093,606 @@ pub fn ensure_chrome(app: &AppHandle, home: &std::path::Path, bot_id: &str, url:
     Ok(label)
 }
 
+/// A `window.open` / target=_blank stays inside this bot's Chrome as a new tab.
+/// The native window is always denied — that is the floating YouTube window
+/// that used to land on top of the main app.
+fn open_popup_tab(app: &AppHandle, bot_id: &str, target: url::Url) -> Result<()> {
+    let label = chrome_label(bot_id)?;
+    let target_str = target.to_string();
+    let id = format!("t{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    update_shell_state(bot_id, |state| {
+        state.tabs.push(ShellTab { id: id.clone(), url: target_str.clone(), title: host_of(&target_str) });
+        state.active_tab = id;
+        state.app = "chrome".into();
+        state.chrome_visible = true;
+    });
+    // Navigate only after the shell lock is released. The navigation callback
+    // takes the same lock, and std::Mutex is not reentrant.
+    let Some(view) = app.get_webview(&label) else {
+        return Err(err("the mini computer browser vanished"));
+    };
+    view.navigate(target).map_err(|error| err(error.to_string()))?;
+    sync_window_title(app, bot_id);
+    sync_instance_summary(app, bot_id);
+    broadcast_shell(app, bot_id, "popup");
+    Ok(())
+}
+
+fn accept_download(app: &AppHandle, home: &std::path::Path, bot_id: &str, event: DownloadEvent<'_>) -> bool {
+    match event {
+        DownloadEvent::Requested { url, destination } => {
+            if !matches!(url.scheme(), "http" | "https" | "blob") {
+                eprintln!("mini chrome refused a download from {}", url.scheme());
+                return false;
+            }
+            let dir = match download_dir(home, bot_id) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    eprintln!("mini chrome download folder: {error}");
+                    return false;
+                }
+            };
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                eprintln!("mini chrome download folder: {error}");
+                return false;
+            }
+            let name = sanitize_download_name(&suggested_download_name(&url, destination));
+            *destination = unique_download(&dir, &name);
+            true
+        }
+        DownloadEvent::Finished { url, path, success } => {
+            if success {
+                if let Some(path) = path {
+                    match note_download(home, bot_id, &url, &path) {
+                        Ok(()) => broadcast_shell(app, bot_id, "download"),
+                        Err(error) => eprintln!("mini chrome download was not listed: {error}"),
+                    }
+                }
+            } else {
+                eprintln!("mini chrome download failed: {url}");
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+fn download_dir(home: &std::path::Path, bot_id: &str) -> Result<std::path::PathBuf> {
+    let id = safe_id_component(bot_id)?;
+    Ok(home.join("bots").join(id).join("workspace").join("downloads"))
+}
+
+fn suggested_download_name(url: &url::Url, destination: &std::path::Path) -> String {
+    let suggested = destination.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    if !suggested.is_empty() {
+        return suggested.to_string();
+    }
+    url.path_segments().and_then(|mut parts| parts.next_back()).unwrap_or("download").to_string()
+}
+
+/// Keeps a browser-supplied filename inside one path segment.
+pub(crate) fn sanitize_download_name(raw: &str) -> String {
+    let raw = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ') {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+        if out.len() >= 80 {
+            break;
+        }
+    }
+    let out = out.trim_matches(|ch| ch == '.' || ch == ' ' || ch == '_').to_string();
+    let stem = std::path::Path::new(&out).file_stem().and_then(|name| name.to_str()).unwrap_or("");
+    if out.is_empty() || reserved_windows_name(stem) {
+        "download".into()
+    } else {
+        out
+    }
+}
+
+fn reserved_windows_name(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "LPT1" | "LPT2" | "LPT3"
+    )
+}
+
+fn unique_download(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = std::path::Path::new(name);
+    let stem = path.file_stem().and_then(|item| item.to_str()).unwrap_or("download");
+    let ext = path.extension().and_then(|item| item.to_str()).unwrap_or("");
+    for index in 1..50 {
+        let next = if ext.is_empty() {
+            dir.join(format!("{stem}-{index}"))
+        } else {
+            dir.join(format!("{stem}-{index}.{ext}"))
+        };
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()))
+}
+
+fn note_download(home: &std::path::Path, bot_id: &str, url: &url::Url, path: &std::path::Path) -> Result<()> {
+    let dir = download_dir(home, bot_id)?;
+    if !path.starts_with(&dir) {
+        return Err(err("the download landed outside this bot's workspace"));
+    }
+    let name = path.file_name().and_then(|item| item.to_str()).unwrap_or("download").to_string();
+    let rel = format!("downloads/{name}");
+    let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let _ = url;
+    update_shell_state(bot_id, |state| {
+        state.downloads.retain(|row| row.path != rel);
+        state.downloads.insert(0, ShellDownload { name, path: rel, bytes });
+        state.downloads.truncate(40);
+    });
+    Ok(())
+}
+
+/// Opens the remembered active tab when a window or the dock comes back.
+fn resume_active_tab(app: &AppHandle, home: &std::path::Path, bot_id: &str) -> Result<()> {
+    let shell = shell_state(bot_id);
+    let Some(tab) = shell.tabs.iter().find(|tab| tab.id == shell.active_tab).cloned() else {
+        return Ok(());
+    };
+    let url = url::Url::parse(&tab.url).map_err(|error| err(error.to_string()))?;
+    if agent_url_allowed(url.as_str()).is_err() {
+        return Ok(());
+    }
+    ensure_chrome(app, home, bot_id, Some(url))?;
+    if shell.app == "chrome" {
+        update_shell_state(bot_id, |state| state.chrome_visible = true);
+    }
+    apply_chrome_visibility(app, bot_id);
+    Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedFrame {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedShell {
+    app: String,
+    tabs: Vec<ShellTab>,
+    active_tab: String,
+    history: Vec<String>,
+    #[serde(default)]
+    downloads: Vec<ShellDownload>,
+    #[serde(default)]
+    window: Option<SavedFrame>,
+}
+
+fn window_frames() -> MutexGuard<'static, HashMap<String, SavedFrame>> {
+    static FRAMES: OnceLock<Mutex<HashMap<String, SavedFrame>>> = OnceLock::new();
+    FRAMES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn last_persisted() -> MutexGuard<'static, HashMap<String, String>> {
+    static LAST: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn frame_is_usable(app: &AppHandle, frame: &SavedFrame) -> bool {
+    if ![frame.x, frame.y, frame.width, frame.height].iter().all(|value| value.is_finite()) {
+        return false;
+    }
+    if !(680.0..=4000.0).contains(&frame.width) || !(500.0..=3000.0).contains(&frame.height) {
+        return false;
+    }
+    let Ok(monitors) = app.available_monitors() else {
+        return true;
+    };
+    if monitors.is_empty() {
+        return true;
+    }
+    monitors.iter().any(|monitor| {
+        let scale = monitor.scale_factor().max(1.0);
+        let left = monitor.position().x as f64 / scale;
+        let top = monitor.position().y as f64 / scale;
+        let right = left + monitor.size().width as f64 / scale;
+        let bottom = top + monitor.size().height as f64 / scale;
+        frame.x >= left - 8.0 && frame.x + 120.0 < right && frame.y >= top - 8.0 && frame.y + 40.0 < bottom
+    })
+}
+
+fn remembered_page(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+}
+
+fn remembered_download(item: &ShellDownload) -> bool {
+    let path = item.path.replace('\\', "/");
+    !item.name.is_empty() && path.starts_with("downloads/") && !path.contains("..") && !path.contains(':')
+}
+
+impl SavedShell {
+    fn from_state(shell: &ShellState, window: Option<SavedFrame>) -> Self {
+        let mut tabs = shell.tabs.iter().filter(|tab| remembered_page(&tab.url)).cloned().collect::<Vec<_>>();
+        if tabs.len() > 30 {
+            tabs = tabs.split_off(tabs.len() - 30);
+        }
+        let active_tab = if tabs.iter().any(|tab| tab.id == shell.active_tab) {
+            shell.active_tab.clone()
+        } else {
+            tabs.last().map(|tab| tab.id.clone()).unwrap_or_default()
+        };
+        let mut history = shell.history.iter().filter(|url| remembered_page(url)).cloned().collect::<Vec<_>>();
+        history.truncate(50);
+        let mut downloads = shell.downloads.iter().filter(|item| remembered_download(item)).cloned().collect::<Vec<_>>();
+        downloads.truncate(40);
+        let app = match shell.app.as_str() {
+            "chrome" | "files" | "terminal" | "desktop" => shell.app.clone(),
+            _ => "desktop".into(),
+        };
+        Self { app, tabs, active_tab, history, downloads, window }
+    }
+}
+
+fn decode_saved(raw: &str) -> Option<(ShellState, Option<SavedFrame>)> {
+    let saved: SavedShell = serde_json::from_str(raw).ok()?;
+    let built = SavedShell::from_state(
+        &ShellState {
+            app: saved.app,
+            tabs: saved.tabs,
+            active_tab: saved.active_tab,
+            history: saved.history,
+            downloads: saved.downloads,
+            ..ShellState::default()
+        },
+        saved.window,
+    );
+    let mut state = ShellState::default();
+    state.app = built.app;
+    state.tabs = built.tabs;
+    state.active_tab = built.active_tab;
+    state.history = built.history;
+    state.downloads = built.downloads;
+    state.chrome_visible = state.app == "chrome" && !state.tabs.is_empty();
+    Some((state, built.window))
+}
+
+fn live_frame(app: &AppHandle, bot_id: &str) -> Option<SavedFrame> {
+    let label = mini_label(bot_id).ok()?;
+    let window = app.get_window(&label)?;
+    let pos = window.outer_position().ok()?;
+    let size = window.inner_size().ok()?;
+    let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
+    Some(SavedFrame {
+        x: pos.x as f64 / scale,
+        y: pos.y as f64 / scale,
+        width: size.width as f64 / scale,
+        height: size.height as f64 / scale,
+    })
+}
+
+fn persist_shell(app: &AppHandle, bot_id: &str) {
+    let Ok(bot_id) = safe_id_component(bot_id) else {
+        return;
+    };
+    let bot_id = bot_id.to_string();
+    if let Some(frame) = live_frame(app, &bot_id) {
+        window_frames().insert(bot_id.clone(), frame);
+    }
+    let shell = shell_state(&bot_id);
+    let saved = SavedShell::from_state(&shell, window_frames().get(&bot_id).cloned());
+    let Ok(json) = serde_json::to_string(&saved) else {
+        return;
+    };
+    {
+        let mut last = last_persisted();
+        if last.get(&bot_id).is_some_and(|prev| prev == &json) {
+            return;
+        }
+        last.insert(bot_id.clone(), json.clone());
+    }
+    let Some(state) = app.try_state::<crate::AppState>() else {
+        return;
+    };
+    let Ok(conn) = state.conn.lock() else {
+        return;
+    };
+    if let Err(error) = crate::db::kv_set(&conn, &format!("mini_shell:{bot_id}"), &json) {
+        eprintln!("mini computer save failed for {bot_id}: {error}");
+    }
+}
+
+/// Loads every bot's last Chrome tabs, history, downloads, and window frame.
+/// Called once at startup, before a shell or an agent reads the registry.
+pub fn restore_mini_shells(conn: &rusqlite::Connection) {
+    let Ok(rows) = crate::db::kv_prefix(conn, "mini_shell:") else {
+        return;
+    };
+    for (key, value) in rows {
+        let Some(bot_id) = key.strip_prefix("mini_shell:") else {
+            continue;
+        };
+        if safe_id_component(bot_id).is_err() {
+            continue;
+        }
+        let Some((state, frame)) = decode_saved(&value) else {
+            eprintln!("mini computer save for {bot_id} could not be read");
+            continue;
+        };
+        if let Some(frame) = frame {
+            window_frames().insert(bot_id.to_string(), frame);
+        }
+        shell_states().insert(bot_id.to_string(), state);
+        last_persisted().insert(bot_id.to_string(), value);
+    }
+}
+
+/// Installed before the page's scripts. play() becomes a no-op while
+/// `window.__ronicQuiet` is set, even if the page saved this function.
+const MEDIA_PLAY_GUARD_JS: &str = r#"(function(){
+  var proto = window.HTMLMediaElement && HTMLMediaElement.prototype;
+  if (!proto || proto.__ronicPlay) return;
+  var play = proto.play;
+  proto.__ronicPlay = play;
+  proto.play = function() {
+    if (window.__ronicQuiet) {
+      try {
+        this.__ronicWasPlaying = true;
+        if (!this.__ronicHeld) this.__ronicHeld = this.muted ? "was" : "we";
+        this.pause();
+        this.muted = true;
+      } catch (e) {}
+      return Promise.resolve();
+    }
+    return play.apply(this, arguments);
+  };
+})()"#;
+
+/// Pause and keep pausing. WebView2 hide does not stop audio, and YouTube
+/// calls play() again if all we do is pause once.
+/// shortcut: a player inside a cross-origin frame is not this document's media
+/// element. about:blank is the hard stop when the tab is gone. Upgrade when wry exposes WebView2 IsMuted.
+pub(crate) const QUIET_MEDIA_JS: &str = r#"(function(){
+  var stop = function(){
+    var nodes = document.querySelectorAll("video,audio");
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      try {
+        if (!el.paused) el.__ronicWasPlaying = true;
+        if (!el.__ronicHeld) el.__ronicHeld = el.muted ? "was" : "we";
+        el.pause();
+        el.muted = true;
+      } catch (e) {}
+    }
+    try {
+      if (document.pictureInPictureElement && document.exitPictureInPicture) {
+        document.exitPictureInPicture().catch(function(){});
+      }
+    } catch (e) {}
+  };
+  stop();
+  if (!window.__ronicQuiet) window.__ronicQuiet = setInterval(stop, 400);
+  var proto = window.HTMLMediaElement && HTMLMediaElement.prototype;
+  if (proto && !proto.__ronicPlay) {
+    var play = proto.play;
+    proto.__ronicPlay = play;
+    proto.play = function() {
+      if (window.__ronicQuiet) {
+        try {
+          this.__ronicWasPlaying = true;
+          if (!this.__ronicHeld) this.__ronicHeld = this.muted ? "was" : "we";
+          this.pause();
+          this.muted = true;
+        } catch (e) {}
+        return Promise.resolve();
+      }
+      return play.apply(this, arguments);
+    };
+  }
+})()"#;
+
+pub(crate) const RELEASE_MEDIA_JS: &str = r#"(function(){
+  if (window.__ronicQuiet) { clearInterval(window.__ronicQuiet); window.__ronicQuiet = 0; }
+  var nodes = document.querySelectorAll("video,audio");
+  for (var i = 0; i < nodes.length; i++) {
+    var el = nodes[i];
+    try {
+      var resume = el.__ronicWasPlaying === true;
+      if (el.__ronicHeld === "we") el.muted = false;
+      el.__ronicHeld = "";
+      el.__ronicWasPlaying = false;
+      if (resume) {
+        var pending = el.play();
+        if (pending && pending.catch) pending.catch(function(){});
+      }
+    } catch (e) {}
+  }
+})()"#;
+
+pub(crate) fn hush_webview(view: &Webview<tauri::Wry>, blank: bool) {
+    let _ = view.eval(QUIET_MEDIA_JS);
+    if blank {
+        if let Ok(next) = url::Url::parse("about:blank") {
+            let _ = view.navigate(next);
+        }
+    }
+}
+
+fn release_webview(view: &Webview<tauri::Wry>) {
+    let _ = view.eval(RELEASE_MEDIA_JS);
+}
+
+/// The hole for the surface that is actually showing. The dock's rect and the
+/// expanded window's rect are not interchangeable.
+pub(crate) fn placed_rect(expanded: bool, content: [f64; 4], expanded_content: [f64; 4]) -> Option<[f64; 4]> {
+    let rect = if expanded { expanded_content } else { content };
+    if rect[2] > 1.0 && rect[3] > 1.0 { Some(rect) } else { None }
+}
+
+fn chrome_pixels(content: [f64; 4], scale: f64, inner_w: u32, inner_h: u32) -> (i32, i32, u32, u32) {
+    let px = (content[0] * scale).round() as i32;
+    let py = (content[1] * scale).round() as i32;
+    let pw = ((content[2] * scale).round() as u32).clamp(1, inner_w.saturating_sub(px.max(0) as u32).max(1));
+    let ph = ((content[3] * scale).round() as u32).clamp(1, inner_h.saturating_sub(py.max(0) as u32).max(1));
+    (px, py, pw, ph)
+}
+
+const DOCK_VIRTUAL_W: f64 = 1024.0;
+const DOCK_VIRTUAL_H: f64 = 580.0;
+
+/// Fits a full desktop webpage inside the compact dock computer shell so pages
+/// look like a scaled-down computer monitor instead of a cropped corner.
+fn chrome_zoom_for(expanded: bool, content: [f64; 4]) -> f64 {
+    if expanded {
+        return 1.0;
+    }
+    let (w, h) = (content[2], content[3]);
+    if !w.is_finite() || !h.is_finite() || w <= 1.0 || h <= 1.0 {
+        return 1.0;
+    }
+    (w / DOCK_VIRTUAL_W).min(h / DOCK_VIRTUAL_H).clamp(0.25, 1.0)
+}
+
+/// Controller bounds inside WRY_WEBVIEW always originate at (0, 0); only the
+/// WRY_WEBVIEW container HWND is placed at (x, y) within the parent window.
+fn chrome_controller_bounds(w: i32, h: i32) -> (i32, i32, i32, i32) {
+    (0, 0, w.max(1), h.max(1))
+}
+
+/// Move the WebView2 child container HWND and ensure it stays above the shell
+/// webview in child Z-order. Never offset `controller.SetBounds` by (x, y):
+/// `controller` lives inside `WRY_WEBVIEW` from (0, 0).
+#[cfg(windows)]
+fn place_chrome_hwnd(webview: &Webview<tauri::Wry>, x: i32, y: i32, w: i32, h: i32) {
+    let _ = webview.with_webview(move |view: tauri::webview::PlatformWebview| {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, SetWindowPos, GWL_STYLE, HWND_TOP, SWP_NOACTIVATE, WS_CHILD,
+        };
+        unsafe {
+            let mut container = HWND::default();
+            if view.controller().ParentWindow(&mut container).is_err() {
+                return;
+            }
+            if (GetWindowLongW(container, GWL_STYLE) as u32 & WS_CHILD.0) == 0 {
+                return;
+            }
+            let (cx, cy, cw, ch) = chrome_controller_bounds(w, h);
+            let rect = RECT { left: cx, top: cy, right: cw, bottom: ch };
+            let _ = view.controller().SetBounds(rect);
+            let _ = SetWindowPos(container, Some(HWND_TOP), x, y, cw, ch, SWP_NOACTIVATE);
+            let _ = view.controller().NotifyParentWindowPositionChanged();
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn place_chrome_hwnd(_webview: &Webview<tauri::Wry>, _x: i32, _y: i32, _w: i32, _h: i32) {}
+
+fn chrome_is_showing(app: &AppHandle, bot_id: &str) -> bool {
+    let state = shell_state(bot_id);
+    let expanded = mini_is_expanded(app, bot_id);
+    state.chrome_visible
+        && (expanded || state.embedded_host_visible)
+        // Only a hole reported by the host that is showing right now counts —
+        // the other host's numbers paint the page in the wrong window.
+        && placed_rect(expanded, state.content, state.expanded_content).is_some()
+}
+
+/// Unload Chrome once no http(s) tab is left. Hide alone leaves the player running.
+pub(crate) fn stop_chrome_if_idle(app: &AppHandle, bot_id: &str) {
+    if shell_state(bot_id).tabs.iter().any(|tab| tab.url.starts_with("http")) {
+        return;
+    }
+    update_shell_state(bot_id, |state| {
+        state.chrome_visible = false;
+        if state.app == "chrome" {
+            state.app = "desktop".into();
+        }
+    });
+    if let Ok(label) = chrome_label(bot_id) {
+        if let Some(view) = app.get_webview(&label) {
+            hush_webview(&view, true);
+        }
+    }
+    apply_chrome_visibility(app, bot_id);
+}
+
+/// Sends the bot's Chrome back to the chat dock: reparent it into the main
+/// window (only possible while its HWND is still alive), then park it off-screen
+/// and invisible until the dock or the next expand asks for it again.
+///
+/// A browser left parented to a dying window paints as a frame-less pane parked
+/// wherever it was — no title bar, nothing to drag, nothing to close — and its
+/// Tauri handle stays registered, so the next expand silently reuses a dead
+/// webview instead of creating one.
+fn park_browser_in_dock(app: &AppHandle, bot_id: &str) {
+    let label = match chrome_label(bot_id) {
+        Ok(label) => label,
+        Err(_) => return,
+    };
+    if app.get_webview(&label).is_none() {
+        return;
+    }
+    // The window that owned the browser is going away. If its HWND died with
+    // it there is nothing to move home — reap the browser and let the dock
+    // build a fresh one instead of failing to reparent a corpse.
+    if drop_dead_browser(app, bot_id) {
+        mark_mini_expanded(bot_id, false);
+        return;
+    }
+    let _ = reparent_chrome(app, bot_id, false);
+    // Ownership just moved to the dock, and mark_mini_expanded invalidated the
+    // old hole — so this parks the browser until the dock shell reports its own
+    // rect. Re-applying the expanded window's numbers here is what painted the
+    // ghost pane over the chat.
+    mark_mini_expanded(bot_id, false);
+    apply_chrome_visibility(app, bot_id);
+}
+
+/// Hands a bot's browser back to the chat dock whenever its own window is gone
+/// or not actually on screen (minimized, or left on a monitor that went away).
+/// Without this the browser stays parented to a window the user cannot see —
+/// the video keeps playing audibly while nothing renders anywhere.
+pub(crate) fn reconcile_mini_expansion(app: &AppHandle) {
+    let flags: Vec<(String, bool)> = {
+        EXPANDED_MINI_WINDOWS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .map(|(bot, expanded)| (bot.clone(), *expanded))
+            .collect()
+    };
+    for (bot, expanded) in flags {
+        if !expanded || spawning_windows().contains(&bot) {
+            continue;
+        }
+        let invisible = match app.get_window(&mini_label(&bot).unwrap_or_default()) {
+            Some(window) => !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false),
+            None => true, // the window died without firing our events
+        };
+        if invisible {
+            // Park the browser and broadcast, so the dock takes it back on its
+            // next report instead of fighting the window for it.
+            park_browser_in_dock(app, &bot);
+            broadcast_shell(app, &bot, "embedded");
+        }
+    }
+}
+
 /// Shows/hides and repositions the Chrome child webview from the shell state.
 pub fn apply_chrome_visibility(app: &AppHandle, bot_id: &str) {
     let label = match chrome_label(bot_id) {
@@ -819,12 +1700,12 @@ pub fn apply_chrome_visibility(app: &AppHandle, bot_id: &str) {
         Err(_) => return,
     };
     let Some(webview) = app.get_webview(&label) else { return };
-    let state = shell_state(bot_id);
-    let visible = state.chrome_visible && (mini_is_expanded(app, bot_id) || state.embedded_host_visible);
-    if visible {
+    if chrome_is_showing(app, bot_id) {
+        release_webview(&webview);
         let _ = webview.show();
         reposition_chrome(app, bot_id);
     } else {
+        hush_webview(&webview, false);
         let _ = webview.hide();
         // Move child webview HWND off-screen on Windows WebView2 so it never paints over or intercepts clicks from the desktop shell
         let _ = webview.set_bounds(tauri::Rect {
@@ -837,43 +1718,43 @@ pub fn apply_chrome_visibility(app: &AppHandle, bot_id: &str) {
 pub fn reposition_chrome(app: &AppHandle, bot_id: &str) {
     let state = shell_state(bot_id);
     let expanded = mini_is_expanded(app, bot_id);
-    if !state.chrome_visible || (!expanded && !state.embedded_host_visible) {
-        // Child webview HWND must stay parked off-screen when Chrome tab is not active,
-        // so it never renders over or occludes the desktop view on Windows.
-        let label = match chrome_label(bot_id) {
-            Ok(label) => label,
-            Err(_) => return,
-        };
-        if let Some(webview) = app.get_webview(&label) {
-            let _ = webview.hide();
-            let _ = webview.set_bounds(tauri::Rect {
-                position: tauri::Position::Physical(tauri::PhysicalPosition::new(-10000, -10000)),
-                size: tauri::Size::Physical(tauri::PhysicalSize::new(1, 1)),
-            });
-        }
-        return;
-    }
     let label = match chrome_label(bot_id) {
         Ok(label) => label,
         Err(_) => return,
     };
     let Some(webview) = app.get_webview(&label) else { return };
-    let expanded = mini_is_expanded(app, bot_id);
+    // Child webview HWND must stay parked off-screen when Chrome tab is not
+    // active, so it never renders over or occludes the desktop view on Windows.
+    // Only a hole reported by the host that is showing right now counts.
+    let showing = state.chrome_visible && (expanded || state.embedded_host_visible);
+    let content = if showing { placed_rect(expanded, state.content, state.expanded_content) } else { None };
+    let Some(content) = content else {
+        hush_webview(&webview, false);
+        let _ = webview.hide();
+        let _ = webview.set_bounds(tauri::Rect {
+            position: tauri::Position::Physical(tauri::PhysicalPosition::new(-10000, -10000)),
+            size: tauri::Size::Physical(tauri::PhysicalSize::new(1, 1)),
+        });
+        return;
+    };
     let Some(window) = (if expanded { app.get_window(&mini_label(bot_id).unwrap_or_default()) } else { app.get_window("main") }) else { return };
     // The shell reports its content rect in CSS px; the page's real
     // devicePixelRatio (stored by mini_shell_layout — window.scale_factor()
     // can report 1.0 for freshly created windows) converts it to physical.
     let scale = if state.dpr > 0.0 { state.dpr } else { 1.0 };
-    let content = state.content;
     let inner = window.inner_size().unwrap_or(tauri::PhysicalSize::new(980, 660));
-    let px = (content[0] * scale).round() as i32;
-    let py = (content[1] * scale).round() as i32;
-    let pw = ((content[2] * scale).round() as u32).clamp(1, inner.width.saturating_sub(px.max(0) as u32).max(1));
-    let ph = ((content[3] * scale).round() as u32).clamp(1, inner.height.saturating_sub(py.max(0) as u32).max(1));
+    let (px, py, pw, ph) = chrome_pixels(content, scale, inner.width, inner.height);
     let _ = webview.set_bounds(tauri::Rect {
         position: tauri::Position::Physical(tauri::PhysicalPosition::new(px, py)),
         size: tauri::Size::Physical(tauri::PhysicalSize::new(pw, ph)),
     });
+    let zoom = chrome_zoom_for(expanded, content);
+    if (state.applied_zoom - zoom).abs() > 0.005 && webview.set_zoom(zoom).is_ok() {
+        update_shell_state(bot_id, |s| s.applied_zoom = zoom);
+    }
+    // After SetParent, Tauri's set_bounds can leave the container at 0,0 —
+    // the page then floats over the desktop instead of the Chrome hole.
+    place_chrome_hwnd(&webview, px, py, pw as i32, ph as i32);
 }
 
 fn host_of(raw: &str) -> String {
@@ -881,6 +1762,23 @@ fn host_of(raw: &str) -> String {
         .ok()
         .and_then(|parsed| parsed.host_str().map(str::to_string))
         .unwrap_or_else(|| raw.chars().take(40).collect())
+}
+
+/// Brings the bot's mini computer to the front for the user: unminimizes/shows
+/// the expanded window when popped out, or asks the main window to open and focus
+/// this bot's docked Computer panel.
+fn notify_dock_computer(app: &AppHandle, bot_id: &str, bot_handle: &str, url: &str) {
+    if mini_is_expanded(app, bot_id) {
+        if let Some(window) = app.get_window(&mini_label(bot_id).unwrap_or_default()) {
+            let _ = window.show();
+            let _ = window.unminimize();
+        }
+        return;
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let detail = serde_json::json!({ "botId": bot_id.trim(), "botHandle": bot_handle, "url": url });
+        let _ = main.eval(format!("window.dispatchEvent(new CustomEvent('ronic-mini-computer-open', {{ detail: {detail} }}))"));
+    }
 }
 
 /// Opens `target` as a Chrome tab in the bot's mini computer: ensures the
@@ -896,7 +1794,6 @@ pub fn open_chrome_tab(
 ) -> Result<ShellTab> {
     // Bot navigation stays in the chat's Computer panel; only the user's
     // expand action creates a separate native window.
-    let expanded = mini_is_expanded(app, bot_id);
     ensure_chrome(app, home, bot_id, Some(target.clone()))?;
     let target_str = target.to_string();
     let tab = update_shell_state(bot_id, |state| {
@@ -921,15 +1818,7 @@ pub fn open_chrome_tab(
         state.app = "chrome".into();
         state.chrome_visible = true;
     });
-    if expanded {
-        if let Some(window) = app.get_window(&mini_label(bot_id).unwrap_or_default()) {
-            let _ = window.show();
-            let _ = window.unminimize();
-        }
-    } else if let Some(main) = app.get_webview_window("main") {
-        let detail = serde_json::json!({ "botId": bot_id, "botHandle": bot_handle, "url": target.to_string() });
-        let _ = main.eval(format!("window.dispatchEvent(new CustomEvent('ronic-mini-computer-open', {{ detail: {detail} }}))"));
-    }
+    notify_dock_computer(app, bot_id, bot_handle, &target_str);
     apply_chrome_visibility(app, bot_id);
     sync_window_title(app, bot_id);
     sync_instance_summary(app, bot_id);
@@ -965,33 +1854,35 @@ pub fn sync_window_title(app: &AppHandle, bot_id: &str) {
     let _ = window.set_title(&title);
 }
 
+/// Drops registry entries whose window is gone (killed without an event, or a
+/// stale entry from a crash), so the studio grid never shows dead cards.
+/// Entries for a mid-spawn window are kept — see `spawning_windows`.
+fn prune_dead_windows(map: &mut HashMap<String, BotMiniWindowInstance>, exists: impl Fn(&str) -> bool) {
+    map.retain(|bot, entry| exists(&entry.window_label) || spawning_windows().contains(bot));
+}
+
 #[tauri::command]
 pub fn list_bot_mini_computer_windows(app: AppHandle) -> Vec<BotMiniWindowInstance> {
     let mut map = mini_windows();
-    let ids: Vec<String> = map.keys().cloned().collect();
-    for id in ids {
-        let label = map.get(&id).map(|w| w.window_label.clone()).unwrap_or_default();
-        let alive = app.get_window(&label).is_some();
-        if !alive {
-            if let Some(win) = map.get_mut(&id) {
-                win.status = "closed".into();
-            }
-        }
-    }
+    prune_dead_windows(&mut map, |label| app.get_window(label).is_some());
     map.values().cloned().collect()
 }
 
 #[tauri::command]
-pub fn close_bot_mini_computer_window(app: AppHandle, bot_id: String) -> Result<String> {
+pub async fn close_bot_mini_computer_window(app: AppHandle, bot_id: String) -> Result<String> {
     let label = mini_label(&bot_id)?;
-    if let Some(win) = app.get_window(&label) {
-        let _ = reparent_chrome(&app, &bot_id, false);
-        let _ = win.close();
-    }
-    mini_windows().remove(bot_id.trim());
-    mark_mini_expanded(&bot_id, false);
-    let _ = app.emit("ronic://mini-computer", serde_json::json!({ "action": "closed", "botId": bot_id }));
-    Ok(format!("Closed {label}."))
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(win) = app.get_window(&label) {
+            park_browser_in_dock(&app, &bot_id);
+            let _ = win.close();
+        }
+        mini_windows().remove(bot_id.trim());
+        mark_mini_expanded(&bot_id, false);
+        broadcast_shell(&app, &bot_id, "closed");
+        Ok(format!("Closed {label}."))
+    })
+    .await
+    .map_err(|e| err(format!("the window did not close: {e}")))?
 }
 
 /// Human takeover: focus the real window so the user can drive it with their
@@ -1012,7 +1903,7 @@ pub fn set_bot_mini_window_takeover(app: AppHandle, bot_id: String, take_over: b
     instance.status = if take_over { "human_controlling".into() } else { "running_isolated".into() };
     let snapshot = instance.clone();
     drop(map);
-    let _ = app.emit("ronic://mini-computer", serde_json::json!({ "action": if take_over { "takeover" } else { "resumed" }, "instance": snapshot }));
+    let _ = app.emit("ronic://mini-computer", serde_json::json!({ "action": if take_over { "takeover" } else { "resumed" }, "botId": bot_id.trim(), "instance": snapshot }));
     Ok(snapshot)
 }
 
@@ -1086,7 +1977,7 @@ impl DriveSurface {
 }
 
 fn get_drive_surface(app: &AppHandle, label: &str) -> Result<DriveSurface> {
-    if label.ends_with("_chrome") || label.starts_with("webapp_") {
+    if label.starts_with(BROWSER_LABEL_PREFIX) || label.starts_with("webapp_") {
         let webview = app.get_webview(label).ok_or_else(|| err("that bot's computer window or workspace webapp is not open"))?;
         Ok(DriveSurface::Chrome(webview))
     } else {
@@ -1105,7 +1996,11 @@ fn drive_labeled_window(
     extra: Option<&str>,
 ) -> Result<MiniWindowHit> {
     // Only our own computer-use windows and workspace webapps may be driven — never the main shell.
-    if !label.starts_with("ronic_mini_comp_") && !label.starts_with("ronic_squad_comp_") && !label.starts_with("webapp_") {
+    if !label.starts_with("ronic_mini_comp_")
+        && !label.starts_with("ronic_squad_comp_")
+        && !label.starts_with(BROWSER_LABEL_PREFIX)
+        && !label.starts_with("webapp_")
+    {
         return Err(err("that window is not a bot computer window or workspace webapp"));
     }
     let win = get_drive_surface(app, label)?;
@@ -1114,6 +2009,12 @@ fn drive_labeled_window(
     // reads poll until the page answers. A wedged read gets one reload.
     match kind {
         "read" => {
+            let (text_from, control_from) = read_offsets(extra);
+            if text_from > 0 || control_from > 0 {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                return collect_once_at(&win, label, started, None, deadline, text_from, control_from)
+                    .ok_or_else(|| err("the page did not answer"));
+            }
             let attempts = 2;
             let mut last = err("the page did not answer");
             for attempt in 0..attempts {
@@ -1234,8 +2135,12 @@ fn hit_from_json(raw: &str, label: &str, started: std::time::Instant) -> Result<
 /// The completed handler drops the HRESULT (wry limitation), so any script
 /// error arrives as an empty string — the caller retries rather than stalling.
 fn eval_window_json(win: &DriveSurface, script: &str, timeout: std::time::Duration) -> Result<String> {
+    static NEXT_CONTROL_BLOCK: AtomicU64 = AtomicU64::new(0);
+    // shortcut: a script scans up to 401 controls, increase the block if that cap grows.
+    let base = NEXT_CONTROL_BLOCK.fetch_add(512, Ordering::Relaxed);
+    let script = format!("(function(__ronicIdBase) {{ return {script}; }})({base})");
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    win.eval_with_callback(script.to_string(), move |result| {
+    win.eval_with_callback(script, move |result| {
         let _ = tx.send(result);
     })?;
     let raw = rx.recv_timeout(timeout).map_err(|_| err("the page did not answer"))?;
@@ -1274,39 +2179,50 @@ const MINI_COLLECT_FN: &str = r#"function __ronicIsEditor(el){
   return false;
 }
 function __ronicLabel(el){
-  var label = el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("aria-placeholder") || el.getAttribute("data-placeholder") || el.innerText || el.getAttribute("title") || el.getAttribute("name") || el.value || "";
+  var editor = __ronicIsEditor(el);
+  var label = el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("aria-placeholder") || el.getAttribute("data-placeholder") || (!editor && el.innerText) || el.getAttribute("title") || el.getAttribute("name") || (!editor && el.value) || "";
   label = String(label).replace(/\s+/g, " ").trim().slice(0, 80);
-  if (!label && __ronicIsEditor(el)) label = "prompt";
+  if (!label && editor) label = "prompt";
   return label;
 }
-function __ronicPushControl(out, el){
+function __ronicPushControl(out, el, ids){
   if (!el || out.length > 400) return;
   var tag = String(el.tagName || "").toLowerCase();
   var type = String(el.getAttribute("type") || "").toLowerCase();
   if (tag === "input" && (type === "hidden" || type === "file")) return;
-  if (el.disabled) return;
+  if (el.disabled || el.getAttribute("aria-disabled") === "true") return;
   if (!el.getClientRects().length) return;
   var r = el.getBoundingClientRect();
   if (r.width < 2 || r.height < 2) return;
   if (__ronicIsEditor(el)) tag = "input";
-  out.push({ i: out.length + 1, el: el, tag: tag, label: __ronicLabel(el), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
+  var label = __ronicLabel(el), href = el.href || "", previous = ids.get(el);
+  if (!previous || previous.label !== label || previous.tag !== tag || previous.href !== href) {
+    previous = { id: ++__ronicIdBase, label: label, tag: tag, href: href };
+    ids.set(el, previous);
+  }
+  out.push({ i: previous.id, el: el, tag: tag, label: label, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
 }
-function __ronicWalk(root, out, depth){
+function __ronicWalk(root, out, depth, ids){
   if (!root || depth > 6 || out.length > 400) return;
   var list;
   try { list = root.querySelectorAll("a,button,input,select,textarea,[role=button],[role=textbox],[role=searchbox],[role=combobox],[role=tab],[contenteditable=true],[data-slate-editor=true]"); }
   catch (e) { return; }
-  for (var i = 0; i < list.length; i++) __ronicPushControl(out, list[i]);
+  for (var i = 0; i < list.length; i++) __ronicPushControl(out, list[i], ids);
   var hosts;
   try { hosts = root.querySelectorAll("*"); } catch (e2) { return; }
   var cap = hosts.length < 1500 ? hosts.length : 1500;
   for (var j = 0; j < cap; j++) {
-    if (hosts[j].shadowRoot) __ronicWalk(hosts[j].shadowRoot, out, depth + 1);
+    if (hosts[j].shadowRoot) __ronicWalk(hosts[j].shadowRoot, out, depth + 1, ids);
   }
 }
 function __ronicControls(){
+  var url = String(location.href || "");
+  var registry = document.__ronicControlRegistry;
+  if (!registry || registry.url !== url) {
+    registry = document.__ronicControlRegistry = { url: url, token: ++__ronicIdBase, ids: new WeakMap() };
+  }
   var out = [];
-  __ronicWalk(document, out, 0);
+  __ronicWalk(document, out, 0, registry.ids);
   return out;
 }
 function __ronicIsFlow(){
@@ -1347,12 +2263,9 @@ function __ronicBlocker(list){
 function __ronicFailCode(code){
   return { ok: false, error: String(code), url: String(location.href || ""), title: String(document.title || "") };
 }
-function __ronicTypeTarget(list, index){
-  var direct = list[index];
-  if (direct && __ronicIsEditor(direct.el)) return { el: direct.el, via: "control" };
-  var best = __ronicBestComposer(list);
-  if (best && best.score >= 80) return { el: best.el, via: "composer" };
-  return null;
+function __ronicTypeTarget(list, id){
+  var direct = list.find(function (control) { return control.i === id; });
+  return direct && __ronicIsEditor(direct.el) ? direct.el : null;
 }
 function __ronicHolds(got, wanted){
   var have = String(got || "").replace(/\s+/g, " ").trim();
@@ -1369,12 +2282,16 @@ function __ronicWrite(el, value){
   var tag = String(el.tagName || "").toLowerCase();
   var editable = el.isContentEditable || el.getAttribute("contenteditable") === "true" || el.getAttribute("data-slate-editor") === "true";
   if ((tag === "textarea" || tag === "input") && !editable) {
+    try {
+      var tracker = el._valueTracker;
+      if (tracker) tracker.setValue("");
+    } catch (_) {}
     var proto = tag === "textarea" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
     var desc = Object.getOwnPropertyDescriptor(proto, "value");
     if (desc && desc.set) desc.set.call(el, value); else el.value = value;
-    try { el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value })); }
-    catch (e) { el.dispatchEvent(new Event("input", { bubbles: true })); }
-    el.dispatchEvent(new Event("change", { bubbles: true }));
+    try { el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: value })); }
+    catch (e) { el.dispatchEvent(new Event("input", { bubbles: true, composed: true })); }
+    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
     return String(el.value || "");
   }
   var sel = window.getSelection();
@@ -1387,7 +2304,7 @@ function __ronicWrite(el, value){
   try { document.execCommand("insertText", false, value); } catch (e2) {}
   var live = String(el.innerText || el.textContent || "");
   if (!__ronicHolds(live, value)) {
-    try { el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: value })); } catch (e3) {}
+    try { el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, inputType: "insertText", data: value })); } catch (e3) {}
     try { document.execCommand("insertText", false, value); } catch (e4) {}
     live = String(el.innerText || el.textContent || "");
   }
@@ -1559,30 +2476,38 @@ function __ronicPress(el) {
   __ronicFire(el, place.x, place.y);
   return { note: "", goto: "" };
 }
-function __ronicCollect(){
+function __ronicCollect(textFrom, controlFrom, knownControls){
   try {
     __ronicArmAdWatch();
     var ad = __ronicAdState();
     var nodes = [];
-    var controls = __ronicControls();
+    var controls = knownControls || __ronicControls();
     var editors = [];
     var rest = [];
     for (var i = 0; i < controls.length; i++) {
       if (__ronicIsEditor(controls[i].el)) editors.push(controls[i]); else rest.push(controls[i]);
     }
     var picked = editors.concat(rest);
-    for (var n = 0; n < picked.length && nodes.length < 40; n++) {
+    textFrom = textFrom | 0;
+    controlFrom = controlFrom | 0;
+    if (textFrom < 0) textFrom = 0;
+    if (controlFrom < 0) controlFrom = 0;
+    var totalControls = picked.length;
+    if (controlFrom > totalControls) controlFrom = totalControls;
+    for (var n = controlFrom; n < picked.length && nodes.length < 40; n++) {
       nodes.push({ id: picked[n].i, tag: picked[n].tag, label: picked[n].label, x: picked[n].x, y: picked[n].y });
     }
     var text = document.body && document.body.innerText ? String(document.body.innerText) : "";
     text = text.replace(/\s+/g, " ").trim();
-    if (text.length > 1200) text = text.slice(0, 1200);
+    var totalText = text.length;
+    if (textFrom > totalText) textFrom = totalText;
+    var slice = text.slice(textFrom, textFrom + 1200);
     var media = null;
     var video = document.querySelector("video");
     if (video || ad) {
       media = { playing: !ad && !!video && video.paused === false && video.currentTime > 0, paused: !!video && video.paused === true && !ad, currentTime: video ? Math.round((video.currentTime || 0) * 10) / 10 : 0, duration: video ? Math.round((video.duration || 0) * 10) / 10 : 0, muted: !!(video && video.muted === true), ad: ad };
     }
-    return { url: String(location.href || ""), title: String(document.title || ""), text: text, nodes: nodes, ready: String(document.readyState || ""), media: media, blocker: __ronicBlocker(controls) };
+    return { url: String(location.href || ""), title: String(document.title || ""), documentToken: document.__ronicControlRegistry.token, text: slice, textFrom: textFrom, textNext: textFrom + slice.length, textLen: totalText, controlFrom: controlFrom, controlNext: controlFrom + nodes.length, controlCount: totalControls, nodes: nodes, ready: String(document.readyState || ""), media: media, blocker: __ronicBlocker(controls) };
   } catch (error) {
     return { url: "", title: "", text: "", nodes: [], ready: "error", media: null, error: String(error) };
   }
@@ -1592,22 +2517,67 @@ function __ronicCollect(){
 /// returned promises (it hands back `{}`), so every drive script must return
 /// a plain object; waiting happens in Rust (poll_read_hit).
 fn mini_collect_js() -> String {
-    format!("(function(){{\n{MINI_COLLECT_FN}\nreturn __ronicCollect();\n}})()")
+    mini_collect_at(0, 0)
 }
 
-/// `id` is the 1-based control id from a `read`; the query index is 0-based.
+fn mini_collect_at(text_from: i64, control_from: i64) -> String {
+    let text_from = text_from.max(0);
+    let control_from = control_from.max(0);
+    format!(
+        r#"(function(){{
+  {MINI_COLLECT_FN}
+  return __ronicCollect({text_from}, {control_from});
+}})()"#
+    )
+}
+
+/// `extra` is `offset:N,controls:M` from read_page. Anything else is a fresh read.
+fn read_offsets(extra: Option<&str>) -> (i64, i64) {
+    let Some(extra) = extra else {
+        return (0, 0);
+    };
+    let mut text_from = 0i64;
+    let mut control_from = 0i64;
+    for part in extra.split(',') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("offset:") {
+            text_from = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = part.strip_prefix("controls:") {
+            control_from = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    (text_from.clamp(0, 500_000), control_from.clamp(0, 5_000))
+}
+
+/// Tells the agent the next read_page offset when this slice is not the whole page.
+pub fn read_more_note(text_next: i64, text_len: i64, control_next: i64, control_count: i64) -> Option<String> {
+    let more_text = text_len > text_next && text_next >= 0;
+    let more_controls = control_count > control_next && control_next >= 0;
+    if !more_text && !more_controls {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if more_text {
+        parts.push(format!("text continues at offset {text_next} of {text_len}"));
+    }
+    if more_controls {
+        parts.push(format!("controls continue at controlOffset {control_next} of {control_count}"));
+    }
+    Some(format!("more: {}. Call read_page with that offset.", parts.join("; ")))
+}
+
+/// `id` identifies a visible element from the current page.
 /// Clicks run synchronously and return plain objects; the control is scrolled
 /// into view first so an off-screen id still lands, and the fresh page state
 /// is gathered by poll_read_hit right after.
 fn mini_click_js(id: i64) -> String {
-    let index = id.saturating_sub(1).max(0);
     format!(
         r#"(function(){{
   {MINI_COLLECT_FN}
   try {{
     var list = __ronicControls();
-    var c = list[{index}];
-    if (!c) return {{ ok: false, error: "no control at that index — read the page again for fresh ids" }};
+    var c = list.find(function (control) {{ return control.i === {id}; }});
+    if (!c) return {{ ok: false, error: "stale control id — read the page again for fresh ids" }};
     var pressed = __ronicPress(c.el);
     return {{ ok: true, note: (pressed && pressed.note) || "", goto: (pressed && pressed.goto) || "" }};
   }} catch (error) {{
@@ -1618,26 +2588,23 @@ fn mini_click_js(id: i64) -> String {
 }
 
 fn mini_type_js(id: i64, text: &str) -> String {
-    let index = id.saturating_sub(1).max(0);
     let encoded = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
     format!(
         r#"(function(){{
   {MINI_COLLECT_FN}
   try {{
     var list = __ronicControls();
-    var chosen = __ronicTypeTarget(list, {index});
+    var chosen = __ronicTypeTarget(list, {id});
     if (!chosen) {{
       var blocker = __ronicBlocker(list);
       if (blocker === "sign-in" || blocker === "no-composer") return __ronicFailCode(blocker);
-      if (!list[{index}]) return __ronicFailCode("no control at that index — read the page again for fresh ids");
+      if (!list.some(function (control) {{ return control.i === {id}; }})) return __ronicFailCode("stale control id — read the page again for fresh ids");
       return __ronicFailCode("not a text field");
     }}
     var value = {encoded};
-    var wrote = __ronicWrite(chosen.el, value);
+    var wrote = __ronicWrite(chosen, value);
     if (!__ronicHolds(wrote, value)) return __ronicFailCode("prompt-rejected");
-    var note = chosen.via === "composer"
-      ? "Wrote the prompt into the page composer. The numbered control was not a text field."
-      : "Wrote the prompt into the text field.";
+    var note = "Wrote the prompt into the text field.";
     if (__ronicIsFlow()) note += " Click Create to start generation.";
     return {{ ok: true, note: note }};
   }} catch (error) {{
@@ -1714,8 +2681,8 @@ fn mini_find_js(query: &str) -> String {
       var scrollable = __ronicPageMoves();
       return {{ ok: false, error: "no visible control matching \"" + q + "\"" + (scrollable ? " — the page scrolls; try scroll_page then find_control again, or click_control with match" : " — try a shorter word") }};
     }}
-    var page = __ronicCollect();
-    return {{ ok: true, url: page.url, title: page.title, text: page.text, nodes: hits, media: page.media }};
+    var page = __ronicCollect(0, 0, controls);
+    return {{ ok: true, url: page.url, title: page.title, documentToken: page.documentToken, text: page.text, nodes: hits, media: page.media }};
   }} catch (error) {{
     return {{ ok: false, error: String(error) }};
   }}
@@ -1732,11 +2699,40 @@ fn same_host_path(live: &str, expected: &str) -> bool {
         && live.path().trim_end_matches('/') == expected.path().trim_end_matches('/')
 }
 
+/// True when both addresses are http(s) documents on the same host and path.
+/// shortcut: the query is ignored, so two YouTube `/watch` videos count as one
+/// page. Upgrade when the dock browser should play a different video beside a paused computer.
+pub(crate) fn pages_share_document(live: &str, expected: &str) -> bool {
+    live.starts_with("http") && expected.starts_with("http") && same_host_path(live, expected)
+}
+
+/// The mini computer's visible Chrome tab is already this page. The other
+/// browser must not open a second copy.
+pub(crate) fn chrome_has_page(bot_id: &str, url: &str) -> bool {
+    let shell = shell_state(bot_id);
+    shell
+        .tabs
+        .iter()
+        .any(|tab| tab.id == shell.active_tab && pages_share_document(&tab.url, url))
+}
+
 /// One collect eval turned into a hit, or None while the page is not usable
 /// yet (loading, blank, or still on the previous document).
 fn collect_once(win: &DriveSurface, label: &str, started: std::time::Instant, expected: Option<&str>, deadline: std::time::Instant) -> Option<MiniWindowHit> {
+    collect_once_at(win, label, started, expected, deadline, 0, 0)
+}
+
+fn collect_once_at(
+    win: &DriveSurface,
+    label: &str,
+    started: std::time::Instant,
+    expected: Option<&str>,
+    deadline: std::time::Instant,
+    text_from: i64,
+    control_from: i64,
+) -> Option<MiniWindowHit> {
     let remaining = deadline.saturating_duration_since(std::time::Instant::now()).min(std::time::Duration::from_secs(3));
-    let raw = eval_window_json(win, &mini_collect_js(), remaining).ok()?;
+    let raw = eval_window_json(win, &mini_collect_at(text_from, control_from), remaining).ok()?;
     let mut value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     if value.get("ok").and_then(|v| v.as_bool()) == Some(false) {
         return None;
@@ -1758,19 +2754,18 @@ fn collect_once(win: &DriveSurface, label: &str, started: std::time::Instant, ex
 /// Polls sync collect evals (each a fast round trip) until the page is usable
 /// and — when an expected url is given — that page has committed.
 fn mini_submit_js(id: i64) -> String {
-    let index = id.saturating_sub(1).max(0);
     format!(r#"(function(){{
   {MINI_COLLECT_FN}
   try {{
     var list = __ronicControls();
-    var chosen = __ronicTypeTarget(list, {index});
-    if (!chosen || !chosen.el) return {{ ok: false, error: "that control is not an available editor — read the page again" }};
-    chosen.el.focus();
-    var root = chosen.el.getRootNode ? chosen.el.getRootNode() : document;
+    var chosen = __ronicTypeTarget(list, {id});
+    if (!chosen) return {{ ok: false, error: "that control is not an available editor — read the page again" }};
+    chosen.focus();
+    var root = chosen.getRootNode ? chosen.getRootNode() : document;
     var active = root.activeElement || document.activeElement;
-    if (active && active !== chosen.el && __ronicIsEditor(active)) chosen.el = active;
-    chosen.el.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", code: "Enter", bubbles: true, cancelable: true }}));
-    if (chosen.el.form) chosen.el.form.requestSubmit();
+    if (active && active !== chosen && chosen.contains(active) && __ronicIsEditor(active)) chosen = active;
+    var useDefault = chosen.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", code: "Enter", bubbles: true, cancelable: true }}));
+    if (useDefault && chosen.form) chosen.form.requestSubmit();
     return {{ ok: true, note: "Submitted from the same editor that received the prompt." }};
   }} catch (error) {{ return {{ ok: false, error: String(error) }}; }}
 }})()"#)
@@ -1852,8 +2847,8 @@ pub fn agent_ensure_mini_window(
 
 /// Last control snapshot per bot — the raw material for Tier-2 stale-control
 /// healing. `note_agent_drive` refreshes it on every successful drive action.
-fn last_controls() -> &'static Mutex<HashMap<String, Vec<MiniWindowNode>>> {
-    static LAST: OnceLock<Mutex<HashMap<String, Vec<MiniWindowNode>>>> = OnceLock::new();
+fn last_controls() -> &'static Mutex<HashMap<String, (i64, Vec<MiniWindowNode>)>> {
+    static LAST: OnceLock<Mutex<HashMap<String, (i64, Vec<MiniWindowNode>)>>> = OnceLock::new();
     LAST.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1865,68 +2860,44 @@ fn describe_node(node: Option<&MiniWindowNode>) -> String {
     }
 }
 
-/// Re-find an old control in a fresh snapshot by tag + normalized label, with
-/// a small proximity bonus. Requires a unique best match — an ambiguous page
-/// must not be guessed at; the agent gets a clear error instead of a wrong click.
+/// A replacement needs the same tag and label, uniquely, in the same document.
 fn rematch_control(fresh: &[MiniWindowNode], old: &MiniWindowNode) -> Option<i64> {
-    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let old_label = norm(&old.label);
-    let mut best: Option<(i64, i64)> = None;
-    let mut runner_up = 0i64;
-    for node in fresh {
-        let label = norm(&node.label);
-        let mut score = 0i64;
-        if node.tag == old.tag {
-            score += 2;
-        }
-        if !old_label.is_empty() {
-            if label == old_label {
-                score += 4;
-            } else if label.contains(&old_label) || old_label.contains(&label) {
-                score += 2;
-            }
-        }
-        if (node.y - old.y).abs() <= 140 {
-            score += 1;
-        }
-        if score <= 2 {
-            continue;
-        }
-        match best {
-            Some((top, _)) if score > top => {
-                runner_up = top;
-                best = Some((score, node.id));
-            }
-            Some((top, _)) if score == top => runner_up = score,
-            None => best = Some((score, node.id)),
-            _ => {}
-        }
+    let label = fold_name(&old.label);
+    if label.is_empty() {
+        return None;
     }
-    match best {
-        Some((score, id)) if score > runner_up => Some(id),
-        _ => None,
-    }
+    let mut matches = fresh.iter().filter(|node| node.tag == old.tag && fold_name(&node.label) == label);
+    let matched = matches.next()?;
+    matches.next().is_none().then_some(matched.id)
 }
 
 /// Tier-2 selector auto-heal: a control id from a previous read goes stale
-/// when the page navigates or re-renders under the agent. Re-snapshot the
+/// when the page re-renders under the agent. Re-snapshot the
 /// page, re-resolve the same control from the last snapshot, and act on the
 /// fresh id. Returns the hit plus the id actually acted on.
 fn heal_stale_control(app: &AppHandle, label: &str, bot_id: &str, kind: &str, id: i64, text: Option<&str>) -> Result<(MiniWindowHit, i64)> {
     let stale = last_controls()
         .lock()
         .ok()
-        .and_then(|map| map.get(bot_id.trim()).cloned())
-        .and_then(|nodes| nodes.into_iter().find(|node| node.id == id));
-    let Some(old) = stale else {
-        return Err(err("no control at that index — read the page again for fresh ids"));
+        .and_then(|map| {
+            let (token, nodes) = map.get(bot_id.trim())?;
+            let old = nodes.iter().find(|node| node.id == id)?;
+            (rematch_control(nodes, old) == Some(id)).then(|| (*token, old.clone()))
+        });
+    let Some((document_token, old)) = stale else {
+        return Err(err("stale control id — read the page again for fresh ids"));
     };
     for attempt in 0..3 {
         let fresh = drive_labeled_window(app, label, "read", None, None, None, None)?;
-        match rematch_control(&fresh.nodes, &old) {
+        if fresh.document_token != document_token {
+            return Err(err("the page changed — read it again for fresh control ids"));
+        }
+        // A partial snapshot can't rule out a duplicate label farther down the page.
+        match (fresh.control_next == fresh.control_count).then(|| rematch_control(&fresh.nodes, &old)).flatten() {
             Some(new_id) => {
+                agent_gate(bot_id)?;
                 let hit = drive_labeled_window(app, label, kind, Some(new_id), text, None, None)?;
-                let to_desc = describe_node(hit.nodes.iter().find(|node| node.id == new_id));
+                let to_desc = describe_node(fresh.nodes.iter().find(|node| node.id == new_id));
                 let from_desc = describe_node(Some(&old));
                 crate::remediation_core::record_selector_heal(bot_id, &format!("[{id}] {from_desc}"), &format!("[{new_id}] {to_desc}"));
                 let mut hit = hit;
@@ -1949,9 +2920,11 @@ fn heal_stale_control(app: &AppHandle, label: &str, bot_id: &str, kind: &str, id
 }
 
 fn note_agent_drive(app: &AppHandle, bot_id: &str, hit: &MiniWindowHit, cursor_at: Option<[i32; 2]>) {
-    if !hit.nodes.is_empty() {
-        if let Ok(mut map) = last_controls().lock() {
-            map.insert(bot_id.trim().to_string(), hit.nodes.iter().take(120).cloned().collect());
+    if let Ok(mut map) = last_controls().lock() {
+        if hit.document_token != 0 && hit.control_from == 0 && hit.control_count == hit.nodes.len() as i64 {
+            map.insert(bot_id.trim().to_string(), (hit.document_token, hit.nodes.clone()));
+        } else if map.get(bot_id.trim()).is_some_and(|(token, _)| *token != hit.document_token) {
+            map.remove(bot_id.trim());
         }
     }
     {
@@ -2135,10 +3108,11 @@ pub fn agent_drive_workspace_webapp(
     Ok(hit)
 }
 
-pub fn agent_drive_read(app: &AppHandle, bot_id: &str) -> Result<MiniWindowHit> {
+pub fn agent_drive_read(app: &AppHandle, bot_id: &str, text_from: i64, control_from: i64) -> Result<MiniWindowHit> {
     agent_gate(bot_id)?;
     let label = agent_chrome_surface(app, bot_id)?;
-    let hit = drive_labeled_window(app, &label, "read", None, None, None, None)?;
+    let extra = format!("offset:{text_from},controls:{control_from}");
+    let hit = drive_labeled_window(app, &label, "read", None, None, None, Some(&extra))?;
     note_agent_drive(app, bot_id, &hit, None);
     Ok(hit)
 }
@@ -2146,11 +3120,10 @@ pub fn agent_drive_read(app: &AppHandle, bot_id: &str) -> Result<MiniWindowHit> 
 pub fn agent_drive_click(app: &AppHandle, bot_id: &str, id: i64) -> Result<MiniWindowHit> {
     agent_gate(bot_id)?;
     let label = agent_chrome_surface(app, bot_id)?;
-    let wanted = id.max(1);
-    let (hit, used) = match drive_labeled_window(app, &label, "click", Some(wanted), None, None, None) {
-        Ok(hit) => (hit, wanted),
+    let (hit, used) = match drive_labeled_window(app, &label, "click", Some(id), None, None, None) {
+        Ok(hit) => (hit, id),
         // Tier 2: the id went stale (page navigated/re-rendered) — re-resolve.
-        Err(error) if error.0.contains("no control at that index") => heal_stale_control(app, &label, bot_id, "click", wanted, None)?,
+        Err(error) if error.0.contains("stale control id") => heal_stale_control(app, &label, bot_id, "click", id, None)?,
         Err(error) => return Err(error),
     };
     let cursor = hit.nodes.iter().find(|node| node.id == used).map(|node| [node.x, node.y]);
@@ -2161,10 +3134,9 @@ pub fn agent_drive_click(app: &AppHandle, bot_id: &str, id: i64) -> Result<MiniW
 pub fn agent_drive_type(app: &AppHandle, bot_id: &str, id: i64, text: &str) -> Result<MiniWindowHit> {
     agent_gate(bot_id)?;
     let label = agent_chrome_surface(app, bot_id)?;
-    let wanted = id.max(1);
-    let (hit, used) = match drive_labeled_window(app, &label, "type", Some(wanted), Some(text), None, None) {
-        Ok(hit) => (hit, wanted),
-        Err(error) if error.0.contains("no control at that index") => heal_stale_control(app, &label, bot_id, "type", wanted, Some(text))?,
+    let (hit, used) = match drive_labeled_window(app, &label, "type", Some(id), Some(text), None, None) {
+        Ok(hit) => (hit, id),
+        Err(error) if error.0.contains("stale control id") => heal_stale_control(app, &label, bot_id, "type", id, Some(text))?,
         Err(error) => return Err(error),
     };
     let cursor = hit.nodes.iter().find(|node| node.id == used).map(|node| [node.x, node.y]);
@@ -2288,20 +3260,50 @@ pub fn agent_drive_wait(app: &AppHandle, bot_id: &str, query: Option<&str>, medi
     }
 }
 
-/// One-shot snapshot for the agent: which app is open, which Chrome tabs
-/// exist, where the active page is.
-pub fn shell_summary(app: &AppHandle, bot_id: &str) -> serde_json::Value {
-    let shell = shell_state(bot_id);
-    let window_open = mini_windows()
-        .get(bot_id.trim())
-        .is_some_and(|entry| app.get_window(&entry.window_label).is_some());
+fn shell_summary_value(
+    shell: &ShellState,
+    expanded_open: bool,
+    main_open: bool,
+    chrome_ready: bool,
+    chrome_showing: bool,
+) -> serde_json::Value {
+    let window_open = expanded_open || main_open;
+    let surface = if expanded_open {
+        "expanded_window"
+    } else if main_open {
+        "chat_dock"
+    } else {
+        "closed"
+    };
     serde_json::json!({
         "windowOpen": window_open,
+        "expanded": expanded_open,
+        "dockVisible": shell.embedded_host_visible,
+        "chromeShowing": chrome_showing,
+        "chromeReady": chrome_ready,
+        "surface": surface,
         "app": shell.app,
         "tabs": shell.tabs,
         "activeTab": shell.active_tab,
         "chromeVisible": shell.chrome_visible,
+        "downloads": shell.downloads,
     })
+}
+
+/// One-shot snapshot for the agent: which app is open, which Chrome tabs
+/// exist, where the active page is.
+pub fn shell_summary(app: &AppHandle, bot_id: &str) -> serde_json::Value {
+    let shell = shell_state(bot_id);
+    let expanded_open = mini_windows()
+        .get(bot_id.trim())
+        .is_some_and(|entry| app.get_window(&entry.window_label).is_some());
+    let main_open = app.get_window("main").is_some();
+    let chrome_ready = chrome_label(bot_id)
+        .ok()
+        .and_then(|label| app.get_webview(&label))
+        .is_some();
+    let chrome_showing = chrome_is_showing(app, bot_id);
+    shell_summary_value(&shell, expanded_open, main_open, chrome_ready, chrome_showing)
 }
 
 /// The agent's `computer_shell` tool — drive the mini computer DESKTOP itself:
@@ -2348,14 +3350,25 @@ pub fn shell_control(app: &AppHandle, state: &crate::AppState, bot_id: &str, arg
                 let target = app_for_open;
                 match target {
                     "chrome" | "browser" => {
-                        ensure_open(app)?;
-                        if shell_state(bot_id).tabs.is_empty() {
-                            return Err(err("chrome has no tabs yet — call computer_shell with action \"open_tab\" and a url"));
+                        let url_arg = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if !url_arg.is_empty() {
+                            let parsed = agent_url_allowed(url_arg)?;
+                            let tab = open_chrome_tab(app, &state.home, bot_id.trim(), &bot_handle_of(app, bot_id), parsed, true)?;
+                            return Ok(format!("Opened tab \"{}\" in the mini computer's Chrome.", tab.url));
                         }
+                        ensure_open(app)?;
+                        let active_url = {
+                            let s = shell_state(bot_id);
+                            if s.tabs.is_empty() {
+                                return Err(err("chrome has no tabs yet — call computer_shell with action \"open_tab\" and a url"));
+                            }
+                            s.tabs.iter().find(|t| t.id == s.active_tab).or_else(|| s.tabs.first()).map(|t| t.url.clone()).unwrap_or_default()
+                        };
                         update_shell_state(bot_id, |s| {
                             s.app = "chrome".into();
                             s.chrome_visible = true;
                         });
+                        notify_dock_computer(app, bot_id, &bot_handle_of(app, bot_id), &active_url);
                         apply_chrome_visibility(app, bot_id);
                     }
                     "files" | "explorer" => {
@@ -2394,7 +3407,7 @@ pub fn shell_control(app: &AppHandle, state: &crate::AppState, bot_id: &str, arg
                     return Err(err("open_tab needs a url"));
                 }
                 let target = agent_url_allowed(raw)?;
-                let tab = open_chrome_tab(app, &state.home, bot_id.trim(), "@bot", target, false)?;
+                let tab = open_chrome_tab(app, &state.home, bot_id.trim(), &bot_handle_of(app, bot_id), target, false)?;
                 Ok(format!("Opened tab \"{}\" in the mini computer's Chrome.", tab.url))
             }
             "focus_tab" => {
@@ -2412,6 +3425,7 @@ pub fn shell_control(app: &AppHandle, state: &crate::AppState, bot_id: &str, arg
                     s.chrome_visible = true;
                 });
                 ensure_chrome(app, &state.home, bot_id, Some(url::Url::parse(&target_url).map_err(|e| err(e.to_string()))?))?;
+                notify_dock_computer(app, bot_id, &bot_handle_of(app, bot_id), &target_url);
                 apply_chrome_visibility(app, bot_id);
                 broadcast_shell(app, bot_id, "chrome");
                 Ok(format!("Focused tab {id} → {target_url}"))
@@ -2437,9 +3451,7 @@ pub fn shell_control(app: &AppHandle, state: &crate::AppState, bot_id: &str, arg
                 if let Some(active) = shell.tabs.iter().find(|tab| tab.id == shell.active_tab) {
                     ensure_chrome(app, &state.home, bot_id, Some(url::Url::parse(&active.url).map_err(|e| err(e.to_string()))?))?;
                 } else {
-                    ensure_chrome(app, &state.home, bot_id, None)?;
-                    update_shell_state(bot_id, |s| s.chrome_visible = false);
-                    apply_chrome_visibility(app, bot_id);
+                    stop_chrome_if_idle(app, bot_id);
                 }
                 broadcast_shell(app, bot_id, "shell");
                 Ok(format!("Closed tab {id}. {} tab(s) remain.", shell_state(bot_id).tabs.len()))
@@ -2481,89 +3493,72 @@ const INTERACTIVE_TYPES: [&str; 8] = ["Button", "Edit", "ComboBox", "CheckBox", 
 const MAX_UIA_NODES: usize = 45;
 
 #[tauri::command]
-pub fn inspect_native_os_uia_tree(window_title_filter: String) -> Result<Vec<UIAControlNode>> {
-    inspect_and_cache(&window_title_filter)
+pub async fn inspect_native_os_uia_tree(window_title_filter: String) -> Result<Vec<UIAControlNode>> {
+    tauri::async_runtime::spawn_blocking(move || inspect_and_cache(&window_title_filter))
+        .await.map_err(|error| err(error.to_string()))?
 }
 
 /// Shared walk-and-cache used by the Tauri command and by Code Mode.
 pub fn inspect_and_cache(window_title_filter: &str) -> Result<Vec<UIAControlNode>> {
-    load_desktop_nodes(window_title_filter)
+    load_desktop_nodes(window_title_filter).map(|(_, nodes)| nodes)
 }
 
 pub fn last_desktop_window() -> String {
-    last_uia_filter().clone()
+    som_marks().window.title.clone()
 }
 
-fn load_desktop_nodes(window_title_filter: &str) -> Result<Vec<UIAControlNode>> {
+fn load_desktop_nodes(window_title_filter: &str) -> Result<(DesktopWindow, Vec<UIAControlNode>)> {
     match inspect_uia_nodes(window_title_filter) {
-        Ok(nodes) => {
-            store_marks(&nodes);
-            // An empty request means the foreground window. Clicks re-find that title.
-            *last_uia_filter() = resolve_window_filter(window_title_filter);
-            Ok(nodes)
+        Ok((window, mut nodes)) => {
+            som_marks().replace(window.clone(), &mut nodes)?;
+            Ok((window, nodes))
         }
         Err(error) => {
-            // A failed inspect must not leave the previous window's marks clickable.
-            som_marks().clear();
+            som_marks().replace(DesktopWindow::default(), &mut [])?;
             Err(error)
         }
     }
 }
 
-fn store_marks(nodes: &[UIAControlNode]) {
-    let mut map = som_marks();
-    map.clear();
-    for node in nodes {
-        map.insert(node.mark_id, node.clone());
-    }
-}
-
-#[cfg(windows)]
-fn resolve_window_filter(filter: &str) -> String {
-    let trimmed = filter.trim();
-    if trimmed.is_empty() {
-        foreground_window_title()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-#[cfg(not(windows))]
-fn resolve_window_filter(filter: &str) -> String {
-    filter.trim().to_string()
-}
-
-fn inspect_uia_nodes(window_title_filter: &str) -> Result<Vec<UIAControlNode>> {
+fn inspect_uia_nodes(window_title_filter: &str) -> Result<(DesktopWindow, Vec<UIAControlNode>)> {
     #[cfg(windows)]
     {
-        let filter = resolve_window_filter(window_title_filter);
-        if filter.is_empty() {
-            return Err(err("no window is in front — name the window to inspect"));
+        let (window, nodes) = uia_walk(window_title_filter.trim()).map_err(err)?;
+        if nodes.is_empty() {
+            return Err(err(format!("no buttons or text fields in '{}'", window.title)));
         }
-        return match uia_walk(&filter) {
-            Ok(nodes) if !nodes.is_empty() => Ok(nodes),
-            Ok(_) => Err(err(format!("no buttons or text fields in '{filter}'"))),
-            Err(message) => Err(err(message)),
-        };
+        Ok((window, nodes))
     }
     #[cfg(not(windows))]
     {
         let _ = window_title_filter;
-        Ok(fallback_nodes())
+        Err(err("desktop inspect needs Windows — there is no live accessibility tree here"))
     }
 }
 
 #[cfg(windows)]
-fn uia_walk(window_title_filter: &str) -> std::result::Result<Vec<UIAControlNode>, String> {
+fn uia_walk(window_title_filter: &str) -> std::result::Result<(DesktopWindow, Vec<UIAControlNode>), String> {
     use uiautomation::controls::ControlType;
     use uiautomation::patterns::{UIInvokePattern, UIValuePattern};
     use uiautomation::UIAutomation;
 
     let automation = UIAutomation::new().map_err(|e| e.to_string())?;
-    let root = automation.get_root_element().map_err(|e| e.to_string())?;
     let walker = automation.get_control_view_walker().map_err(|e| e.to_string())?;
-    let window = matching_top_window(&walker, &root, window_title_filter)
-        .ok_or_else(|| format!("no window matching '{window_title_filter}'"))?;
+    let window = if window_title_filter.is_empty() {
+        let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        automation.element_from_handle((foreground.0 as isize).into()).map_err(|_| "no window is in front — name the window to inspect".to_string())?
+    } else {
+        let root = automation.get_root_element().map_err(|e| e.to_string())?;
+        matching_top_window(&walker, &root, window_title_filter)
+            .ok_or_else(|| format!("no window matching '{window_title_filter}'"))?
+    };
+    let handle = window.get_native_window_handle().map_err(|e| e.to_string())?;
+    let hwnd: isize = handle.into();
+    let mut process_id = 0;
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(native_hwnd(hwnd), Some(&mut process_id)) } == 0 {
+        return Err("the inspected window is no longer available".into());
+    }
+    let target = DesktopWindow { title: window.get_name().unwrap_or_default(), hwnd, process_id };
     // Depth-limited BFS from that top-level window. The window itself is not a control.
     let mut frontier = vec![window];
 
@@ -2581,28 +3576,29 @@ fn uia_walk(window_title_filter: &str) -> std::result::Result<Vec<UIAControlNode
                 let type_name = format!("{control_type:?}");
                 if INTERACTIVE_TYPES.contains(&type_name.as_str()) && nodes.len() < MAX_UIA_NODES {
                     let name = child.get_name().unwrap_or_default();
-                    if !name.trim().is_empty() {
+                    if let Some(runtime_id) = child.get_runtime_id().ok().filter(|id| !id.is_empty() && !name.trim().is_empty()) {
                         let rect = child.get_bounding_rectangle().ok();
                         let (x, y, w, h) = rect
                             .map(|r| {
                                 let left = r.get_left() as i32;
                                 let top = r.get_top() as i32;
-                                (left, top, ((r.get_right() as i32) - left).max(16), ((r.get_bottom() as i32) - top).max(16))
+                                (left, top, (r.get_right() as i32).saturating_sub(left).max(0), (r.get_bottom() as i32).saturating_sub(top).max(0))
                             })
-                            .unwrap_or((100, 100, 120, 34));
+                            .unwrap_or_default();
                         let supports_invoke = child.get_pattern::<UIInvokePattern>().is_ok();
                         let supports_value = child.get_pattern::<UIValuePattern>().is_ok();
                         nodes.push(UIAControlNode {
-                            mark_id: (nodes.len() + 1) as u32,
+                            mark_id: 0,
                             control_type: type_name,
                             name: clip80(&name),
                             automation_id: child.get_automation_id().unwrap_or_default(),
                             class_name: child.get_classname().unwrap_or_default(),
                             bounds: [x, y, w, h],
-                            center_xy: [x + w / 2, y + h / 2],
+                            center_xy: [x.saturating_add(w / 2), y.saturating_add(h / 2)],
                             supports_background_invoke: supports_invoke,
                             supports_background_value: supports_value,
                             origin: "uia".into(),
+                            runtime_id,
                         });
                     }
                 }
@@ -2627,11 +3623,12 @@ fn uia_walk(window_title_filter: &str) -> std::result::Result<Vec<UIAControlNode
         frontier = next_frontier;
         depth += 1;
     }
-    Ok(nodes)
+    Ok((target, nodes))
 }
 
-/// Deterministic offline set so the studio, tests, and Code Mode stay usable
-/// when no live accessibility tree is reachable (headless runs, non-Windows).
+/// Deterministic offline set for unit tests. Live inspect and clicks on a
+/// non-Windows host return an error instead of this set, so an agent is not
+/// told a click worked when nothing happened.
 fn fallback_nodes() -> Vec<UIAControlNode> {
     vec![
         UIAControlNode {
@@ -2645,6 +3642,8 @@ fn fallback_nodes() -> Vec<UIAControlNode> {
             supports_background_invoke: true,
             supports_background_value: false,
             origin: "simulated".into(),
+            #[cfg(windows)]
+            runtime_id: Vec::new(),
         },
         UIAControlNode {
             mark_id: 2,
@@ -2657,6 +3656,8 @@ fn fallback_nodes() -> Vec<UIAControlNode> {
             supports_background_invoke: false,
             supports_background_value: true,
             origin: "simulated".into(),
+            #[cfg(windows)]
+            runtime_id: Vec::new(),
         },
         UIAControlNode {
             mark_id: 3,
@@ -2669,6 +3670,8 @@ fn fallback_nodes() -> Vec<UIAControlNode> {
             supports_background_invoke: false,
             supports_background_value: false,
             origin: "simulated".into(),
+            #[cfg(windows)]
+            runtime_id: Vec::new(),
         },
     ]
 }
@@ -2678,8 +3681,9 @@ fn fallback_nodes() -> Vec<UIAControlNode> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn execute_som_or_uia_action(mark_id: u32, action: String, text_payload: Option<String>) -> Result<String> {
-    execute_mark(mark_id, &action, text_payload.as_deref())
+pub async fn execute_som_or_uia_action(mark_id: u32, action: String, text_payload: Option<String>) -> Result<String> {
+    tauri::async_runtime::spawn_blocking(move || execute_mark(mark_id, &action, text_payload.as_deref()))
+        .await.map_err(|error| err(error.to_string()))?
 }
 
 /// Code Mode entry point (sync — runs on a blocking worker thread).
@@ -2696,98 +3700,86 @@ fn execute_mark(mark_id: u32, action: &str, text_payload: Option<&str>) -> Resul
     if EMERGENCY_HALT.load(Ordering::Relaxed) {
         return Err(err("emergency halt is engaged — resume the computer drivers first"));
     }
+    if !matches!(action, "invoke_click" | "set_value") {
+        return Err(err("desktop action must be invoke_click or set_value"));
+    }
     if action == "set_value" && text_payload.unwrap_or("").is_empty() {
         return Err(err("type needs the text to write"));
     }
-    let node = {
-        let map = som_marks();
-        map.get(&mark_id).cloned().ok_or_else(|| err(format!("mark #{mark_id} is not in the active Set-of-Marks registry — inspect a window first")))?
+    let (window, node) = {
+        let marks = som_marks();
+        let node = marks.nodes.iter().find(|node| node.mark_id == mark_id).cloned()
+            .ok_or_else(|| err(format!("mark #{mark_id} is no longer available — inspect the window for fresh marks")))?;
+        (marks.window.clone(), node)
     };
-    let started = std::time::Instant::now();
-    let window_title = last_uia_filter().clone();
 
     #[cfg(windows)]
-    {
-        if node.origin != "uia" {
-            return Err(err(format!("mark #{} is not a live desktop control — inspect the window first", node.mark_id)));
-        }
-        // Priority 1: real background patterns on a freshly re-resolved element.
-        if let Some(message) = try_uia_patterns(&node, action, text_payload, &window_title, &started) {
-            return Ok(message);
-        }
-        // Typing that missed the value pattern must not become a click.
-        if action == "set_value" {
-            return Err(err(format!("mark #{} ({}) did not accept the text", node.mark_id, node.name)));
-        }
-        // Priority 2: posted click into the window's client area — never SendInput,
-        // so the physical cursor stays wherever the human left it.
-        if let Some(message) = try_posted_click(&node, &window_title, &started) {
-            return Ok(message);
-        }
-        Err(err(format!(
-            "mark #{} ({}) could not be driven: no live UIA element and no target window",
-            node.mark_id, node.name
-        )))
-    }
+    return drive_uia_control(&window, &node, action, text_payload.unwrap_or_default());
     #[cfg(not(windows))]
     {
-        let _ = started;
-        let _ = window_title;
-        describe_simulated_action(&node, action, text_payload)
+        let _ = (window, node, action, text_payload);
+        Err(err("desktop clicks need Windows — this host has no live accessibility tree, so nothing was clicked"))
     }
 }
 
 #[cfg(windows)]
-fn try_uia_patterns(
-    node: &UIAControlNode,
-    action: &str,
-    text_payload: Option<&str>,
-    window_title: &str,
-    started: &std::time::Instant,
-) -> Option<String> {
+fn drive_uia_control(window: &DesktopWindow, node: &UIAControlNode, action: &str, text: &str) -> Result<String> {
     use uiautomation::patterns::{UIInvokePattern, UIValuePattern};
     use uiautomation::UIAutomation;
+    use windows::Win32::UI::WindowsAndMessaging::IsChild;
 
-    let filter = if window_title.trim().is_empty() { return None } else { window_title.to_string() };
-    let automation = UIAutomation::new().ok()?;
-    let root = automation.get_root_element().ok()?;
-    let walker = automation.get_control_view_walker().ok()?;
+    let started = std::time::Instant::now();
+    let stale = || err(format!("mark #{} ({}) changed — inspect the window for fresh marks", node.mark_id, node.name));
+    let hwnd = window.live_hwnd().ok_or_else(stale)?;
+    let automation = UIAutomation::new().map_err(|error| err(error.to_string()))?;
+    let root = automation.element_from_handle(window.hwnd.into()).map_err(|_| stale())?;
+    let walker = automation.get_control_view_walker().map_err(|error| err(error.to_string()))?;
 
-    let root_element = matching_top_window(&walker, &root, &filter)?;
-    let mut stack = vec![root_element];
+    let mut stack = vec![root];
     let mut visited = 0usize;
     while let Some(element) = stack.pop() {
         visited += 1;
         if visited > 400 {
             break;
         }
-        let name = element.get_name().unwrap_or_default();
-        let automation_id = element.get_automation_id().unwrap_or_default();
-        let same = names_match(&node.name, &name) && (node.automation_id.is_empty() || automation_id == node.automation_id);
-        if same {
+        if element.get_runtime_id().is_ok_and(|id| id == node.runtime_id) {
+            if !names_match(&node.name, &element.get_name().unwrap_or_default())
+                || element.get_automation_id().unwrap_or_default() != node.automation_id
+                || !element.is_enabled().unwrap_or(false)
+            {
+                return Err(stale());
+            }
+            if halt_engaged() {
+                return Err(err("emergency halt is engaged — resume the computer drivers first"));
+            }
             let ms = started.elapsed().as_millis();
-            return match action {
-                "set_value" => {
-                    let pattern = element.get_pattern::<UIValuePattern>().ok()?;
-                    let text = text_payload.unwrap_or_default();
-                    pattern.set_value(text).ok()?;
-                    if !pattern.get_value().ok().is_some_and(|actual| uia_value_matches(&actual, text)) {
-                        return None;
-                    }
-                    Some(format!(
-                        "✓ [OS UIAutomation ValuePattern] set \"{text}\" on #{} {} ({}) in {ms}ms — physical OS mouse untouched.",
-                        node.mark_id, node.name, node.automation_id
-                    ))
+            if action == "set_value" {
+                let failed = || err(format!("mark #{} ({}) did not confirm the text", node.mark_id, node.name));
+                let pattern = element.get_pattern::<UIValuePattern>().map_err(|_| failed())?;
+                pattern.set_value(text).map_err(|_| failed())?;
+                if !pattern.get_value().is_ok_and(|actual| uia_value_matches(&actual, text)) {
+                    return Err(failed());
                 }
-                _ => {
-                    let pattern = element.get_pattern::<UIInvokePattern>().ok()?;
-                    pattern.invoke().ok()?;
-                    Some(format!(
-                        "✓ [OS UIAutomation InvokePattern] triggered #{} {} ({}) in {ms}ms — physical OS mouse untouched.",
-                        node.mark_id, node.name, node.automation_id
-                    ))
-                }
-            };
+                return Ok(format!("✓ [OS UIAutomation ValuePattern] verified text on #{} {} in {ms}ms.", node.mark_id, node.name));
+            }
+            if let Ok(pattern) = element.get_pattern::<UIInvokePattern>() {
+                pattern.invoke().map_err(|error| err(format!("Couldn't confirm the click on #{} ({}): {error}", node.mark_id, node.name)))?;
+                return Ok(format!("✓ [OS UIAutomation InvokePattern] triggered #{} {} in {ms}ms.", node.mark_id, node.name));
+            }
+            if element.is_offscreen().unwrap_or(true) {
+                return Err(stale());
+            }
+            let rect = element.get_bounding_rectangle().map_err(|_| stale())?;
+            if rect.get_left() >= rect.get_right() || rect.get_top() >= rect.get_bottom() {
+                return Err(stale());
+            }
+            let center = [
+                ((i64::from(rect.get_left()) + i64::from(rect.get_right())) >> 1) as i32,
+                ((i64::from(rect.get_top()) + i64::from(rect.get_bottom())) >> 1) as i32,
+            ];
+            let target = element.get_native_window_handle().ok().map(|handle| native_hwnd(handle.into()))
+                .filter(|child| unsafe { IsChild(hwnd, *child) }.as_bool()).unwrap_or(hwnd);
+            return try_posted_click(target, node, center, &started).ok_or_else(stale);
         }
         if let Ok(child) = walker.get_first_child(&element) {
             let mut current = child;
@@ -2800,23 +3792,28 @@ fn try_uia_patterns(
             }
         }
     }
-    None
+    Err(stale())
 }
 
 #[cfg(windows)]
-fn try_posted_click(node: &UIAControlNode, window_title: &str, started: &std::time::Instant) -> Option<String> {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
+fn try_posted_click(hwnd: windows::Win32::Foundation::HWND, node: &UIAControlNode, center: [i32; 2], started: &std::time::Instant) -> Option<String> {
+    use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
 
-    let filter = if window_title.trim().is_empty() { return None } else { window_title.to_string() };
-    let hwnd = find_window_by_title(&filter)?;
-    let mut point = windows::Win32::Foundation::POINT { x: node.center_xy[0], y: node.center_xy[1] };
+    let mut point = windows::Win32::Foundation::POINT { x: center[0], y: center[1] };
     unsafe {
         if !ScreenToClient(hwnd, &mut point).as_bool() {
             return None;
         }
-        let lparam = LPARAM((((point.y as i16 as i32) << 16) | (point.x as i16 as i32)) as isize);
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client).ok()?;
+        if !(client.left..client.right).contains(&point.x) || !(client.top..client.bottom).contains(&point.y) || halt_engaged() {
+            return None;
+        }
+        let x = i16::try_from(point.x).ok()? as u16;
+        let y = i16::try_from(point.y).ok()? as u16;
+        let lparam = LPARAM(((u32::from(y) << 16) | u32::from(x)) as isize);
         // MK_LBUTTON is 0x0001; posting straight to the window leaves the
         // physical cursor exactly where the human left it.
         if PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1usize), lparam).is_err() {
@@ -2833,29 +3830,6 @@ fn try_posted_click(node: &UIAControlNode, window_title: &str, started: &std::ti
     ))
 }
 
-#[cfg(not(windows))]
-fn describe_simulated_action(node: &UIAControlNode, action: &str, text_payload: Option<&str>) -> Result<String> {
-    let ms = 3;
-    if action == "set_value" && node.supports_background_value {
-        return Ok(format!(
-            "✓ [simulated UIAutomation ValuePattern] set \"{}\" on #{} {} in {ms}ms (offline host — no live accessibility tree).",
-            text_payload.unwrap_or_default(),
-            node.mark_id,
-            node.automation_id
-        ));
-    }
-    if node.supports_background_invoke {
-        return Ok(format!(
-            "✓ [simulated UIAutomation InvokePattern] triggered #{} {} in {ms}ms (offline host).",
-            node.mark_id, node.name
-        ));
-    }
-    Ok(format!(
-        "✓ [simulated SoM click] mark #{} resolved to pixel ({}, {}) on the offline canvas.",
-        node.mark_id, node.center_xy[0], node.center_xy[1]
-    ))
-}
-
 // ---------------------------------------------------------------------------
 // Pillar 3 — Set-of-Marks annotated snapshot
 // ---------------------------------------------------------------------------
@@ -2864,49 +3838,34 @@ const SOM_WIDTH: u32 = 960;
 const SOM_HEIGHT: u32 = 540;
 
 #[tauri::command]
-pub fn generate_som_annotated_snapshot(window_title: String) -> Result<SoMAnnotatedSnapshot> {
-    let started = std::time::Instant::now();
-    let nodes = load_desktop_nodes(&window_title)?;
+pub async fn generate_som_annotated_snapshot(window_title: String) -> Result<SoMAnnotatedSnapshot> {
+    tauri::async_runtime::spawn_blocking(move || capture_desktop_marks(&window_title))
+        .await.map_err(|error| err(error.to_string()))?
+}
 
-    let mut capture_source = "simulated_canvas".to_string();
-    let mut canvas = image::RgbaImage::from_pixel(SOM_WIDTH, SOM_HEIGHT, image::Rgba([248, 250, 252, 255]));
+fn capture_desktop_marks(window_title: &str) -> Result<SoMAnnotatedSnapshot> {
+    let started = std::time::Instant::now();
+    let (window, nodes) = load_desktop_nodes(window_title)?;
 
     #[cfg(windows)]
     {
-        let filter = resolve_window_filter(&window_title);
-        if !filter.is_empty() {
-            if let Some((captured, hwnd)) = capture_window_buffer(&filter) {
-                capture_source = format!("printwindow:{filter}");
-                // Map UIA screen rects into the captured client space, then
-                // into the downscaled snapshot.
-                let mut rects: Vec<(i32, i32, i32, i32, &UIAControlNode)> = Vec::new();
-                for node in &nodes {
-                    let mut point = windows::Win32::Foundation::POINT { x: node.bounds[0], y: node.bounds[1] };
-                    unsafe {
-                        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point);
-                    }
-                    rects.push((point.x, point.y, node.bounds[2], node.bounds[3], node));
+        if let Some((hwnd, captured)) = window.live_hwnd().and_then(|hwnd| capture_window_buffer(hwnd).map(|image| (hwnd, image))) {
+            let mut canvas = image::imageops::resize(&captured, SOM_WIDTH, SOM_HEIGHT, image::imageops::FilterType::Triangle);
+            for node in &nodes {
+                let [x, y, w, h] = node.bounds;
+                let mut point = windows::Win32::Foundation::POINT { x, y };
+                if !unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) }.as_bool() {
+                    continue;
                 }
-                let (img_w, img_h) = (captured.width(), captured.height());
-                let scale_x = SOM_WIDTH as f32 / img_w.max(1) as f32;
-                let scale_y = SOM_HEIGHT as f32 / img_h.max(1) as f32;
-                let mut canvas = image::imageops::resize(&captured, SOM_WIDTH, SOM_HEIGHT, image::imageops::FilterType::Triangle);
-                for (x, y, w, h, node) in rects {
-                    let sx = (x as f32 * scale_x) as i32;
-                    let sy = (y as f32 * scale_y) as i32;
-                    let sw = ((w as f32 * scale_x) as u32).clamp(20, SOM_WIDTH.saturating_sub(sx.max(0) as u32)).max(20);
-                    let sh = ((h as f32 * scale_y) as u32).clamp(14, SOM_HEIGHT.saturating_sub(sy.max(0) as u32)).max(14);
-                    if sx < SOM_WIDTH as i32 && sy < SOM_HEIGHT as i32 {
-                        draw_mark(&mut canvas, sx.max(2), sy.max(2), sw, sh, node.mark_id, mark_is_background_capable(node));
-                    }
+                if let Some([sx, sy, sw, sh]) = snapshot_rect([point.x, point.y, w, h], captured.dimensions()) {
+                    draw_mark(&mut canvas, sx as i32, sy as i32, sw, sh, node.mark_id, mark_is_background_capable(node));
                 }
-                return Ok(finish_snapshot(canvas, &filter, capture_source, started, nodes));
             }
+            return Ok(finish_snapshot(canvas, &window.title, format!("printwindow:{}", window.title), started, nodes));
         }
     }
 
-    // No live buffer: lay the marks out on the neutral canvas at their own
-    // coordinates so the registry still matches what is drawn.
+    let mut canvas = image::RgbaImage::from_pixel(SOM_WIDTH, SOM_HEIGHT, image::Rgba([248, 250, 252, 255]));
     for node in &nodes {
         let [x, y, w, h] = node.bounds;
         let cx = x.clamp(4, 900);
@@ -2915,7 +3874,22 @@ pub fn generate_som_annotated_snapshot(window_title: String) -> Result<SoMAnnota
         let ch = (h as u32).clamp(20, (SOM_HEIGHT - 10).saturating_sub(cy as u32)).max(20);
         draw_mark(&mut canvas, cx, cy, cw, ch, node.mark_id, mark_is_background_capable(node));
     }
-    Ok(finish_snapshot(canvas, &resolve_window_filter(&window_title), capture_source, started, nodes))
+    Ok(finish_snapshot(canvas, &window.title, "simulated_canvas".into(), started, nodes))
+}
+
+#[cfg(any(windows, test))]
+fn snapshot_rect([x, y, w, h]: [i32; 4], (width, height): (u32, u32)) -> Option<[u32; 4]> {
+    let scale = |start: i32, span: i32, source: u32, dest: u32| {
+        let lo = start.clamp(0, source as i32) as u32;
+        let hi = start.saturating_add(span).clamp(0, source as i32) as u32;
+        (lo < hi).then(|| {
+            let origin = lo * dest / source;
+            (origin, (hi * dest / source).saturating_sub(origin).max(1))
+        })
+    };
+    let (x, w) = scale(x, w, width, SOM_WIDTH)?;
+    let (y, h) = scale(y, h, height, SOM_HEIGHT)?;
+    Some([x, y, w, h])
 }
 
 fn mark_is_background_capable(node: &UIAControlNode) -> bool {
@@ -2956,8 +3930,8 @@ fn draw_mark(canvas: &mut image::RgbaImage, x: i32, y: i32, w: u32, h: u32, mark
     use imageproc::rect::Rect;
 
     let box_color = if background_capable { EMERALD } else { AMBER };
-    let width = w.min(canvas.width().saturating_sub(x.max(0) as u32)).max(20);
-    let height = h.min(canvas.height().saturating_sub(y.max(0) as u32)).max(14);
+    let width = w.min(canvas.width().saturating_sub(x.max(0) as u32));
+    let height = h.min(canvas.height().saturating_sub(y.max(0) as u32));
     if width == 0 || height == 0 {
         return;
     }
@@ -2967,7 +3941,7 @@ fn draw_mark(canvas: &mut image::RgbaImage, x: i32, y: i32, w: u32, h: u32, mark
     let glyph_w = 4i32; // 3px glyph + 1px spacing
     let badge_w = digits.len() as i32 * glyph_w + 4;
     let badge_h = 9;
-    let badge_x = x;
+    let badge_x = x.min((canvas.width() as i32 - badge_w).max(0));
     let badge_y = (y - badge_h).max(0);
     draw_filled_rect_mut(
         canvas,
@@ -3022,15 +3996,24 @@ fn glyph_pixels(ch: char) -> Option<Vec<(i32, i32)>> {
 // Emergency halt — flips a process-wide gate every driver checks.
 // ---------------------------------------------------------------------------
 
+pub fn halt_sentence(engaged: bool) -> &'static str {
+    if engaged {
+        "🛑 EMERGENCY HALT ENGAGED. All bot computer drivers are paused (<10ms)."
+    } else {
+        "▶ Resumed autonomous bot computer drivers."
+    }
+}
+
+/// Sets the gate. A phone `/halt` must not toggle, or the second tap would resume.
+pub fn set_emergency_halt(engaged: bool) {
+    EMERGENCY_HALT.store(engaged, Ordering::SeqCst);
+}
+
 #[tauri::command]
 pub fn trigger_emergency_computer_halt(app: AppHandle) -> Result<String> {
     let previous = EMERGENCY_HALT.fetch_xor(true, Ordering::SeqCst);
     let engaged = !previous;
-    let message = if engaged {
-        "🛑 EMERGENCY HALT ENGAGED. All bot computer drivers are paused (<10ms)."
-    } else {
-        "▶ Resumed autonomous bot computer drivers."
-    };
+    let message = halt_sentence(engaged);
     let _ = app.emit("ronic://computer-halt", serde_json::json!({ "engaged": engaged, "message": message }));
     Ok(message.to_string())
 }
@@ -3049,34 +4032,7 @@ pub fn halt_engaged() -> bool {
 // Windows helpers
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
-fn hwnd_title(hwnd: windows::Win32::Foundation::HWND) -> String {
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
-    unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; len as usize + 1];
-        let _ = GetWindowTextW(hwnd, &mut buf);
-        String::from_utf16_lossy(&buf)
-    }
-}
-
-#[cfg(windows)]
-fn foreground_window_title() -> String {
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            String::new()
-        } else {
-            hwnd_title(hwnd)
-        }
-    }
-}
-
-/// shortcut: the walker has no z-order, so the foreground title wins when it matches. Upgrade when the tree exposes z-order.
+/// shortcut: equal matches keep tree order, upgrade when the walker exposes z-order.
 #[cfg(windows)]
 fn matching_top_window(
     walker: &uiautomation::UITreeWalker,
@@ -3087,73 +4043,37 @@ fn matching_top_window(
     if needle.is_empty() {
         return None;
     }
-    let foreground = fold_name(&foreground_window_title());
+    let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
     let mut cursor = walker.get_first_child(root).ok()?;
-    let mut first_contains: Option<uiautomation::UIElement> = None;
+    let mut best = None;
+    let mut best_score = 0;
     loop {
         let name = fold_name(&cursor.get_name().unwrap_or_default());
         let class = cursor.get_classname().unwrap_or_default().to_lowercase();
-        let contains = name.contains(&needle) || class.contains(&needle);
-        if contains && !foreground.is_empty() && name == foreground {
-            return Some(cursor);
-        }
-        if contains && first_contains.is_none() {
-            first_contains = Some(cursor.clone());
+        if name.contains(&needle) || class.contains(&needle) {
+            let front = cursor.get_native_window_handle().is_ok_and(|handle| Into::<isize>::into(handle) == foreground);
+            let score = 1 + 2 * i32::from(name == needle) + i32::from(front);
+            if score > best_score {
+                best = Some(cursor.clone());
+                best_score = score;
+            }
         }
         match walker.get_next_sibling(&cursor) {
             Ok(next) => cursor = next,
             Err(_) => break,
         }
     }
-    first_contains
+    best
 }
 
 #[cfg(windows)]
-fn find_window_by_title(filter: &str) -> Option<windows::Win32::Foundation::HWND> {
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, IsWindowVisible};
-
-    let needle = fold_name(filter);
-    if needle.is_empty() {
-        return None;
-    }
-    unsafe {
-        let foreground = GetForegroundWindow();
-        if !foreground.0.is_null() && fold_name(&hwnd_title(foreground)).contains(&needle) {
-            return Some(foreground);
-        }
-    }
-    let mut found: Option<isize> = None;
-    let mut collected: Vec<isize> = Vec::new();
-    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
-        let sink = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
-        sink.push(hwnd.0 as isize);
-        true.into()
-    }
-    let sink_ptr = LPARAM(&mut collected as *mut Vec<isize> as isize);
-    unsafe {
-        let _ = EnumWindows(Some(collect), sink_ptr);
-    }
-    for raw in collected {
-        let hwnd = HWND(raw as *mut _);
-        unsafe {
-            if !IsWindowVisible(hwnd).as_bool() {
-                continue;
-            }
-        }
-        if fold_name(&hwnd_title(hwnd)).contains(&needle) {
-            found = Some(raw);
-            break;
-        }
-    }
-    found.map(|raw| HWND(raw as *mut _))
+fn native_hwnd(raw: isize) -> windows::Win32::Foundation::HWND {
+    windows::Win32::Foundation::HWND(raw as *mut _)
 }
 
-/// Captures the target window's client buffer via PrintWindow at native
-/// resolution. Returns the RGBA image plus the HWND so rects can be mapped
-/// from screen space into client space.
+/// Captures the inspected window's client buffer via PrintWindow at native resolution.
 #[cfg(windows)]
-fn capture_window_buffer(title_filter: &str) -> Option<(image::RgbaImage, windows::Win32::Foundation::HWND)> {
+fn capture_window_buffer(hwnd: windows::Win32::Foundation::HWND) -> Option<image::RgbaImage> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetWindowDC, ReleaseDC, SelectObject,
@@ -3162,7 +4082,6 @@ fn capture_window_buffer(title_filter: &str) -> Option<(image::RgbaImage, window
     use windows::Win32::Storage::Xps::PrintWindow;
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-    let hwnd = find_window_by_title(title_filter)?;
     let mut rect = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut rect).ok()?;
@@ -3179,7 +4098,16 @@ fn capture_window_buffer(title_filter: &str) -> Option<(image::RgbaImage, window
             return None;
         }
         let memory_dc = CreateCompatibleDC(Some(window_dc));
+        if memory_dc.is_invalid() {
+            let _ = ReleaseDC(Some(hwnd), window_dc);
+            return None;
+        }
         let bitmap = CreateCompatibleBitmap(window_dc, width as i32, height as i32);
+        if bitmap.is_invalid() {
+            let _ = DeleteDC(memory_dc);
+            let _ = ReleaseDC(Some(hwnd), window_dc);
+            return None;
+        }
         let old = SelectObject(memory_dc, bitmap.into());
 
         let mut info = BITMAPINFO::default();
@@ -3195,6 +4123,7 @@ fn capture_window_buffer(title_filter: &str) -> Option<(image::RgbaImage, window
         // PW_CLIENTONLY | PW_RENDERFULLCONTENT: render the live client content
         // (DWM-composited, works for hardware-accelerated windows) into our bitmap.
         let rendered = PrintWindow(hwnd, memory_dc, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(3));
+        SelectObject(memory_dc, old);
         let copied = GetDIBits(
             window_dc,
             bitmap,
@@ -3205,19 +4134,19 @@ fn capture_window_buffer(title_filter: &str) -> Option<(image::RgbaImage, window
             DIB_RGB_COLORS,
         );
 
-        SelectObject(memory_dc, old);
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(memory_dc);
         let _ = ReleaseDC(Some(hwnd), window_dc);
 
-        if copied <= 0 || !rendered.as_bool() {
+        if copied != height as i32 || !rendered.as_bool() {
             return None;
         }
         // GDI hands back BGRA; flip into RGBA.
         for px in buffer.chunks_exact_mut(4) {
             px.swap(0, 2);
+            px[3] = 255;
         }
-        image::RgbaImage::from_raw(width, height, buffer).map(|img| (img, hwnd))
+        image::RgbaImage::from_raw(width, height, buffer)
     }
 }
 
@@ -3230,11 +4159,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_hidden_page_is_not_a_second_copy_and_silence_blocks_play() {
+        assert!(pages_share_document(
+            "https://www.youtube.com/watch?v=abc",
+            "https://www.youtube.com/watch?v=abc&t=12"
+        ));
+        assert!(!pages_share_document("https://www.youtube.com/watch?v=abc", "https://example.com/watch"));
+        assert!(!pages_share_document("about:blank", "https://www.youtube.com/watch?v=abc"));
+        assert!(!pages_share_document("", "https://www.youtube.com/watch?v=abc"));
+        assert!(QUIET_MEDIA_JS.contains("el.pause()"));
+        assert!(QUIET_MEDIA_JS.contains("pictureInPictureElement"));
+        assert!(QUIET_MEDIA_JS.contains("if (window.__ronicQuiet)"));
+        assert!(QUIET_MEDIA_JS.contains("__ronicWasPlaying"));
+        assert!(RELEASE_MEDIA_JS.contains("clearInterval(window.__ronicQuiet)"));
+        assert!(RELEASE_MEDIA_JS.contains("el.__ronicWasPlaying === true"));
+        assert!(RELEASE_MEDIA_JS.contains("el.play()"));
+    }
+
+    #[test]
     fn windows_text_must_be_retained_and_halt_is_real() {
         assert!(uia_value_matches("line 1\r\nline 2", "line 1\nline 2"));
         assert!(!uia_value_matches("truncated", "the full prompt"));
         assert!(BOT_MINI_WINDOW_HUD_SCRIPT.contains("ronic-halt:engage"));
-        assert!(mini_submit_js(2).contains("__ronicTypeTarget(list, 1)"));
+        assert!(mini_submit_js(2).contains("__ronicTypeTarget(list, 2)"));
         assert!(!mini_submit_js(2).contains("var list = document.querySelectorAll"));
     }
 
@@ -3263,7 +4210,32 @@ mod tests {
             supports_background_invoke: true,
             supports_background_value: false,
             origin: origin.into(),
+            #[cfg(windows)]
+            runtime_id: Vec::new(),
         }
+    }
+
+    #[test]
+    fn desktop_refresh_does_not_reassign_an_old_mark() {
+        let mut marks = DesktopMarks::default();
+        let mut first = [sample(0, "Save", "uia")];
+        marks.replace(DesktopWindow::default(), &mut first).unwrap();
+        marks.replace(DesktopWindow::default(), &mut []).unwrap();
+        let mut second = [sample(0, "Delete", "uia")];
+        marks.replace(DesktopWindow { title: "Other window".into(), ..Default::default() }, &mut second).unwrap();
+        assert_eq!((first[0].mark_id, second[0].mark_id), (1, 2));
+        assert_eq!(marks.window.title, "Other window");
+        assert!(marks.nodes.iter().all(|node| node.mark_id != first[0].mark_id));
+        assert!(execute_mark(1, "invalid", None).unwrap_err().0.contains("invoke_click or set_value"));
+    }
+
+    #[test]
+    fn snapshot_clips_edge_controls_and_omits_offscreen_rects() {
+        let size = (960, 540);
+        assert_eq!(snapshot_rect([955, 537, 10, 12], size), Some([955, 537, 5, 3]));
+        assert_eq!(snapshot_rect([-20, 10, 25, 15], size), Some([0, 10, 5, 15]));
+        assert_eq!(snapshot_rect([960, 10, 10, 10], size), None);
+        assert_eq!(snapshot_rect([10, -50, 10, 15], size), None);
     }
 
     #[test]
@@ -3290,6 +4262,34 @@ mod tests {
         assert_eq!(resolve_desktop_mark(&serde_json::json!({"id": 7})).unwrap(), 7);
         assert!(resolve_desktop_mark(&serde_json::json!({"mark_id": 0})).is_err());
         assert!(resolve_desktop_mark(&serde_json::json!({})).unwrap_err().contains("mark id"));
+    }
+
+    #[test]
+    fn dead_mini_windows_are_pruned_from_the_registry() {
+        let instance = |bot: &str| BotMiniWindowInstance {
+            bot_id: bot.into(),
+            bot_handle: format!("@{bot}"),
+            window_label: mini_label(bot).unwrap(),
+            current_url_or_app: String::new(),
+            mode: "pip_isolated".into(),
+            virtual_cursor_xy: [0, 0],
+            active_driver: "Synthetic DOM (<15ms)".into(),
+            status: "running_isolated".into(),
+        };
+        let mut map = HashMap::new();
+        map.insert("alive".into(), instance("alive"));
+        map.insert("dead".into(), instance("dead"));
+        map.insert("spawning".into(), instance("spawning"));
+        // A mid-spawn bot has a pre-inserted entry and no window yet: mini_shell_boot
+        // reads the handle from that entry, so the prune must not eat it.
+        spawning_windows().insert("spawning".into());
+        prune_dead_windows(&mut map, |label| label == mini_label("alive").unwrap());
+        spawning_windows().remove("spawning");
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key("alive"));
+        assert!(map.contains_key("spawning"));
+        prune_dead_windows(&mut map, |_| true);
+        assert_eq!(map.len(), 2, "the spawned guard alone must not retain entries");
     }
 
     #[test]
@@ -3326,12 +4326,11 @@ mod tests {
     }
 
     #[test]
-    fn driver_scripts_embed_index_and_payload() {
-        // Control ids are 1-based; the injected selector index is 0-based.
+    fn driver_scripts_embed_control_ids_and_payload() {
         let click = mini_click_js(3);
-        assert!(click.contains("list[2]"));
+        assert!(click.contains("control.i === 3"));
         let typed = mini_type_js(5, "ronic-release");
-        assert!(typed.contains("list[4]"));
+        assert!(typed.contains("__ronicTypeTarget(list, 5)"));
         assert!(typed.contains("ronic-release"));
         let collect = mini_collect_js();
         assert!(collect.contains("[role=button]"));
@@ -3345,6 +4344,8 @@ mod tests {
         assert!(collect.contains("__ronicAdDecision"));
         assert!(collect.contains("__ronicArmAdWatch"));
         assert!(collect.contains("__ronicScroll"));
+        assert!(collect.contains("text.slice"));
+        assert!(collect.contains("__ronicCollect(0, 0)"));
         assert!(!BOT_MINI_WINDOW_HUD_SCRIPT.contains("left:50%"));
         assert!(mini_find_js("cart").contains("__ronicScore"));
         // Google Flow's composer is a React textarea or a Slate editor. Setting
@@ -3427,8 +4428,8 @@ mod tests {
         assert!(page_status_line("https://labs.google/fx/tools/flow", "composer-ready", "Flow").is_none());
         let rejected = explain_from_value(&serde_json::json!({"error": "prompt-rejected", "url": "https://labs.google/fx/tools/flow", "title": "Flow"}));
         assert!(rejected.contains("did not keep it"));
-        let stale = explain_from_value(&serde_json::json!({"error": "no control at that index — read the page again for fresh ids"}));
-        assert!(stale.contains("no control at that index"));
+        let stale = explain_from_value(&serde_json::json!({"error": "stale control id — read the page again for fresh ids"}));
+        assert!(stale.contains("stale control id"));
         assert!(stale.starts_with("Stuck:"));
         assert!(stale.contains("not a background job"));
         let live = live_browser_status("type_text", "a cat walking through rain");
@@ -3441,10 +4442,107 @@ mod tests {
     }
 
     #[test]
-    fn tier2_rematch_lets_an_exact_label_outweigh_a_tag_change() {
-        // SPA re-render turned the anchor into a real button, label intact.
+    fn tier2_rematch_refuses_another_control_type_with_the_same_label() {
         let old = node(6, "a", "Open settings", 220);
         let fresh = vec![node(9, "button", "Open settings", 225)];
-        assert_eq!(rematch_control(&fresh, &old), Some(9));
+        assert_eq!(rematch_control(&fresh, &old), None);
+    }
+
+    #[test]
+    fn download_names_stay_in_one_path_segment() {
+        assert_eq!(sanitize_download_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_name(".."), "download");
+        assert_eq!(sanitize_download_name("report.pdf"), "report.pdf");
+        assert_eq!(sanitize_download_name("CON.txt"), "download");
+        assert_eq!(sanitize_download_name("a:b*c?.mp4"), "a_b_c_.mp4");
+        let dir = std::env::temp_dir().join(format!("ronic-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = unique_download(&dir, "clip.mp4");
+        std::fs::write(&first, b"a").unwrap();
+        let second = unique_download(&dir, "clip.mp4");
+        assert_eq!(second.file_name().unwrap(), "clip-1.mp4");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_shell_roundtrips_tabs_and_drops_junk() {
+        let mut shell = ShellState::default();
+        shell.app = "chrome".into();
+        shell.tabs = vec![
+            ShellTab { id: "t1".into(), url: "https://www.youtube.com/watch?v=abc".into(), title: "yt".into() },
+            ShellTab { id: "bad".into(), url: "javascript:alert(1)".into(), title: "no".into() },
+        ];
+        shell.active_tab = "t1".into();
+        shell.history = vec!["javascript:alert(1)".into(), "https://example.com".into()];
+        shell.downloads = vec![
+            ShellDownload { name: "a.pdf".into(), path: "downloads/a.pdf".into(), bytes: 12 },
+            ShellDownload { name: "x".into(), path: "../secret".into(), bytes: 1 },
+        ];
+        let raw = serde_json::to_string(&SavedShell::from_state(&shell, Some(SavedFrame { x: 10.0, y: 20.0, width: 900.0, height: 600.0 }))).unwrap();
+        let (restored, frame) = decode_saved(&raw).unwrap();
+        assert_eq!(restored.tabs.len(), 1);
+        assert_eq!(restored.tabs[0].id, "t1");
+        assert_eq!(restored.active_tab, "t1");
+        assert_eq!(restored.history, vec!["https://example.com".to_string()]);
+        assert_eq!(restored.downloads.len(), 1);
+        assert_eq!(restored.downloads[0].name, "a.pdf");
+        assert!(restored.chrome_visible);
+        assert_eq!(frame.unwrap().x, 10.0);
+        assert!(decode_saved("not json").is_none());
+    }
+
+    #[test]
+    fn read_more_names_the_next_offset() {
+        assert_eq!(
+            read_more_note(1200, 5000, 40, 40).unwrap(),
+            "more: text continues at offset 1200 of 5000. Call read_page with that offset."
+        );
+        assert_eq!(
+            read_more_note(1200, 5000, 40, 90).unwrap(),
+            "more: text continues at offset 1200 of 5000; controls continue at controlOffset 40 of 90. Call read_page with that offset."
+        );
+        assert!(read_more_note(5000, 5000, 40, 40).is_none());
+        assert_eq!(read_offsets(Some("offset:1200,controls:40")), (1200, 40));
+        assert_eq!(read_offsets(Some("nope")), (0, 0));
+        assert_eq!(read_offsets(None), (0, 0));
+    }
+
+    #[test]
+    fn chrome_controller_stays_origin_aligned_inside_container() {
+        // WRY_WEBVIEW is moved to (x, y); the WebView2 controller inside it must stay at (0, 0).
+        assert_eq!(chrome_controller_bounds(640, 480), (0, 0, 640, 480));
+        assert_eq!(chrome_controller_bounds(0, -5), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn dock_zoom_scales_desktop_page_into_compact_shell() {
+        let dock_zoom = chrome_zoom_for(false, [900.0, 200.0, 310.0, 190.0]);
+        assert!(dock_zoom > 0.25 && dock_zoom < 0.35, "got {dock_zoom}");
+        assert_eq!(chrome_zoom_for(false, [0.0, 0.0, 120.0, 90.0]), 0.25);
+        assert_eq!(chrome_zoom_for(false, [0.0, 0.0, 1200.0, 720.0]), 1.0);
+        assert_eq!(chrome_zoom_for(true, [0.0, 0.0, 310.0, 190.0]), 1.0);
+    }
+
+    #[test]
+    fn docked_shell_summary_reports_window_open_in_chat_dock() {
+        let mut shell = ShellState::default();
+        shell.app = "chrome".into();
+        shell.chrome_visible = true;
+        shell.tabs.push(ShellTab { id: "t1".into(), url: "https://skills.sh/".into(), title: "skills.sh".into() });
+        let docked = shell_summary_value(&shell, false, true, true, false);
+        assert_eq!(docked["windowOpen"], true);
+        assert_eq!(docked["expanded"], false);
+        assert_eq!(docked["surface"], "chat_dock");
+        assert_eq!(docked["chromeVisible"], true);
+
+        let expanded = shell_summary_value(&shell, true, true, true, true);
+        assert_eq!(expanded["windowOpen"], true);
+        assert_eq!(expanded["expanded"], true);
+        assert_eq!(expanded["surface"], "expanded_window");
+
+        let closed = shell_summary_value(&shell, false, false, false, false);
+        assert_eq!(closed["windowOpen"], false);
+        assert_eq!(closed["surface"], "closed");
     }
 }

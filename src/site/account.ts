@@ -75,7 +75,17 @@ export function startSiteAccount() {
 
 export async function siteSignIn(email: string, password: string): Promise<string> {
   const { error } = await account().auth.signInWithPassword({ email: email.trim(), password });
-  return error ? error.message : "";
+  if (error) {
+    const msg = error.message;
+    if (msg.toLowerCase().includes("email not confirmed") || msg.toLowerCase().includes("not confirmed") || msg.toLowerCase().includes("email_not_confirmed")) {
+      return "CONFIRM_EMAIL_REQUIRED: Your email is not confirmed yet. Check your inbox for confirmation link.";
+    }
+    if (msg.toLowerCase().includes("security purposes") || msg.toLowerCase().includes("rate limit")) {
+      return "RATE_LIMIT: Too many attempts. Please wait a moment before trying again.";
+    }
+    return msg;
+  }
+  return "";
 }
 
 export async function siteSignUp(email: string, password: string, origin: string): Promise<string> {
@@ -84,10 +94,31 @@ export async function siteSignUp(email: string, password: string, origin: string
     password,
     options: { emailRedirectTo: siteRedirect(origin, origin) },
   });
-  if (error?.message) return error.message;
+  if (error?.message) {
+    if (error.message.toLowerCase().includes("security purposes") || error.message.toLowerCase().includes("rate limit")) {
+      return "RATE_LIMIT: Email rate limit exceeded. Supabase default email limits reached. Please check your inbox/spam folder for any existing confirmation email, or wait a few minutes.";
+    }
+    return error.message;
+  }
   if (data.user?.identities && data.user.identities.length === 0) return "An account with this email already exists. Sign in, or reset the password.";
-  if (!data.session) return "Account created. Open the confirmation link in this browser, then it brings you back here.";
+  if (!data.session) return "CONFIRM_EMAIL_REQUIRED: Check your inbox for confirmation. We sent a verification link to your email.";
   return "";
+}
+
+export async function siteResendConfirmation(email: string, origin: string): Promise<string> {
+  if (!email.trim().includes("@")) return "Enter a valid email address.";
+  const { error } = await account().auth.resend({
+    type: "signup",
+    email: email.trim(),
+    options: { emailRedirectTo: siteRedirect(origin, origin) },
+  });
+  if (error) {
+    if (error.message.toLowerCase().includes("security purposes") || error.message.toLowerCase().includes("rate limit")) {
+      return "For security purposes, please check your inbox (and spam folder) for the confirmation message already sent, or wait before requesting another.";
+    }
+    return error.message;
+  }
+  return "Confirmation email resent! Please check your inbox and spam folder.";
 }
 
 export async function siteSignOut(): Promise<void> {
@@ -98,7 +129,13 @@ export async function siteSignOut(): Promise<void> {
 export async function siteResetPassword(email: string, origin: string): Promise<string> {
   if (!email.trim().includes("@")) return "Enter a valid email address.";
   const { error } = await account().auth.resetPasswordForEmail(email.trim(), { redirectTo: siteRedirect(origin, origin) });
-  return error ? error.message : "";
+  if (error) {
+    if (error.message.toLowerCase().includes("security purposes") || error.message.toLowerCase().includes("rate limit")) {
+      return "RATE_LIMIT: Email rate limit exceeded. Please check your inbox and spam folder for any existing reset link, or wait a few minutes before trying again.";
+    }
+    return error.message;
+  }
+  return "";
 }
 
 export async function siteUpdatePassword(password: string): Promise<string> {

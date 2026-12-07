@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Plus, Search } from "lucide-react";
-import { ChiefDelegationPanel } from "./ChiefDelegation";
+import { History, Plus, Search } from "lucide-react";
 import { createPortal } from "react-dom";
 import type { BotProfile, Provider, Step } from "../types";
 import { useRonic } from "../store";
@@ -172,8 +171,8 @@ export function CoworkerSidebar({ onInspect, onEditProfile }: { onInspect: (id: 
   const [menu, setMenu] = useState(false);
   const [botOpen, setBotOpen] = useState(false);
   const [groupOpen, setGroupOpen] = useState(false);
-  const [chiefOpen, setChiefOpen] = useState(false);
   const [lane, setLane] = useState<"sessions" | "bots">("bots");
+  const [historyBotId, setHistoryBotId] = useState("");
   const [seenTick, setSeenTick] = useState(0);
   const thread = snap.threads.find((item) => item.id === snap.activeThreadId);
   const activeGroup = thread?.targetType === "bot_group" ? snap.botGroups.find((item) => item.id === thread.groupId) : undefined;
@@ -214,12 +213,13 @@ export function CoworkerSidebar({ onInspect, onEditProfile }: { onInspect: (id: 
     ...snap.profiles.map((bot) => {
       const ids = threadIdsFor((id) => id === bot.id);
       const line = previewFor(ids, bot.statusLine || bot.role || "Ready for tasks");
+      const isLiveWorking = bot.runStatus === "running" || bot.statusLine.startsWith("Working · ");
       const when = Math.max(line.when, ...snap.threads.filter((item) => item.botProfileId === bot.id).map((item) => item.updatedAt || 0));
       return {
         id: bot.id,
         kind: "bot" as const,
         title: botName(bot),
-        preview: line.preview,
+        preview: isLiveWorking ? (bot.statusLine || "Working in background…") : line.preview,
         when,
         unread: snap.threads.some((item) => item.botProfileId === bot.id && item.targetType !== "bot_group" && isUnread(item.id, item.updatedAt, item.id === snap.activeThreadId)),
         on: !activeGroup && bot.id === snap.activeProfileId,
@@ -237,10 +237,16 @@ export function CoworkerSidebar({ onInspect, onEditProfile }: { onInspect: (id: 
     .map((item) => {
       const bot = snap.profiles.find((profile) => profile.id === item.botProfileId);
       const line = lastLine(snap.steps, [item.id]);
+      const liveText =
+        item.id === snap.activeThreadId && snap.turnActivity?.trim()
+          ? `Working · ${snap.turnActivity.trim()}`
+          : item.status === "running" && bot?.statusLine.startsWith("Working · ")
+            ? bot.statusLine
+            : "";
       return {
         id: item.id,
         title: item.title || botName(bot),
-        preview: line.text || "No messages yet",
+        preview: liveText || line.text || "No messages yet",
         when: Math.max(line.at, item.updatedAt || 0),
         unread: isUnread(item.id, item.updatedAt, item.id === snap.activeThreadId),
         on: item.id === snap.activeThreadId,
@@ -249,6 +255,7 @@ export function CoworkerSidebar({ onInspect, onEditProfile }: { onInspect: (id: 
     })
     .filter((row) => !needle || `${row.title} ${row.preview}`.toLowerCase().includes(needle))
     .sort((a, b) => b.when - a.when);
+  const visibleSessions = historyBotId ? sessions.filter((row) => row.bot?.id === historyBotId) : sessions;
 
 
 
@@ -258,10 +265,11 @@ export function CoworkerSidebar({ onInspect, onEditProfile }: { onInspect: (id: 
   return (
     <section className="pane roster" data-seen={seenTick}>
       <div className="roster-lanes" role="tablist" aria-label="Roster">
-        <button type="button" role="tab" aria-selected={lane === "bots"} className={lane === "bots" ? "on" : ""} onClick={() => setLane("bots")}>Bots</button>
-        <button type="button" role="tab" aria-selected={lane === "sessions"} className={lane === "sessions" ? "on" : ""} onClick={() => setLane("sessions")}>Sessions</button>
+        <button type="button" role="tab" aria-selected={lane === "bots"} className={lane === "bots" ? "on" : ""} onClick={() => { setLane("bots"); setHistoryBotId(""); }}>Bots</button>
+        <button type="button" role="tab" aria-selected={lane === "sessions"} className={lane === "sessions" ? "on" : ""} onClick={() => { setLane("sessions"); setHistoryBotId(""); }}>Sessions</button>
 
       </div>
+      <button type="button" className="roster-team" onClick={() => go("team")}>Team</button>
       <div className="roster-bar">
         <div className="roster-search-wrap">
           <Search size={14} className="roster-search-icon" />
@@ -273,7 +281,6 @@ export function CoworkerSidebar({ onInspect, onEditProfile }: { onInspect: (id: 
         <div className="roster-menu">
           <button type="button" onClick={() => { setMenu(false); setBotOpen(true); }}>New bot</button>
           <button type="button" onClick={() => { setMenu(false); setGroupOpen(true); }}>New group</button>
-          <button type="button" onClick={() => { setMenu(false); setChiefOpen(true); }}>Chief officer</button>
         </div>
       ) : null}
       <div className="roster-list">
@@ -321,14 +328,35 @@ export function CoworkerSidebar({ onInspect, onEditProfile }: { onInspect: (id: 
                     <span className="preview">{row.preview}</span>
                   </span>
                 </button>
+                {row.kind === "bot" ? (
+                  <button
+                    type="button"
+                    className="roster-history"
+                    title={`${row.title} chat history`}
+                    aria-label={`${row.title} chat history`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setHistoryBotId(row.id);
+                      setLane("sessions");
+                    }}
+                  >
+                    <History size={14} />
+                  </button>
+                ) : null}
               </div>
             ))}
           </>
         ) : null}
         {lane === "sessions" ? (
           <>
-            {sessions.length === 0 ? <p className="roster-empty">{needle ? "No match." : "No chats yet. Send a bot the work."}</p> : null}
-            {sessions.map((row) => (
+            {historyBotId ? (
+              <div className="roster-history-filter">
+                <span>{botName(snap.profiles.find((bot) => bot.id === historyBotId))} chats</span>
+                <button type="button" onClick={() => setHistoryBotId("")}>All</button>
+              </div>
+            ) : null}
+            {visibleSessions.length === 0 ? <p className="roster-empty">{needle ? "No match." : historyBotId ? "No chats for this bot yet." : "No chats yet. Send a bot the work."}</p> : null}
+            {visibleSessions.map((row) => (
               <div key={row.id} className={`roster-row ${row.on ? "on" : ""}`} data-copy-chat={row.id}>
                 <button type="button" className="face-btn" aria-label={`Edit ${botName(row.bot)}`} onClick={() => row.bot && onEditProfile(row.bot.id)}>
                   <BotFace seed={row.bot?.id || row.id} mark={row.bot?.avatar} state={row.bot ? botPresence(row.bot) : ""} color={row.bot?.avatarColor} />
@@ -355,7 +383,6 @@ export function CoworkerSidebar({ onInspect, onEditProfile }: { onInspect: (id: 
       </div>
       {botOpen ? <NewBot onClose={() => setBotOpen(false)} onInspect={onInspect} /> : null}
       {groupOpen ? <NewGroup onClose={() => setGroupOpen(false)} onInspect={onInspect} /> : null}
-      {chiefOpen ? <ChiefDelegationPanel onClose={() => setChiefOpen(false)} /> : null}
     </section>
   );
 }
@@ -396,7 +423,20 @@ function NewBot({ onClose, onInspect }: { onClose: () => void; onInspect: (id: s
   return (
     <div className="overlay" onClick={onClose}>
       <div className="modal" onClick={(event) => event.stopPropagation()}>
-        <div className="pane-h">New coworker <button type="button" className="btn ghost small" onClick={onClose}>Close</button></div>
+        <div className="pane-h between">
+          <span>New coworker</span>
+          <div className="row-actions" style={{ gap: "6px" }}>
+            <button
+              type="button"
+              className="btn small"
+              disabled={creating || name.trim().length === 0}
+              onClick={() => void create()}
+            >
+              {creating ? "Creating…" : "Create bot"}
+            </button>
+            <button type="button" className="btn ghost small" onClick={onClose}>Close</button>
+          </div>
+        </div>
         <div className="pane-b stack">
           <p className="muted">You can also create a bot and then type “You are my …” or “Rename to …” in the thread.</p>
           <FacePicker name={name} mark={mark} color={color} onChange={setMark} onColorChange={setColor} />
@@ -417,14 +457,22 @@ function NewBot({ onClose, onInspect }: { onClose: () => void; onInspect: (id: s
           <label className="field"><span>Plugins already installed</span><input className="input" value={plugins} placeholder="plugin slug, comma separated" onChange={(event) => setPlugins(event.target.value)} /></label>
           <label className="field"><span>Job</span><textarea className="area" rows={3} value={soul} placeholder="What finished work looks like, and which actions need approval" onChange={(event) => setSoul(event.target.value)} /></label>
           {error ? <p className="muted" role="alert" style={{ color: "#dc2626" }}>{error}</p> : null}
-          <button
-            type="button"
-            className="btn"
-            disabled={creating || name.trim().length === 0}
-            onClick={() => void create()}
-          >
-            {creating ? "Creating…" : "Create bot"}
-          </button>
+        </div>
+        <div className="modal-foot between">
+          <span className="muted" style={{ fontSize: "12px" }}>
+            {name.trim().length === 0 ? "Enter a bot name above to create" : "Ready to create"}
+          </span>
+          <div className="row-actions" style={{ gap: "8px" }}>
+            <button type="button" className="btn ghost small" onClick={onClose}>Cancel</button>
+            <button
+              type="button"
+              className="btn"
+              disabled={creating || name.trim().length === 0}
+              onClick={() => void create()}
+            >
+              {creating ? "Creating…" : "Create bot"}
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -440,10 +488,32 @@ function NewGroup({ onClose, onInspect }: { onClose: () => void; onInspect: (id:
   const [mode, setMode] = useState<(typeof MODES)[number][0]>("autonomous_handoff");
   const [members, setMembers] = useState<string[]>([]);
 
+  function createGroup() {
+    onClose();
+    void run("create_bot_group", { draft: { title, purpose, coordinationMode: mode, memberBotIds: members } }).then(() => {
+      if (members[0]) onInspect(members[0]);
+    });
+  }
+
+  const canCreate = !busy && title.trim().length > 0 && members.length >= 2;
+
   return (
     <div className="overlay" onClick={onClose}>
       <div className="modal" onClick={(event) => event.stopPropagation()}>
-        <div className="pane-h">New group <button type="button" className="btn ghost small" onClick={onClose}>Close</button></div>
+        <div className="pane-h between">
+          <span>New group</span>
+          <div className="row-actions" style={{ gap: "6px" }}>
+            <button
+              type="button"
+              className="btn small"
+              disabled={!canCreate}
+              onClick={createGroup}
+            >
+              Create group
+            </button>
+            <button type="button" className="btn ghost small" onClick={onClose}>Close</button>
+          </div>
+        </div>
         <div className="pane-b stack">
           <label className="field"><span>Name</span><input className="input" value={title} placeholder="product-launch" onChange={(event) => setTitle(event.target.value)} /></label>
           <label className="field"><span>Purpose</span><input className="input" value={purpose} placeholder="What this squad finishes together" onChange={(event) => setPurpose(event.target.value)} /></label>
@@ -466,19 +536,22 @@ function NewGroup({ onClose, onInspect }: { onClose: () => void; onInspect: (id:
               </label>
             ))}
           </div>
-          <button
-            type="button"
-            className="btn"
-            disabled={busy || title.trim().length === 0 || members.length < 2}
-            onClick={() => {
-              onClose();
-              void run("create_bot_group", { draft: { title, purpose, coordinationMode: mode, memberBotIds: members } }).then(() => {
-                if (members[0]) onInspect(members[0]);
-              });
-            }}
-          >
-            Create group
-          </button>
+        </div>
+        <div className="modal-foot between">
+          <span className="muted" style={{ fontSize: "12px" }}>
+            {title.trim().length === 0 ? "Enter a group name" : members.length < 2 ? "Select at least 2 bots" : "Ready to create"}
+          </span>
+          <div className="row-actions" style={{ gap: "8px" }}>
+            <button type="button" className="btn ghost small" onClick={onClose}>Cancel</button>
+            <button
+              type="button"
+              className="btn"
+              disabled={!canCreate}
+              onClick={createGroup}
+            >
+              Create group
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -541,13 +614,26 @@ export function ProfileSlide({ bot, providers, links, onClose, onSignIn, onOpenK
 
   return (
     <aside className="profile-pane" aria-label={`Edit ${botName(draft)}`}>
-      <div className="screen-h">
-        <BotFace seed={draft.id} mark={draft.avatar} size={36} state={botPresence(draft)} color={draft.avatarColor} />
-        <div className="screen-who">
-          <div className="who-line"><strong>{botName(draft)}</strong>{isChief ? <span className="chief-tag">Chief</span> : null}</div>
-          <span>{isChief ? "Chief officer" : "Profile"}{dirty ? " · unsaved changes" : ""}</span>
+      <div className="screen-h between">
+        <div className="row-actions" style={{ gap: "10px", alignItems: "center", minWidth: 0 }}>
+          <BotFace seed={draft.id} mark={draft.avatar} size={36} state={botPresence(draft)} color={draft.avatarColor} />
+          <div className="screen-who" style={{ minWidth: 0 }}>
+            <div className="who-line"><strong>{botName(draft)}</strong>{isChief ? <span className="chief-tag">Chief</span> : null}</div>
+            <span>{isChief ? "Chief officer" : "Profile"}{dirty ? " · unsaved changes" : ""}</span>
+          </div>
         </div>
-        <button type="button" className="screen-x" onClick={requestClose} aria-label="Close profile">×</button>
+        <div className="row-actions" style={{ gap: "8px", alignItems: "center" }}>
+          <button
+            type="button"
+            className="btn small"
+            disabled={saving || !dirty || !named}
+            onClick={() => void saveProfile()}
+            title={!dirty ? "No changes to save" : !named ? "Name and handle required" : "Save changes"}
+          >
+            {saving ? "Saving…" : "Save changes"}
+          </button>
+          <button type="button" className="screen-x" onClick={requestClose} aria-label="Close profile">×</button>
+        </div>
       </div>
       <div className="profile-body">
         {confirmClose ? (
@@ -575,7 +661,7 @@ export function ProfileSlide({ bot, providers, links, onClose, onSignIn, onOpenK
           <Toggle label="Code exec" on={draft.allowCodeExec} onClick={() => edit({ ...draft, allowCodeExec: !draft.allowCodeExec })} />
         </div>
         <div className="stack">
-          <p className="muted">Approval mode: <strong>{draft.approvalMode === "auto" ? "Auto approve — acts autonomously" : draft.approvalMode === "manual" ? "Manual — every action is held" : "Ask — external actions and wallet spend held"}</strong>. Change it under Settings → Approvals.</p>
+          <p className="muted">Approval mode: <strong>{draft.approvalMode === "auto" ? "Auto approve — acts autonomously" : draft.approvalMode === "manual" ? "Manual — every action is held" : draft.approvalMode === "outcome" ? "Outcome — one yes covers the named job" : "Ask — external actions and wallet spend held"}</strong>. Change it under Settings → Approvals.</p>
         </div>
         <BotModelPick botId={draft.id} ollamaReady={ollamaReady} />
         <AccountPick label="Primary" value={draft.primaryAccountId} providers={providers} onChange={(primaryAccountId) => edit({ ...draft, primaryAccountId })} />
@@ -596,8 +682,13 @@ export function ProfileSlide({ bot, providers, links, onClose, onSignIn, onOpenK
         ))}
       </div>
       <div className="profile-save">
-        <button type="button" className="btn" disabled={saving || !dirty || !named} onClick={() => void saveProfile()}>
-          {saving ? "Saving…" : dirty ? "Save changes" : "Saved"}
+        <button
+          type="button"
+          className="btn"
+          disabled={saving || !dirty || !named}
+          onClick={() => void saveProfile()}
+        >
+          {saving ? "Saving…" : dirty ? "Save changes" : "All changes saved"}
         </button>
         {dirty && !named ? <p className="muted">Add a name and a handle before saving.</p> : null}
         {note ? <p className="muted" role="status">{note}</p> : null}
@@ -608,7 +699,9 @@ export function ProfileSlide({ bot, providers, links, onClose, onSignIn, onOpenK
 
 export function BotModelPick({ botId, ollamaReady = false }: { botId: string; ollamaReady?: boolean }) {
   const providers = useRonic((s) => s.snap?.providers ?? []);
-  const profiles = useRonic((s) => s.snap?.profiles ?? []);
+  const threads = useRonic((s) => s.snap?.threads ?? []);
+  const activeThreadId = useRonic((s) => s.snap?.activeThreadId ?? null);
+  const run = useRonic((s) => s.run);
   const [tick, setTick] = useState(0);
   void tick;
   const keyed = providers.filter((item) => item.hasSecret).map((item) => item.id);
@@ -621,16 +714,23 @@ export function BotModelPick({ botId, ollamaReady = false }: { botId: string; ol
       <select
         className="select"
         value={models.some((item) => item.id === value) ? value : ""}
-        onChange={(event) => { assignBotModel(botId, event.target.value); setTick((n) => n + 1); }}
+        onChange={(event) => {
+          const nextId = event.target.value;
+          assignBotModel(botId, nextId);
+          setTick((n) => n + 1);
+          const next = models.find((item) => item.id === nextId);
+          const active = threads.find((item) => item.id === activeThreadId && item.botProfileId === botId);
+          if (next && active) {
+            void run("set_thread_model", { threadId: active.id, providerId: next.providerId, model: next.upstreamModel });
+          }
+        }}
       >
         <option value="">None</option>
-        {models.map((item) => {
-          const owner = modelClaimedBy(held, item.id, botId);
-          const who = owner ? profiles.find((bot) => bot.id === owner)?.handle : "";
-          return <option key={item.id} value={item.id}>{item.label}{who ? ` · ${who}` : ""}</option>;
-        })}
+        {models.map((item) => (
+          <option key={item.id} value={item.id}>{item.label}</option>
+        ))}
       </select>
-      <p className="muted">This model stays on this bot. Picking one another bot has moves it here.</p>
+      <p className="muted">This bot keeps its own model. Multiple bots can use the same model.</p>
     </label>
   );
 }
@@ -648,32 +748,7 @@ function AccountPick({ label, value, providers, onChange }: { label: string; val
   );
 }
 
-function screenBounds(el: HTMLElement, coverAll = false): WebAppBounds | null {
-  const rect = el.getBoundingClientRect();
-  let x = Math.max(0, rect.left);
-  let y = Math.max(0, rect.top);
-  let right = Math.min(rect.right, window.innerWidth);
-  let bottom = Math.min(rect.bottom, window.innerHeight);
-  if (!coverAll) {
-    if (!el.closest("[data-pane=thread]")) {
-      const thread = document.querySelector("[data-pane=thread]");
-      if (thread) {
-        const edge = thread.getBoundingClientRect().right + 8;
-        if (x < edge) x = edge;
-      }
-    }
-    for (const selector of [".page-col", "[data-edge-rail]", "[data-jobs-panel]", "[data-copy-panel]", "[data-plugin-panel]", ".chat-side", ".preview-col"]) {
-      const neighbor = document.querySelector(selector);
-      if (!neighbor || neighbor.contains(el)) continue;
-      const edge = neighbor.getBoundingClientRect().left;
-      if (edge > x + 8 && right > edge) right = edge;
-    }
-  }
-  const width = right - x;
-  const height = bottom - y;
-  if (width < 8 || height < 8) return null;
-  return { x, y, width, height };
-}
+import { screenBounds } from "./chatSlotBounds";
 
 function boundsKey(bounds: WebAppBounds) {
   return `${Math.round(bounds.x)}|${Math.round(bounds.y)}|${Math.round(bounds.width)}|${Math.round(bounds.height)}`;
@@ -688,14 +763,19 @@ export function ComputerDock({ inspectedId, onInspect, onClose, onCover, onRunRo
   const run = useRonic((s) => s.run);
   const busy = useRonic((s) => s.busy);
   const bot = snap.profiles.find((item) => item.id === inspectedId) ?? snap.profiles.find((item) => item.id === snap.activeProfileId) ?? snap.profiles[0];
-  const [tab, setTab] = useState<"computer" | "browser" | "shell" | "access" | "audit">("browser");
+  const [tab, setTab] = useState<"computer" | "browser" | "shell" | "access" | "audit">(initialTab ?? "computer");
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
   useEffect(() => {
     if (initialTab) setTab(initialTab);
   }, [initialTab]);
+  const onInspectRef = useRef(onInspect);
+  onInspectRef.current = onInspect;
   useEffect(() => {
     const onOpen = (event: Event) => {
       const detail = (event as CustomEvent<{ botId?: string }>).detail;
-      if (detail?.botId === botIdRef.current) setTab("computer");
+      if (detail?.botId && detail.botId !== botIdRef.current) onInspectRef.current(detail.botId);
+      setTab("computer");
     };
     window.addEventListener("ronic-mini-computer-open", onOpen);
     return () => window.removeEventListener("ronic-mini-computer-open", onOpen);
@@ -807,12 +887,20 @@ export function ComputerDock({ inspectedId, onInspect, onClose, onCover, onRunRo
       shown.current = key;
       placed.current = placeKey;
       void revealBotScreen(bot.id, bounds, wanted).then((status) => {
-        if (!alive || opening.current) return;
+        if (!alive || opening.current) {
+          if (tabRef.current !== "browser") void hideBotScreens();
+          return;
+        }
         if (status.refused) {
           shown.current = "";
           setRefused(wanted);
           liveUrl.current = "";
           setUrl("");
+          return;
+        }
+        if (!status.showing && status.url) {
+          shown.current = "";
+          setTab("computer");
         }
       }).catch(() => {
         if (alive) setNote("Could not open this bot's browser.");
@@ -895,6 +983,12 @@ export function ComputerDock({ inspectedId, onInspect, onClose, onCover, onRunRo
         if (payload?.refused) setRefused(next);
         else setNote("Could not open this page.");
         setUrl(liveUrl.current);
+        return;
+      }
+      if (payload && payload.showing === false && payload.url) {
+        shown.current = "";
+        setTab("computer");
+        setNote("That page is already open on their computer.");
         return;
       }
       const opened = payload?.url || next;

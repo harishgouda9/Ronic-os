@@ -4,6 +4,7 @@
 
 export type PlanBot = {
   id: string;
+  engineKind?: string;
   handle: string;
   role: string;
   soul: string;
@@ -121,9 +122,10 @@ export function routeAccount(score: number, bot: PlanBot): { endpoint: string; t
   const primary = bot.primaryAccountId;
   const longContext = bot.longContextAccountId;
   const fallback = bot.fallbackAccountId;
-  if (score < 35) return { endpoint: firstLane(fallback, primary, longContext), tier: "lightweight" };
-  if (score < 70) return { endpoint: firstLane(primary, fallback, longContext), tier: "balanced" };
-  return { endpoint: firstLane(longContext, primary, fallback), tier: "heavy" };
+  const bound = bot.engineKind === "openai_api" || bot.engineKind === "subscription";
+  if (score < 35) return { endpoint: bound ? laneId(primary) : firstLane(fallback, primary, longContext), tier: "lightweight" };
+  if (score < 70) return { endpoint: bound ? laneId(primary) : firstLane(primary, fallback, longContext), tier: "balanced" };
+  return { endpoint: bound ? laneId(primary) : firstLane(longContext, primary, fallback), tier: "heavy" };
 }
 
 /** Live turn: long context only after the thread grows. A single set lane is used for every turn. */
@@ -171,7 +173,7 @@ export function executionCommitment(contractId: string, subGoal: string, scopes:
   return `commit_sha256:${sha256Hex(payload)}`;
 }
 
-export function planDelegation(objective: string, issuerId: string, chiefId: string, group: PlanGroup | null, bots: PlanBot[]): PlanSuccess | PlanFailure {
+export function planDelegation(objective: string, issuerId: string, chiefId: string, group: PlanGroup | null, bots: PlanBot[], assigneeId = ""): PlanSuccess | PlanFailure {
   const text = objective.trim();
   if (!text) return { ok: false, error: "Write an objective first." };
   if ([...text].length > 4000) return { ok: false, error: "That objective is too long." };
@@ -182,9 +184,18 @@ export function planDelegation(objective: string, issuerId: string, chiefId: str
   const known = new Set(bots.map((bot) => bot.id));
   if (!known.has(issuerId)) return { ok: false, error: "That bot does not exist." };
 
-  const candidates = scoped && group
-    ? bots.filter((bot) => group.memberIds.includes(bot.id))
-    : bots.filter((bot) => bot.id !== issuerId);
+  const target = assigneeId.trim();
+  let candidates: PlanBot[];
+  if (target) {
+    const bot = bots.find((item) => item.id === target);
+    if (!bot) return { ok: false, error: "That bot does not exist." };
+    if (!scoped && bot.id === issuerId) return { ok: false, error: "Pick a different bot to delegate to." };
+    candidates = [bot];
+  } else if (scoped && group) {
+    candidates = bots.filter((bot) => group.memberIds.includes(bot.id));
+  } else {
+    candidates = bots.filter((bot) => bot.id !== issuerId);
+  }
   if (candidates.length === 0) {
     return { ok: false, error: scoped ? "This group has no member bots." : "The chief needs at least one other bot to delegate to." };
   }
@@ -194,7 +205,7 @@ export function planDelegation(objective: string, issuerId: string, chiefId: str
   }
 
   const whole = frictionReason(text);
-  const clauses = whole ? [text] : splitClauses(text);
+  const clauses = target || whole ? [text] : splitClauses(text);
   if (clauses.length === 0) return { ok: false, error: "Write an objective first." };
   const assigned = assignClauses(clauses, candidates);
   const scopeLabel = scoped && group ? `GROUP: ${group.name}` : "GLOBAL";
@@ -216,6 +227,100 @@ export function planDelegation(objective: string, issuerId: string, chiefId: str
     };
   });
   return { ok: true, plans, scopeLabel, toast: delegationToast(plans) };
+}
+
+export type TeamReports = Record<string, string>;
+
+// `stored` null means the chart has never been saved, so groups stand in.
+// An empty object means the user cleared every line.
+export function viewReports(
+  stored: TeamReports | null | undefined,
+  groups: { leadBotId: string; memberBotIds: string[] }[],
+  botIds: string[],
+): TeamReports {
+  const ids = new Set(botIds);
+  const source: TeamReports = stored
+    ? stored
+    : Object.fromEntries(groups.flatMap((group) => {
+        if (!ids.has(group.leadBotId)) return [];
+        return group.memberBotIds
+          .filter((id) => id !== group.leadBotId && ids.has(id))
+          .map((id) => [id, group.leadBotId]);
+      }));
+  const out: TeamReports = {};
+  for (const bot of Object.keys(source).sort()) {
+    const manager = source[bot];
+    if (bot !== manager && ids.has(bot) && manager && ids.has(manager)) out[bot] = manager;
+  }
+  return out;
+}
+
+export function assignManager(reports: TeamReports, botId: string, managerId: string): { ok: true; reports: TeamReports } | { ok: false; error: string } {
+  if (!botId) return { ok: false, error: "Pick a bot." };
+  if (botId === managerId) return { ok: false, error: "A bot cannot report to themself." };
+  const next: TeamReports = { ...reports };
+  if (!managerId) {
+    delete next[botId];
+    return { ok: true, reports: next };
+  }
+  let cursor = managerId;
+  const seen = new Set<string>();
+  while (cursor) {
+    if (cursor === botId || seen.has(cursor)) return { ok: false, error: "That line would make a loop." };
+    seen.add(cursor);
+    cursor = next[cursor] || "";
+  }
+  next[botId] = managerId;
+  return { ok: true, reports: next };
+}
+
+export function layoutTeam(ids: string[], reports: TeamReports, chiefId: string): Record<string, { x: number; y: number }> {
+  const known = new Set(ids);
+  const children = new Map<string, string[]>();
+  const under = new Set<string>();
+  for (const id of [...ids].sort()) {
+    const manager = reports[id];
+    if (!manager || !known.has(manager) || manager === id) continue;
+    let cursor = manager;
+    const seen = new Set<string>([id]);
+    let loop = false;
+    while (cursor) {
+      if (seen.has(cursor)) { loop = true; break; }
+      seen.add(cursor);
+      cursor = reports[cursor] || "";
+    }
+    if (loop) continue;
+    const list = children.get(manager) ?? [];
+    list.push(id);
+    children.set(manager, list);
+    under.add(id);
+  }
+  const roots = ids.filter((id) => !under.has(id)).sort((a, b) => Number(b === chiefId) - Number(a === chiefId) || a.localeCompare(b));
+  const pos: Record<string, { x: number; y: number }> = {};
+  const gapX = 260;
+  const gapY = 150;
+  const width = (id: string): number => {
+    const kids = children.get(id) ?? [];
+    if (kids.length === 0) return 1;
+    return kids.reduce((sum, kid) => sum + width(kid), 0);
+  };
+  const place = (id: string, left: number, depth: number) => {
+    const span = width(id);
+    pos[id] = { x: (left + span / 2) * gapX, y: depth * gapY };
+    let cursor = left;
+    for (const kid of children.get(id) ?? []) {
+      const kidSpan = width(kid);
+      place(kid, cursor, depth + 1);
+      cursor += kidSpan;
+    }
+  };
+  let left = 0;
+  for (const root of roots) {
+    const span = width(root);
+    place(root, left, 0);
+    left += span;
+  }
+  return pos;
 }
 
 export function delegationToast(plans: { status: string }[]): string {
@@ -285,6 +390,17 @@ export function parseCallback(callback: string): { ok: true; kind: "attest"; id:
     return { ok: true, kind: "resolve", id, note };
   }
   return { ok: false, error: "That phone button is not a delegation action." };
+}
+
+/** Halt, resume, screen, and a named wallet review. These do not adopt an empty owner. */
+export function inboundPhoneControl(text: string): { text: string } | null {
+  const trimmed = text.trim();
+  const tap = trimmed.match(/^\[button_tap:([^\]]+)\]$/);
+  const body = (tap ? tap[1] : trimmed).trim();
+  if (/^\/(halt|resume|screen|approve|reject)\b/i.test(body) || /^(halt|resume|view_pip_screenshot)$/i.test(body) || /^(approve_tx_|reject_tx_)/i.test(body)) {
+    return { text: trimmed };
+  }
+  return null;
 }
 
 export function inboundChiefAction(text: string): { text: string; callback: string } | null {
@@ -405,6 +521,10 @@ function currencyKinds(lower: string): number {
 
 function hasRateInstruction(lower: string): boolean {
   return ["spot", "lock rate", "locked rate", "fixed rate", "exchange rate", "at rate"].some((word) => lower.includes(word));
+}
+
+export function clarifiedDelegationGoal(objective: string, note: string): string {
+  return asksToMoveMoney(objective.toLowerCase()) ? note : `${objective} Clarification: ${note}`;
 }
 
 function asksToMoveMoney(lower: string): boolean {

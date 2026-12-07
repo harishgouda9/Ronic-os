@@ -28,6 +28,9 @@ fn flag(v: i64) -> bool {
 /// `updated_at` when it starts and on each activity note, so this does not
 /// match a turn that is still moving.
 const STUCK_AFTER_MS: i64 = 120_000;
+/// A chat run is only stuck once it outlives the longest model call (600s).
+/// At 120s a long reasoning call looked idle and the heal cleared the reply.
+const RUN_STUCK_AFTER_MS: i64 = 660_000;
 
 pub const SENTINELS: [(&str, &str, &str); 5] = [
     (
@@ -199,12 +202,12 @@ fn tier_last_run(conn: &Connection, tier: i64) -> Result<i64> {
     Ok(v)
 }
 
-/// Idle chat runs that have not moved in 120s. Cancels the in-flight turn
+/// Idle chat runs that have not moved in 11 minutes. Cancels the in-flight turn
 /// only when no newer run is still going, so a live reply is not cleared to
 /// tidy an old row.
 fn release_stuck_runs(conn: &Connection) -> Result<usize> {
     let now = now_ms();
-    let cutoff = now - STUCK_AFTER_MS;
+    let cutoff = now - RUN_STUCK_AFTER_MS;
     let fresh: i64 = conn.query_row(
         "SELECT COUNT(*) FROM chat_threads WHERE status = 'running' AND updated_at >= ?1",
         params![cutoff],
@@ -582,14 +585,14 @@ fn sentinel_check(conn: &Connection, home: &Path, sentinel_id: &str) -> Result<(
         "supabase_sentinel" => {
             let stuck: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM chat_threads WHERE status = 'running' AND updated_at < ?1",
-                params![now_ms() - STUCK_AFTER_MS],
+                params![now_ms() - RUN_STUCK_AFTER_MS],
                 |r| r.get(0),
             )?;
             if stuck > 0 {
                 (
                     "incident_detected".to_string(),
                     "error".to_string(),
-                    format!("{stuck} run(s) stuck longer than 120s — the WAL equivalent of slow queries piling up."),
+                    format!("{stuck} run(s) stuck longer than 11 minutes — the WAL equivalent of slow queries piling up."),
                     "Release stuck runs and checkpoint the WAL (Tier 1 drill), then re-scan.".to_string(),
                 )
             } else {
@@ -931,7 +934,7 @@ mod fault_injection {
             params![id, format!("@{id}")],
         )
         .unwrap();
-        let updated = if stale { now_ms() - 300_000 } else { now_ms() };
+        let updated = if stale { now_ms() - RUN_STUCK_AFTER_MS - 60_000 } else { now_ms() };
         conn.execute(
             "INSERT INTO chat_threads (id, bot_profile_id, title, status, compacted_context_capsule, is_pinned, updated_at) VALUES (?1, ?2, 'T', ?3, '', 0, ?4)",
             params![format!("{id}_thread"), id, status, updated],

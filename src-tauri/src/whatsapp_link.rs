@@ -6,12 +6,14 @@
 //! WhatsApp code, and the phone reports "no valid QR code is detected".
 
 use super::{generate_qr_png, now_ms, GatewayConnectionInfo, GatewayManager, GatewayState, IncomingGatewayMessage};
+use std::str::FromStr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use whatsapp_rust::bot::Bot;
 use whatsapp_rust::prelude::MessageExt;
 use whatsapp_rust::store::SqliteStore;
+use whatsapp_rust::Jid;
 
 pub(super) struct Session {
     handle: whatsapp_rust::bot::BotHandle,
@@ -66,43 +68,123 @@ pub(super) fn session_file_exists() -> bool {
 
 pub(super) fn stop(mgr: &GatewayManager) {
     let _ = mgr.whatsapp_generation.fetch_add(1, Ordering::AcqRel);
-    let previous = mgr
-        .whatsapp_session
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
+    let previous = take_session(mgr);
     if let Some(session) = previous {
         session.handle.abort();
     }
 }
 
+fn take_session(mgr: &GatewayManager) -> Option<Session> {
+    mgr.whatsapp_session
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+}
+
+fn session_dir() -> std::path::PathBuf {
+    crate::util::product_home().join("gateway")
+}
+
+async fn delete_session_files() -> Result<(), String> {
+    let dir = session_dir();
+    for name in ["whatsapp.db", "whatsapp.db-wal", "whatsapp.db-shm"] {
+        let path = dir.join(name);
+        for _ in 0..15 {
+            if !path.exists() {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if path.exists() {
+            return Err("WhatsApp is still closing the old link. Press New code again.".into());
+        }
+    }
+    Ok(())
+}
+
+/// `force` logs the phone out and deletes the saved session so WhatsApp issues a new code.
+async fn release_session(mgr: &GatewayManager, force: bool) -> Result<(), String> {
+    let previous = take_session(mgr);
+    if let Some(session) = previous {
+        if force {
+            let client = session.handle.client();
+            let _ = tokio::time::timeout(Duration::from_secs(6), client.logout()).await;
+        }
+        session.handle.abort();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if force {
+        delete_session_files().await?;
+    }
+    Ok(())
+}
+
+async fn wait_for_code(mgr: &GatewayManager, generation: u64) -> Result<GatewayConnectionInfo, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        if !current(mgr, generation) {
+            return Ok(mgr.export_public(CHANNEL));
+        }
+        let info = mgr.export_public(CHANNEL);
+        if info.qr_png_base64.is_some() {
+            return Ok(info);
+        }
+        if matches!(info.state, GatewayState::Error) {
+            return Err(info.error.unwrap_or_else(|| "WhatsApp did not issue a link code.".into()));
+        }
+        if matches!(info.state, GatewayState::Connected) {
+            let mut info = info;
+            info.qr_png_base64 = None;
+            info.qr_uri = None;
+            return Ok(info);
+        }
+        if matches!(info.state, GatewayState::Disconnected) {
+            return Err(info.error.unwrap_or_else(|| "WhatsApp unlinked this computer. Press New code.".into()));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let msg = "WhatsApp did not issue a link code. Press New code.".to_string();
+            if current(mgr, generation) {
+                mgr.set_state(CHANNEL, GatewayState::Error, Some(msg.clone()));
+                mgr.emit_status(CHANNEL);
+            }
+            return Err(msg);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 pub(super) async fn begin(mgr: &Arc<GatewayManager>, force: bool) -> Result<GatewayConnectionInfo, String> {
-    if mgr.get_token(CHANNEL).is_some() && mgr.is_connected(CHANNEL) {
-        let mut info = mgr.export_public(CHANNEL);
-        info.qr_png_base64 = None;
-        info.qr_uri = None;
-        return Ok(info);
-    }
-    if mgr.is_connected(CHANNEL) {
-        return Ok(mgr.export_public(CHANNEL));
-    }
     if !force {
         let state = mgr.export_public(CHANNEL).state;
-        let running = mgr
-            .whatsapp_session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some();
-        if running && matches!(state, GatewayState::Connecting | GatewayState::AwaitingQrScan) {
-            return Ok(mgr.export_public(CHANNEL));
+        if matches!(state, GatewayState::Connected) {
+            let mut info = mgr.export_public(CHANNEL);
+            info.qr_png_base64 = None;
+            info.qr_uri = None;
+            return Ok(info);
+        }
+        if matches!(state, GatewayState::Connecting | GatewayState::AwaitingQrScan) {
+            let generation = mgr.whatsapp_generation.load(Ordering::Acquire);
+            return wait_for_code(mgr, generation).await;
         }
     }
 
-    stop(mgr);
     let generation = mgr.whatsapp_generation.fetch_add(1, Ordering::AcqRel) + 1;
     mgr.set_state(CHANNEL, GatewayState::Connecting, None);
     mgr.set_qr(CHANNEL, None, None);
     mgr.emit_status(CHANNEL);
+    if let Err(error) = release_session(mgr, force).await {
+        if current(mgr, generation) {
+            mgr.set_state(CHANNEL, GatewayState::Error, Some(error.clone()));
+            mgr.emit_status(CHANNEL);
+        }
+        return Err(error);
+    }
+    if !current(mgr, generation) {
+        return Ok(mgr.export_public(CHANNEL));
+    }
 
     let mgr_task = Arc::clone(mgr);
     tokio::spawn(async move {
@@ -114,7 +196,7 @@ pub(super) async fn begin(mgr: &Arc<GatewayManager>, force: bool) -> Result<Gate
         }
     });
 
-    Ok(mgr.export_public(CHANNEL))
+    wait_for_code(mgr, generation).await
 }
 
 async fn run_session(mgr: Arc<GatewayManager>, generation: u64) -> Result<(), String> {
@@ -130,6 +212,7 @@ async fn run_session(mgr: Arc<GatewayManager>, generation: u64) -> Result<(), St
 
     let bot = Bot::builder()
         .with_backend(store)
+        .skip_history_sync()
         .on_qr_code(move |code, timeout| {
             let mgr = Arc::clone(&qr_mgr);
             async move {
@@ -158,18 +241,53 @@ async fn run_session(mgr: Arc<GatewayManager>, generation: u64) -> Result<(), St
                 mgr.emit_status(CHANNEL);
             }
         })
+        .on_event({
+            let mgr = Arc::clone(&mgr);
+            move |event, _client| {
+                let mgr = Arc::clone(&mgr);
+                async move {
+                    let expired = matches!(
+                        event.as_ref(),
+                        whatsapp_rust::types::events::Event::PairingQrCodesExhausted(_)
+                    );
+                    if !expired || !current(&mgr, generation) || mgr.is_connected(CHANNEL) {
+                        return;
+                    }
+                    mgr.set_qr(CHANNEL, None, None);
+                    mgr.set_state(
+                        CHANNEL,
+                        GatewayState::Error,
+                        Some("This code expired. Press New code.".into()),
+                    );
+                    mgr.emit_status(CHANNEL);
+                }
+            }
+        })
         .on_message(move |ctx| {
             let mgr = Arc::clone(&message_mgr);
             let text = ctx.message.text_content().map(str::to_string);
             let from_me = ctx.info.source.is_from_me;
-            let offline = ctx.info.is_offline;
             let sender = ctx.info.source.sender.to_string();
             let chat = ctx.info.source.chat.to_string();
+            let own_phone = ctx.client.pn().map(|jid| jid.to_string()).unwrap_or_default();
+            let own_lid = ctx.client.lid().map(|jid| jid.to_string()).unwrap_or_default();
             let push_name = ctx.info.push_name.clone();
             let message_id = ctx.info.id.clone();
             let sent_at = ctx.info.timestamp.timestamp();
             async move {
-                accept_message(&mgr, generation, text, from_me, offline, sender, chat, push_name, message_id, sent_at);
+                accept_message(
+                    &mgr,
+                    generation,
+                    text,
+                    from_me,
+                    sender,
+                    chat,
+                    own_phone,
+                    own_lid,
+                    push_name,
+                    message_id,
+                    sent_at,
+                );
             }
         })
         .build()
@@ -197,11 +315,14 @@ fn publish_qr(mgr: &GatewayManager, generation: u64, code: &str, _timeout: Durat
     if !current(mgr, generation) || mgr.is_connected(CHANNEL) {
         return;
     }
-    if !is_companion_code(code) {
+    let code = code.trim();
+    // This callback only receives the payload WhatsApp asked us to draw.
+    // A format check that rejects it leaves the panel blank.
+    if code.is_empty() || code.contains("://") {
         mgr.set_state(
             CHANNEL,
             GatewayState::Error,
-            Some("WhatsApp did not issue a linked-device code. Refresh the QR.".into()),
+            Some("WhatsApp did not issue a linked-device code. Press New code.".into()),
         );
         mgr.emit_status(CHANNEL);
         return;
@@ -239,14 +360,51 @@ fn mark_linked(mgr: &GatewayManager, generation: u64, client: &whatsapp_rust::cl
     mgr.emit_status(CHANNEL);
 }
 
+/// The chat with yourself. A message typed there is a task. A message sent to someone else is not.
+pub(super) fn is_note_to_self(chat: &str, own_phone: &str, own_lid: &str) -> bool {
+    if chat.contains("status@broadcast") || chat.contains("@g.us") || chat.contains("@broadcast") {
+        return false;
+    }
+    let user = jid_user(chat);
+    if user.is_empty() {
+        return false;
+    }
+    let phone = jid_user(own_phone);
+    let lid = jid_user(own_lid);
+    (!phone.is_empty() && user == phone) || (!lid.is_empty() && user == lid)
+}
+
+/// Live tasks only. An offline history dump is not a new request.
+pub(super) fn whatsapp_message_is_a_task(
+    from_me: bool,
+    chat: &str,
+    own_phone: &str,
+    own_lid: &str,
+    sent_at: i64,
+    now_secs: i64,
+) -> bool {
+    if chat.contains("status@broadcast") {
+        return false;
+    }
+    if sent_at <= 0 {
+        return false;
+    }
+    let age = now_secs.saturating_sub(sent_at);
+    if age > 180 || sent_at > now_secs.saturating_add(120) {
+        return false;
+    }
+    !from_me || is_note_to_self(chat, own_phone, own_lid)
+}
+
 fn accept_message(
     mgr: &GatewayManager,
     generation: u64,
     text: Option<String>,
     from_me: bool,
-    offline: bool,
     sender: String,
     chat: String,
+    own_phone: String,
+    own_lid: String,
     push_name: String,
     message_id: String,
     sent_at: i64,
@@ -254,20 +412,19 @@ fn accept_message(
     if !current(mgr, generation) || !mgr.is_connected(CHANNEL) {
         return;
     }
-    if from_me || offline || chat.contains("status@broadcast") {
-        return;
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    if sent_at > 0 && now.saturating_sub(sent_at) > 120 {
+    let now_secs = (now_ms() / 1000) as i64;
+    if !whatsapp_message_is_a_task(from_me, &chat, &own_phone, &own_lid, sent_at, now_secs) {
         return;
     }
     let Some(text) = text.filter(|value| !value.trim().is_empty()) else {
         return;
     };
-    let sender_id = jid_user(&sender);
+    let phone = jid_user(&own_phone);
+    let sender_id = if is_note_to_self(&chat, &own_phone, &own_lid) && !phone.is_empty() {
+        phone
+    } else {
+        jid_user(&sender)
+    };
     if sender_id.is_empty() {
         return;
     }
@@ -275,7 +432,7 @@ fn accept_message(
     let sender_display = if push_name.is_empty() {
         sender_id.clone()
     } else {
-        format!("{push_name} ({sender_id})")
+        format!("{} ({sender_id})", crate::gateway_connections::plain_person_name(push_name))
     };
     mgr.msg_counter(CHANNEL).fetch_add(1, Ordering::Relaxed);
     mgr.push_inbox(IncomingGatewayMessage {
@@ -300,8 +457,44 @@ fn jid_user(jid: &str) -> String {
     user.split(':').next().unwrap_or(user).trim().to_string()
 }
 
+/// A full WhatsApp chat id, or a phone number saved as the owner.
+pub(super) fn chat_jid(chat_id: &str) -> Result<Jid, String> {
+    let raw = chat_id.trim();
+    if raw.is_empty() {
+        return Err("WhatsApp needs a chat id.".into());
+    }
+    if raw.contains('@') {
+        return Jid::from_str(raw).map_err(|error| format!("WhatsApp chat id is not a phone or chat: {error}"));
+    }
+    let digits: String = raw.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    if digits.len() < 8 || digits.len() > 15 {
+        return Err("WhatsApp needs the phone number or the chat id from the incoming message.".into());
+    }
+    Ok(Jid::pn(digits))
+}
+
+/// Send plain text through the linked device. The caller already checked Connected.
+pub(super) async fn send_text(mgr: &GatewayManager, chat_id: &str, text: &str) -> Result<String, String> {
+    let body = text.trim();
+    if body.is_empty() {
+        return Err("Write the message first.".into());
+    }
+    let jid = chat_jid(chat_id)?;
+    let client = {
+        let slot = mgr.whatsapp_session.lock().unwrap_or_else(|error| error.into_inner());
+        slot.as_ref()
+            .map(|session| session.handle.client())
+            .ok_or_else(|| "WhatsApp is not linked. Scan a code from Linked devices.".to_string())?
+    };
+    client
+        .send_text(jid, body)
+        .await
+        .map_err(|error| format!("WhatsApp send failed: {error}"))?;
+    Ok(format!("Message sent to WhatsApp {chat_id}"))
+}
+
 fn session_db_path() -> Result<String, String> {
-    let dir = crate::util::product_home().join("gateway");
+    let dir = session_dir();
     std::fs::create_dir_all(&dir).map_err(|error| format!("WhatsApp session folder failed: {error}"))?;
     Ok(dir.join("whatsapp.db").to_string_lossy().replace('\\', "/"))
 }

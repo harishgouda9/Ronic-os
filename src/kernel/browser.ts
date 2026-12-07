@@ -20,13 +20,21 @@ import { ensurePrebuilt } from "./prebuiltSkills";
 import { inIndex, rebuildRegistry } from "./skillIndex";
 import { findCatalogMcp, MARKETPLACE_CATALOG } from "./marketplaceCatalog";
 import { applyCurate, applyWorkspaceTool, parseToolFence, workspaceSystem, type ToolBag } from "./workspaceTools";
-import { executionCommitment, frictionReason, normalizeModelLanes, planDelegation, type PlanBot, type PlanGroup } from "./chiefDelegation";
+import { assignManager, clarifiedDelegationGoal, executionCommitment, frictionReason, normalizeModelLanes, planDelegation, type PlanBot, type PlanGroup } from "./chiefDelegation";
+import { dedupMemoryList, exportVaultBundle, parseImportPreview, redactText, type InlineImportFile } from "./memoryPortability";
 import { normalizeUpdateSettings } from "../updates/feed";
+import { workflowDependencies, workflowOrder } from "./workflowGraph";
 
 function quickQuestion(text: string) {
   const value = text.trim();
   if (!value || value.length > 240 || value.startsWith("/")) return false;
-  return !/mcp|composio|skill|plugin|file|folder|command|run |check |list |connect|install|open |read |write |remember|search|wallet|browser|page|diff|git |npm|cargo/.test(value.toLowerCase());
+  const lower = value.toLowerCase();
+  const taskPattern = /mcp|composio|skill|plugin|file|folder|command|run |check |list |connect|install|open |read |write |remember|search|wallet|browser|page|diff|git |npm|cargo|continue|resume|proceed|finish|complete|fix|debug|solve|implement|refactor|explain|summarize|earlier|previous|context|task|step|code|bug|error|update|edit|patch|build|work|status|test|start|show|look|see|find|help|do it|try|please|again/;
+  if (taskPattern.test(lower)) return false;
+  return lower.includes("model")
+    || lower.includes("who are you")
+    || lower.includes("what is your name")
+    || /^(hi|hello|hey|howdy|yo|sup|greetings)\b/.test(lower);
 }
 
 const DEMO_MEMORY_IDS = new Set(["mem_101", "mem_102", "mem_103", "mem_104"]);
@@ -54,6 +62,7 @@ const FLEET: Array<[string, string, string]> = [
   ["github_sentinel", "GitHub-Sentinel", "Local git checkout (stale lock only)"],
   ["middleware_sentinel", "Middleware / API Sentinel", "MCP server error registry"],
 ];
+let previewPin = "";
 let state: Snapshot = load();
 
 function referenceFixture(snap: Snapshot): boolean {
@@ -122,6 +131,7 @@ function repair(snap: Snapshot): Snapshot {
   if (!Array.isArray(snap.memoryRoutes) || snap.memoryRoutes.length === 0) snap.memoryRoutes = fresh.memoryRoutes;
   if (!Array.isArray(snap.botGroups)) snap.botGroups = [];
   if (typeof snap.chiefBotId !== "string") snap.chiefBotId = "";
+  if (snap.teamReports == null || typeof snap.teamReports !== "object" || Array.isArray(snap.teamReports)) snap.teamReports = null;
   if (!Array.isArray(snap.delegationContracts)) snap.delegationContracts = [];
   if (!Array.isArray(snap.delegationReports)) snap.delegationReports = [];
   if (!Array.isArray(snap.gatewayAudits)) snap.gatewayAudits = [];
@@ -140,7 +150,8 @@ function repair(snap: Snapshot): Snapshot {
   if (!Array.isArray(snap.processes)) snap.processes = [];
   if (!snap.license) snap.license = fresh.license;
   if (typeof snap.ledgerMode !== "string") snap.ledgerMode = fresh.ledgerMode;
-  if (typeof snap.walletPinSet !== "boolean") snap.walletPinSet = false;
+  // The preview PIN lives in memory only. A reloaded page does not still have it.
+  snap.walletPinSet = Boolean(previewPin);
   if (!Array.isArray(snap.profiles) || snap.profiles.length === 0) {
     snap.profiles = fresh.profiles;
     snap.activeProfileId = fresh.activeProfileId;
@@ -250,6 +261,7 @@ function workflowYaml(workflow: Workflow): string {
       `    latency_ms: ${node.latencyMs}`,
       `    prompt: ${quote(node.prompt)}`,
     );
+    if (node.dependsOn !== undefined) lines.push(`    depends_on: ${JSON.stringify(node.dependsOn)}`);
     if (node.skillIds?.length) lines.push(`    skills: ${JSON.stringify(node.skillIds)}`);
     if (node.pluginIds?.length) lines.push(`    plugins: ${JSON.stringify(node.pluginIds)}`);
     if (node.mcpServerIds?.length) lines.push(`    mcps: ${JSON.stringify(node.mcpServerIds)}`);
@@ -310,6 +322,13 @@ function parseWorkflowYaml(source: string): Pick<Workflow, "name" | "nodes" | "t
       else if (key === "status" && (value === "pending" || value === "running" || value === "paused" || value === "error" || value === "done")) current.status = value;
       else if (key === "prompt") current.prompt = value;
       else if (key === "latency_ms") current.latencyMs = Number(value) || 0;
+      else if (key === "depends_on") {
+        const dependencies: unknown = JSON.parse(raw.trim());
+        if (!Array.isArray(dependencies) || !dependencies.every((item) => typeof item === "string")) {
+          throw new Error("depends_on must be a JSON string array.");
+        }
+        current.dependsOn = dependencies;
+      }
       else if (key === "skills" || key === "plugins" || key === "mcps") {
         try {
           const arr = JSON.parse(raw.trim());
@@ -346,9 +365,7 @@ function parseWorkflowYaml(source: string): Pick<Workflow, "name" | "nodes" | "t
     else if (key === "paused_at") pausedAtNodeId = scalar(raw);
     else if (key === "triggers" || key === "nodes" || key === "checkpoint") section = key;
   }
-  if (!nodes.length || nodes.length > 200 || nodes.some((node) => !node.id) || new Set(nodes.map((node) => node.id)).size !== nodes.length) {
-    throw new Error("Workflow needs 1–200 steps with unique IDs.");
-  }
+  workflowOrder(nodes);
   for (const node of nodes) if (!node.name) node.name = node.id;
   if (pausedAtNodeId && !nodes.some((node) => node.id === pausedAtNodeId)) throw new Error("paused_at must refer to a workflow step.");
   return { name, nodes, triggers, currentStatus, pausedAtNodeId };
@@ -689,6 +706,30 @@ function nextMember(thread: ChatThread, currentId: string, already: string[]) {
   return next && !already.includes(next.id) ? next : undefined;
 }
 
+function requirePreviewPro() {
+  if (!state.license?.proEntitled) throw new Error("The live wallet is a Ronic Pro feature. Open Plan & setup to upgrade.");
+}
+
+function requirePreviewPin(pin: unknown) {
+  const value = String(pin ?? "").trim();
+  if (!previewPin) throw new Error("Set a wallet PIN on the security tab before this action. There is no default PIN.");
+  if (value !== previewPin) throw new Error("Incorrect wallet PIN.");
+}
+
+function plainBalance(note: string) {
+  return note
+    .replace("sandbox Hyperliquid margin is too low", "The policy ledger has no Hyperliquid margin for this size")
+    .replace("sandbox USDC balance is too low", "The policy ledger does not have that USDC amount")
+    .replace("sandbox card balance is too low", "The policy ledger does not have that card amount")
+    .replace("sandbox INR balance is too low", "The policy ledger does not have that INR amount");
+}
+
+function quantRecordNote(status: string, side: string, pair: string, sizeUsd: number) {
+  if (status === "WORKING") return `${side} ${pair} $${sizeUsd.toFixed(2)} is held for approval. No exchange order was sent.`;
+  if (status === "REJECTED") return `${side} ${pair} $${sizeUsd.toFixed(2)} was rejected by policy. No exchange order was sent.`;
+  return `${side} ${pair} $${sizeUsd.toFixed(2)} is recorded on the policy ledger. No exchange order was sent.`;
+}
+
 function policyOf(amount: number, actor: string, slippage?: number): string {
   const p = state.policy;
   if (p.killswitchEngaged && actor !== "user") return "blocked_killswitch";
@@ -700,8 +741,71 @@ function policyOf(amount: number, actor: string, slippage?: number): string {
   return "auto_signed_by_rust";
 }
 
+function ledgerShortfall(rail: string, amount: number, effect: string): string | null {
+  if (effect === "credit") return null;
+  if (effect !== "spend") return "Unknown ledger effect.";
+  const row = state.balances.find((b) => b.rail === rail);
+  if (!row) return "That rail is not on this ledger.";
+  if (rail === "razorpay_upi") {
+    return row.nativeValue + 1e-6 < amount * 83 ? "sandbox INR balance is too low" : null;
+  }
+  if (rail === "crypto_x402" || rail === "stripe_card" || rail === "hyperliquid_ws") {
+    if (row.nativeValue + 1e-9 < amount) {
+      return rail === "stripe_card"
+        ? "sandbox card balance is too low"
+        : rail === "hyperliquid_ws"
+          ? "sandbox Hyperliquid margin is too low"
+          : "sandbox USDC balance is too low";
+    }
+    return null;
+  }
+  return "That rail cannot move funds on this ledger.";
+}
+
+function railChains(rail: string): string[] | null {
+  if (rail === "hyperliquid_ws") return ["hyperliquid"];
+  if (rail === "stripe_card") return ["stripe", "card"];
+  if (rail === "razorpay_upi") return ["razorpay"];
+  if (rail === "crypto_x402") return ["base", "ethereum", "arbitrum", "polygon", "solana", "optimism", "avalanche", "bsc"];
+  return null;
+}
+
+/** Same rule as the desktop rail cap: no connected account means no cap. */
+function railCapBlock(rail: string, amount: number): string | null {
+  const chains = railChains(rail);
+  if (!chains) return null;
+  const wallets = (state.connectedWallets ?? []).filter((item) => item.status === "active" && chains.includes(item.chain));
+  if (wallets.length === 0) return null;
+  const cap = wallets.reduce((sum, item) => sum + (Number(item.dailyLimitUsd) || 0), 0);
+  const start = Date.now() - 86_400_000;
+  const used = state.transactions.reduce((sum, tx) => {
+    if (tx.rail !== rail || tx.effect !== "spend") return sum;
+    if (tx.policyDecision !== "auto_signed_by_rust" && tx.policyDecision !== "approved_by_user") return sum;
+    if (tx.createdAt < start) return sum;
+    return sum + tx.amountUsd;
+  }, 0);
+  return used + amount > cap + 1e-9 ? "rejected_by_policy: wallet daily spend cap" : null;
+}
+
+function previewBot(botId: string) {
+  if (!botId) return undefined;
+  return state.profiles.find((item) => item.id === botId);
+}
+
+function previewBotSpent(botId: string) {
+  const start = Date.now() - 86_400_000;
+  return state.transactions.reduce((sum, tx) => {
+    if (tx.botProfileId !== botId || tx.actor !== "agent" || tx.effect !== "spend") return sum;
+    if (tx.policyDecision !== "auto_signed_by_rust" && tx.policyDecision !== "approved_by_user") return sum;
+    if (tx.createdAt < start) return sum;
+    return sum + tx.amountUsd;
+  }, 0);
+}
+
 function applyMoney(rail: string, amount: number, effect: string, decision: string, actor = "agent"): string | null {
   if (decision !== "auto_signed_by_rust" && decision !== "approved_by_user") return null;
+  const shortfall = ledgerShortfall(rail, amount, effect);
+  if (shortfall) return shortfall;
   const row = state.balances.find((b) => b.rail === rail);
   if (!row) return "That rail is not on this ledger.";
   if (effect !== "credit" && effect !== "spend") return "Unknown ledger effect.";
@@ -721,7 +825,6 @@ function applyMoney(rail: string, amount: number, effect: string, decision: stri
   const countSpend = actor !== "user";
   if (rail === "razorpay_upi") {
     const cost = amount * 83;
-    if (row.nativeValue + 1e-6 < cost) return "sandbox INR balance is too low";
     row.nativeValue -= cost;
     row.amountUsd = row.nativeValue / 83;
     row.nativeAmount = `₹${Math.round(row.nativeValue)}`;
@@ -729,13 +832,6 @@ function applyMoney(rail: string, amount: number, effect: string, decision: stri
     return null;
   }
   if (rail === "crypto_x402" || rail === "stripe_card" || rail === "hyperliquid_ws") {
-    if (row.nativeValue + 1e-9 < amount) {
-      return rail === "stripe_card"
-        ? "sandbox card balance is too low"
-        : rail === "hyperliquid_ws"
-          ? "sandbox Hyperliquid margin is too low"
-          : "sandbox USDC balance is too low";
-    }
     row.nativeValue -= amount;
     row.amountUsd = row.nativeValue;
     row.nativeAmount = rail === "stripe_card" ? `$${row.nativeValue.toFixed(2)}` : `${row.nativeValue.toFixed(2)} USDC`;
@@ -769,7 +865,7 @@ function redact(text: string) {
     .replace(/(api[_-]?key|secret|token|password)\s*[:=]\s*\S+/gi, "$1=***REDACTED***");
 }
 
-const HISTORY_BUDGET = 12_000;
+const HISTORY_BUDGET = 48_000;
 
 function clipText(text: string, limit: number) {
   const flat = text.replace(/\n/g, " ");
@@ -794,11 +890,30 @@ function browserUserText(prompt: string, attachments: string[]) {
 }
 
 function threadCapsule(steps: Step[]) {
-  const real = steps.filter((step) => step.actionType !== "turn_activity");
-  const goal = real.find((step) => step.role === "user")?.contentMarkdown ?? "";
-  const done = real.filter((step) => step.role === "assistant" || step.role === "tool").slice(-4);
-  const actions = done.map((step) => clipText(step.contentMarkdown, 180)).join(" | ");
-  return `original_goal: ${clipText(goal, 400)}\ncompleted_actions: ${clipText(actions, 800)}\npending_next_steps: continue from the last accepted card`;
+  const real = steps.filter((step) => step.actionType !== "turn_activity" && step.actionType !== "thinking" && step.actionType !== "harness2_pipeline" && step.actionPayload?.progressUpdate !== true);
+  const users = real.filter((step) => step.role === "user").map((step) => step.contentMarkdown);
+  const goal = users[0] ?? "";
+  const followUps = users.slice(1).slice(-3).map((text) => clipText(text, 240));
+  const done = real.filter((step) => step.role === "assistant" || step.role === "tool").slice(-6);
+  const actions = done.map((step) => clipText(step.contentMarkdown, 320)).filter(Boolean).join(" | ");
+  const parts = [`original_goal: ${clipText(goal, 500)}`];
+  if (followUps.length) parts.push(`user_follow_ups: ${clipText(followUps.join(" | "), 700)}`);
+  if (actions) parts.push(`completed_actions: ${clipText(actions, 1800)}`);
+  return parts.join("\n");
+}
+
+function compactHeadTail(text: string, maxLen: number) {
+  if (text.length <= maxLen) return text;
+  const headLen = Math.max(200, Math.floor(maxLen / 3));
+  const tailLen = Math.max(200, maxLen - headLen - 32);
+  return `${text.slice(0, headLen)}\n…[trimmed older tool output]…\n${text.slice(-tailLen)}`;
+}
+
+function sanitizeLegacyCapsule(capsule: string) {
+  return capsule
+    .split("\n")
+    .filter((line) => line.trim() !== "pending_next_steps: continue from the last accepted card")
+    .join("\n");
 }
 
 function foldThread(steps: Step[], system: string, capsule: string): ChatMessage[] {
@@ -810,7 +925,7 @@ function foldThread(steps: Step[], system: string, capsule: string): ChatMessage
     tools = [];
   };
   for (const step of steps) {
-    if (step.actionType === "thinking" || step.actionType === "turn_activity") continue;
+    if (step.actionType === "thinking" || step.actionType === "turn_activity" || step.actionType === "harness2_pipeline" || step.actionPayload?.progressUpdate === true) continue;
     if (step.role === "user") {
       flushTools();
       folded.push({ role: "user", content: step.contentMarkdown });
@@ -824,14 +939,43 @@ function foldThread(steps: Step[], system: string, capsule: string): ChatMessage
   }
   flushTools();
   let total = folded.reduce((sum, message) => sum + message.content.length, 0);
+  if (total > HISTORY_BUDGET && folded.length > 2) {
+    const lastAssistant = folded.map((m) => m.role).lastIndexOf("assistant");
+    for (let i = 0; i < folded.length && total > HISTORY_BUDGET; i += 1) {
+      if (folded[i].role === "assistant" && i !== lastAssistant && folded[i].content.length > 1200) {
+        const before = folded[i].content.length;
+        folded[i].content = compactHeadTail(folded[i].content, 1200);
+        total -= before - folded[i].content.length;
+      }
+    }
+  }
   let dropped = false;
-  while (folded.length > 1 && total > HISTORY_BUDGET) {
+  const droppedNotes: string[] = [];
+  while (folded.length > 2 && total > HISTORY_BUDGET) {
     const removed = folded.shift();
-    total -= removed?.content.length ?? 0;
-    dropped = true;
+    if (removed) {
+      total -= removed.content.length;
+      dropped = true;
+      droppedNotes.push(`- ${removed.role === "user" ? "User" : "Assistant"}: ${clipText(removed.content, 260)}`);
+    }
+  }
+  if (folded.length === 2 && total > HISTORY_BUDGET && folded[0].role === "assistant") {
+    const keep = Math.max(800, HISTORY_BUDGET - folded[1].content.length);
+    if (folded[0].content.length > keep) {
+      droppedNotes.push(`- Assistant: ${clipText(folded[0].content, 260)}`);
+      folded[0].content = compactHeadTail(folded[0].content, keep);
+      dropped = true;
+    }
   }
   let systemText = system;
-  if (dropped && capsule.trim()) systemText += `\n\nEarlier in this thread:\n${capsule.trim()}`;
+  const cleanCapsule = sanitizeLegacyCapsule(capsule).trim();
+  if (dropped) {
+    if (cleanCapsule) systemText += `\n\nEarlier in this thread:\n${cleanCapsule}`;
+    if (droppedNotes.length) {
+      const recentDropped = droppedNotes.slice(-8).join("\n");
+      systemText += cleanCapsule ? `\nDropped earlier turns:\n${recentDropped}` : `\n\nEarlier in this thread:\n${recentDropped}`;
+    }
+  }
   return [{ role: "system", content: systemText }, ...folded];
 }
 
@@ -841,6 +985,7 @@ function delegationBots(): PlanBot[] {
     handle: bot.handle,
     role: bot.role,
     soul: bot.soulMarkdown,
+    engineKind: bot.engineKind,
     allowComputerUse: bot.allowComputerUse,
     allowBrowserUse: bot.allowBrowserUse,
     allowCodeExec: bot.allowCodeExec,
@@ -1416,21 +1561,17 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
       const quick = armedPlan ? false : quickQuestion(composed);
       if (quick) {
         const system = messages.find((item) => item.role === "system");
-        if (system) system.content += "\n\nThis is a short question. Answer in a few sentences. Do not call a tool.";
-        const recent = messages.filter((item) => item.role !== "system").slice(-4);
-        messages.splice(0, messages.length, ...(system ? [system, ...recent] : recent));
+        if (system) system.content += "\n\nThis is a simple greeting or identity question. Answer concisely in a few sentences without calling a tool.";
       }
       const selected = model.upstreamModel || model.label;
       const system = messages.find((item) => item.role === "system");
-      if (system) system.content += `\n\nThis turn is answered only by model id \`${selected}\`. Earlier assistant text in this chat may be from a different model. Do not adopt that model's name. If asked which model you are, answer with \`${selected}\`.`;
-      for (const item of messages) {
-        if (item.role === "assistant" && !item.content.startsWith("[Earlier reply")) item.content = `[Earlier reply, not from ${selected}]\n${item.content}`;
-      }
+      if (system) system.content += `\n\nThis turn is answered by model id \`${selected}\`. Earlier assistant messages in this thread are part of this session's prior work (they may have been generated by a previously selected model). Continue seamlessly from all prior context and tool outputs without repeating already completed steps, and if asked which model you are, answer with \`${selected}\`.`;
       if (armedPlan) await showLivePreview();
       try {
         let result = await completeChat(model, messages, quick ? "default" : effort, !quick);
         let lastText = "";
         let toolsRan = false;
+        let unfinishedThoughts = 0;
         for (let round = 0; round < (quick ? 1 : 16); round += 1) {
           if (result.thinking.trim()) {
             step({ role: "assistant", modelUsed: model.label, contentMarkdown: result.thinking.trim(), actionType: "thinking" });
@@ -1448,16 +1589,15 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
               : [];
           if (!calls.length) {
             let text = result.text.trim();
+            if (!text && result.thinking.trim() && !toolsRan && unfinishedThoughts < 2) {
+              unfinishedThoughts += 1;
+              messages.push({ role: "assistant", content: result.thinking.trim() });
+              messages.push({ role: "user", content: "That reply was only a private thought. Call the tool now, or write the complete answer to the user. Do not stop after another thought." });
+              result = await completeChat(model, messages, effort, true);
+              continue;
+            }
             if (!text && toolsRan) {
               messages.push({ role: "user", content: "Please provide your complete, final response to the user based on the tool results above. Explain clearly what you did, what was found, and any next steps." });
-              try {
-                const syn = await completeChat(model, messages, effort, false);
-                if (syn.text.trim()) text = syn.text.trim();
-              } catch {
-                /* ignore error on fallback synthesis */
-              }
-            } else if (!text && result.thinking.trim()) {
-              messages.push({ role: "user", content: "Please provide your complete response to the user based on your thought process above." });
               try {
                 const syn = await completeChat(model, messages, effort, false);
                 if (syn.text.trim()) text = syn.text.trim();
@@ -1472,7 +1612,7 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
             } else if (toolsRan) {
               lastText = "Finished executing the requested tools. Please check the steps above.";
             } else if (result.thinking.trim()) {
-              lastText = "I have processed your request. Please let me know if you would like me to proceed or need more information.";
+              lastText = result.thinking.trim();
             }
             break;
           }
@@ -1480,6 +1620,7 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
           if (result.text.trim()) lastText = result.text.trim();
           const assistantContent = result.text.trim() || `Calling tools: ${calls.map((c) => c.name).join(", ")}`;
           messages.push({ role: "assistant", content: assistantContent, toolCalls: calls });
+          let finalizedText = "";
           for (const call of calls) {
             let args: Record<string, unknown> = {};
             try { args = JSON.parse(call.arguments || "{}") as Record<string, unknown>; } catch { args = {}; }
@@ -1487,7 +1628,22 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
             noteActivity(bit ? `${call.name} · ${String(bit).slice(0, 56)}` : call.name);
             const output = applyWorkspaceTool(bag, call.name, args, () => nid("mem"));
             writeBag(bag);
-            if (call.name === "connect_mcp") {
+            if (call.name === "send_message") {
+              const mode = String(args.mode ?? "update").trim().toLowerCase() === "final" ? "final" : "update";
+              const msgText = String(args.text ?? "").trim();
+              if (mode === "final" && msgText) {
+                finalizedText = msgText;
+              } else if (msgText) {
+                step({
+                  role: "assistant",
+                  modelUsed: model.label,
+                  contentMarkdown: msgText,
+                  actionType: "message",
+                  actionPayload: { progressUpdate: true },
+                });
+                noteActivity(`Update · ${msgText.slice(0, 64)}`);
+              }
+            } else if (call.name === "connect_mcp") {
               const reqName = String(args.name ?? args.server ?? "").trim();
               const matched = findCatalogMcp({ name: reqName });
               const reqUrl = String(args.url ?? args.endpoint ?? matched?.mcpConfig?.url ?? "").trim();
@@ -1523,6 +1679,11 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
               });
             }
             messages.push({ role: "tool", content: output, toolCallId: call.id, name: call.name });
+            if (finalizedText) break;
+          }
+          if (finalizedText) {
+            lastText = finalizedText;
+            break;
           }
           if (round === 15) {
             messages.push({ role: "user", content: "Please provide your final response to the user based on the tool results above. Explain clearly what you did, what was found, and any next steps." });
@@ -1793,6 +1954,141 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
       if (engineId === "obsidian_khoj") return ok("Browser preview cannot read desktop files. Open the desktop app to refresh the Obsidian vault.");
       return ok("driver not attached");
     }
+    case "discover_memory_sources":
+      return {
+        ...ok("Scanning local harness folders requires the desktop app. Upload or paste memory files below."),
+        payload: { sources: [] },
+      };
+    case "preview_memory_import": {
+      const inlineRaw = Array.isArray(a.inlineFiles) ? a.inlineFiles : [];
+      const inlineFiles: InlineImportFile[] = inlineRaw.flatMap((entry) => {
+        if (!entry || typeof entry !== "object") return [];
+        const rec = entry as { name?: unknown; content?: unknown };
+        if (typeof rec.name !== "string" || typeof rec.content !== "string") return [];
+        return [{ name: rec.name, content: rec.content }];
+      });
+      const mode = String(a.mode ?? "atomic") === "notes" ? "notes" : "atomic";
+      const preview = parseImportPreview(
+        state.memories,
+        state.curated ?? [],
+        inlineFiles,
+        String(a.rawText ?? ""),
+        String(a.sourceHint ?? "auto"),
+        mode,
+      );
+      return { ...ok(null), payload: preview };
+    }
+    case "import_memories": {
+      const list = Array.isArray(a.candidates) ? a.candidates : [];
+      const rawBot = typeof a.targetBotId === "string" ? a.targetBotId.trim() : "";
+      const scopedBotId = !rawBot || rawBot === "global" || rawBot === "Workspace default" ? null : rawBot;
+      const policy = String(a.conflictPolicy ?? "skip").toLowerCase();
+      let added = 0;
+      let updated = 0;
+      let skipped = 0;
+      let curatedAdded = 0;
+      let curatedSkipped = 0;
+      let secretsScrubbed = 0;
+      if (!Array.isArray(state.curated)) state.curated = [];
+      for (const rawItem of list) {
+        if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+        const item = Object.entries(rawItem).reduce<Record<string, unknown>>((acc, [k, v]) => {
+          acc[k] = v;
+          return acc;
+        }, {});
+        const rawTitle = String(item.title ?? "").trim();
+        const rawBody = String(item.content ?? "").trim();
+        if (!rawTitle || !rawBody) { skipped += 1; continue; }
+        const t = redactText(rawTitle);
+        const b = redactText(rawBody);
+        secretsScrubbed += t.scrubbed + b.scrubbed;
+        const kind = String(item.kind ?? "note");
+        if (kind === "curated_user" || kind === "curated_memory") {
+          const res = applyCurate(
+            state.curated,
+            kind === "curated_user" ? "user" : "memory",
+            "add",
+            "",
+            b.text.replace(/[\r\n]+/g, " "),
+            scopedBotId ?? state.activeProfileId,
+            () => nid("cur"),
+          );
+          if (res.ok) { state.curated = res.entries; curatedAdded += 1; } else { curatedSkipped += 1; }
+          continue;
+        }
+        const normBody = b.text.split(/\s+/).join(" ").toLowerCase();
+        const exactBody = state.memories.some((m) => !m.invalidAt && m.contentMarkdown.trim().split(/\s+/).join(" ").toLowerCase() === normBody);
+        if (policy !== "keep_both" && exactBody) { skipped += 1; continue; }
+        const match = state.memories.find((m) => !m.invalidAt && m.title.trim().toLowerCase() === t.text.toLowerCase() && (m.scopedBotId ?? null) === scopedBotId);
+        if (match && policy === "skip") { skipped += 1; continue; }
+        const harness = String(item.harness ?? "workspace").toLowerCase().replace(/[^a-z0-9_-]+/g, "_") || "workspace";
+        const links = Array.isArray(item.links) ? item.links.filter((l): l is string => typeof l === "string" && Boolean(l.trim())) : [];
+        if (match && policy === "update") {
+          match.contentMarkdown = b.text;
+          match.sourceType = `import:${harness}`;
+          match.wikilinks = links;
+          match.updatedAt = Date.now();
+          updated += 1;
+        } else {
+          state.memories.unshift({
+            id: nid("mem"),
+            title: t.text.slice(0, 120),
+            contentMarkdown: b.text,
+            sourceType: `import:${harness}`,
+            scopedBotId,
+            filePathOrUri: `import://${harness}`,
+            wikilinks: links,
+            updatedAt: Date.now(),
+            engineOrigin: state.memoryRoute.engineId || "mem0_builtin",
+            syncedEngines: [],
+            validFrom: Date.now(),
+            invalidAt: null,
+            relations: links.map((target) => ({ relation: "RELATES", target })),
+          });
+          added += 1;
+        }
+      }
+      return {
+        ...ok(`Imported memories: ${added + curatedAdded} added, ${updated} updated, ${skipped + curatedSkipped} skipped.`),
+        payload: { added, updated, skipped, curatedAdded, curatedSkipped, secretsScrubbed },
+      };
+    }
+    case "export_memories_bundle": {
+      const format = String(a.format ?? "json") === "markdown" ? "markdown" : "json";
+      const includeCurated = a.includeCurated !== false;
+      const bundle = exportVaultBundle(state.memories, state.curated ?? [], format, includeCurated);
+      return { ...ok(`Prepared ${bundle.filename} (${bundle.count} items).`), payload: bundle };
+    }
+    case "push_memories_to_workspace":
+      return {
+        ...ok("Writing rule files to a local project folder requires the desktop app."),
+        payload: { written: [], count: 0 },
+      };
+    case "maintain_memory_vault": {
+      const action = String(a.action ?? "");
+      if (action === "dedup") {
+        const res = dedupMemoryList(state.memories);
+        state.memories = res.kept;
+        return {
+          ...ok(res.removed === 0 ? "No duplicate notes found." : `Removed ${res.removed} duplicate note${res.removed === 1 ? "" : "s"}.`),
+          payload: { removed: res.removed },
+        };
+      }
+      if (action === "clear_source") {
+        const src = String(a.sourceType ?? "").trim();
+        const before = state.memories.length;
+        state.memories = state.memories.filter((m) => m.sourceType !== src);
+        const removed = before - state.memories.length;
+        return { ...ok(`Cleared ${removed} memory note${removed === 1 ? "" : "s"} from ${src}.`), payload: { removed } };
+      }
+      if (action === "purge_invalid") {
+        const before = state.memories.length;
+        state.memories = state.memories.filter((m) => !m.invalidAt);
+        const removed = before - state.memories.length;
+        return { ...ok(`Purged ${removed} archived memory row${removed === 1 ? "" : "s"}.`), payload: { removed } };
+      }
+      return ok("Unknown maintenance action.");
+    }
     case "save_skill":
       return ok(saveSkill(state, a.draft ?? a.skill ?? {}));
     case "toggle_skill":
@@ -1823,6 +2119,12 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
       return ok(trustMcp(state, String(a.id ?? "")));
     case "remove_mcp":
       return ok(removeMcp(state, String(a.id ?? "")));
+    case "composio_connected_accounts":
+    case "composio_browse":
+    case "composio_connect_app":
+      throw new Error("Composio connects in the desktop app.");
+    case "provider_http":
+      throw new Error("This provider check runs in the desktop app.");
     case "scan_project_plugins":
       return ok("Project folders are scanned by the desktop shell.");
     case "install_market":
@@ -1840,17 +2142,37 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
     case "connect_mcp_server": {
       const name = String(a.name ?? "").trim();
       const secret = String(a.secret ?? "").trim();
-      if (name && (a.url || a.command) && !state.mcpServers.some((s) => s.name.toLowerCase() === name.toLowerCase() || s.id === name)) {
+      const catalog = findCatalogMcp({ name });
+      let url = String(a.url ?? "").trim();
+      let command = String(a.command ?? "").trim();
+      let args = Array.isArray(a.args) ? a.args.map(String) : [];
+      let transport = String(a.transport ?? "");
+      let savedName = name;
+      let savedId = "";
+      if (catalog?.mcpConfig) {
+        savedName = catalog.name;
+        savedId = catalog.id;
+        if (!url && !command) {
+          url = catalog.mcpConfig.url;
+          command = catalog.mcpConfig.command;
+          args = catalog.mcpConfig.args;
+          transport = catalog.mcpConfig.transport;
+        } else if (!transport) {
+          transport = catalog.mcpConfig.transport;
+        }
+      }
+      if (savedName && (url || command) && !state.mcpServers.some((s) => s.name.toLowerCase() === savedName.toLowerCase() || s.id === savedId || s.id === name)) {
         saveMcp(state, {
-          name,
-          transport: String(a.transport ?? (a.url ? "sse" : "stdio")),
-          command: String(a.command ?? ""),
-          args: Array.isArray(a.args) ? a.args.map(String) : [],
-          url: String(a.url ?? ""),
+          id: savedId || undefined,
+          name: savedName,
+          transport: transport || (url ? "sse" : "stdio"),
+          command,
+          args,
+          url,
           secret,
         });
       }
-      return ok(connectMcp(state, name, secret));
+      return ok(connectMcp(state, savedName || name, secret));
     }
     case "probe_local_tool":
       throw new Error("Docker and folder checks run in the desktop app. The browser preview does not mark a server connected.");
@@ -1861,12 +2183,22 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
       throw new Error("Wallet reads run in the desktop app. The browser preview does not invent a balance.");
     case "assign_bot_spend":
       throw new Error("Bot budgets are saved in the desktop app against a verified wallet balance.");
-    case "set_wallet_pin":
+    case "set_wallet_pin": {
+      const pin = String(a.pin ?? "").trim();
+      const current = String(a.current ?? "").trim();
+      if (!/^\d{4,8}$/.test(pin)) throw new Error("Use a 4 to 8 digit PIN. There is no default PIN.");
+      if (previewPin && current !== previewPin) throw new Error("The current PIN does not match.");
+      previewPin = pin;
+      state.walletPinSet = true;
+      return ok("Wallet PIN saved. There is no default PIN.");
+    }
     case "check_wallet_pin":
-      throw new Error("Set a wallet PIN in the desktop app. There is no default PIN.");
+      requirePreviewPin(a.pin);
+      return ok("PIN accepted.");
     case "add_sandbox_funds":
       throw new Error("Sandbox faucet is disabled. Connect a wallet and refresh its on-chain balance.");
     case "set_policy":
+      requirePreviewPin(a.pin);
       state.policy = {
         maxPerTxUsd: a.maxPerTxUsd,
         dailyCapUsd: a.dailyCapUsd,
@@ -1875,28 +2207,147 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
         killswitchEngaged: a.killswitchEngaged,
         whitelisted: state.policy.whitelisted,
       };
-      return ok(a.killswitchEngaged ? "Kill switch is on." : "Policy saved.");
+      return ok(a.killswitchEngaged ? "Kill switch is on. Agent spends and trades are blocked." : "Policy saved.");
     case "wallet_tx": {
-      if (state.settings.liveRails) return ok("Turn live rails off. This preview will not send a real charge.");
-      const r = a.request;
-      const decision = policyOf(r.amountUsd, r.actor, r.slippageBps);
-      const blocked = applyMoney(r.rail, r.amountUsd, r.effect, decision, String(r.actor ?? "agent"));
-      if (blocked) return ok(blocked);
-      pushTx({ ...r, policyDecision: decision });
-      return ok(decision);
+      requirePreviewPro();
+      const request = (a.request && typeof a.request === "object" ? a.request : a) as Record<string, any>;
+      requirePreviewPin(request.pin);
+      if (String(request.effect ?? "").trim() !== "spend") {
+        throw new Error("Wallet credits are closed. Connect an address and refresh its balance.");
+      }
+      const amount = Number(request.amountUsd);
+      const actor = String(request.actor ?? "user");
+      const rail = String(request.rail ?? "");
+      const slippage = request.slippageBps == null || request.slippageBps === "" ? undefined : Number(request.slippageBps);
+      const decision = policyOf(amount, actor, slippage);
+      const row = {
+        botProfileId: String(request.botProfileId ?? "") || null,
+        rail,
+        amountUsd: amount,
+        nativeAmount: String(request.nativeAmount ?? ""),
+        counterparty: String(request.counterparty ?? ""),
+        purpose: String(request.purpose ?? ""),
+        actor,
+        effect: "spend",
+      };
+      if (decision === "blocked_killswitch" || decision === "rejected_by_policy") {
+        pushTx({ ...row, policyDecision: decision });
+        return ok(`${decision}: no funds moved. No chain transfer was broadcast.`);
+      }
+      if (decision === "pending_approval") {
+        const tx = pushTx({ ...row, policyDecision: "pending_approval" });
+        return ok(`pending_approval:${tx.id}: waiting for one-click review. No chain transfer was broadcast.`);
+      }
+      const blocked = applyMoney(rail, amount, "spend", decision, actor);
+      if (blocked) throw new Error(`${plainBalance(blocked)}. No chain transfer was broadcast.`);
+      pushTx({ ...row, policyDecision: decision });
+      return ok("Recorded on the policy ledger. No chain transfer was broadcast.");
+    }
+    case "quant_dispatch": {
+      requirePreviewPro();
+      requirePreviewPin(a.pin);
+      const pair = String(a.pair ?? "").trim();
+      const side = String(a.side ?? "").trim().toUpperCase();
+      const size = Number(a.sizeUsd);
+      const analyst = String(a.analyst ?? "").trim() || "you";
+      const thesis = String(a.thesis ?? "");
+      if (!pair) return ok("pair is required. No exchange order was sent.");
+      if (!Number.isFinite(size) || size <= 0) return ok("order size must be a positive number. No exchange order was sent.");
+      if (side !== "LONG" && side !== "SHORT" && side !== "ARB_SPREAD") return ok("side must be LONG, SHORT, or ARB_SPREAD. No exchange order was sent.");
+      const mode = state.ledgerMode === "live_signer" ? "live_signer" : "sandbox";
+      // The desktop signal command passes an empty bot id. A caller that sends one is checked the same way settle checks an agent spend.
+      const botId = String(a.botProfileId ?? "").trim();
+      const bot = previewBot(botId);
+      let decision = policyOf(size, "agent");
+      const row = {
+        botProfileId: bot?.id ?? (botId || null),
+        rail: "hyperliquid_ws",
+        amountUsd: size,
+        nativeAmount: `$${size.toFixed(2)} USDC (${side})`,
+        counterparty: pair,
+        purpose: thesis,
+        actor: "agent",
+        effect: "spend",
+      };
+      let status = "REJECTED";
+      let reference = `${decision}: no funds moved`;
+      const open = decision !== "rejected_by_policy" && decision !== "blocked_killswitch";
+      if (open && bot?.walletFrozen) {
+        reference = "rejected_circuit_breaker: this bot's wallet is frozen by the operator";
+        pushTx({ ...row, policyDecision: "rejected_circuit_breaker" });
+      } else if (open && botId && !bot) {
+        reference = "unknown bot";
+      } else {
+        if (open && bot && previewBotSpent(bot.id) + size > (bot.dailyWalletLimitUsd ?? 0) + 1e-9) decision = "rejected_by_policy";
+        if (decision === "rejected_by_policy" || decision === "blocked_killswitch") {
+          reference = `${decision}: no funds moved`;
+          pushTx({ ...row, policyDecision: decision });
+        } else {
+          const cap = railCapBlock("hyperliquid_ws", size);
+          if (cap) {
+            reference = cap;
+            pushTx({ ...row, policyDecision: "rejected_by_policy" });
+          } else if (decision === "pending_approval") {
+            const shortfall = ledgerShortfall("hyperliquid_ws", size, "spend");
+            if (shortfall) {
+              reference = plainBalance(shortfall);
+              pushTx({ ...row, policyDecision: "rejected_by_policy" });
+            } else {
+              status = "WORKING";
+              const tx = pushTx({ ...row, policyDecision: "pending_approval" });
+              reference = `pending_approval:${tx.id}`;
+            }
+          } else if (decision === "auto_signed_by_rust") {
+            const blocked = applyMoney("hyperliquid_ws", size, "spend", decision, "agent");
+            if (blocked) {
+              reference = plainBalance(blocked);
+            } else {
+              status = mode === "live_signer" ? "FILLED" : "SIMULATED";
+              const tx = pushTx({ ...row, policyDecision: decision });
+              reference = `auto_signed_by_rust · ${tx.txHashOrRef}`;
+            }
+          } else {
+            pushTx({ ...row, policyDecision: decision });
+          }
+        }
+      }
+      if (!Array.isArray(state.quantOrders)) state.quantOrders = [];
+      state.quantOrders.unshift({
+        id: nid("ord"),
+        createdAt: Date.now(),
+        pair,
+        analyst,
+        thesis,
+        side,
+        sizeUsd: size,
+        wsLatencyMs: 0,
+        rebateUsd: 0,
+        status,
+        mode,
+        botHandle: "you",
+        reference,
+      });
+      if (reference === "unknown bot") return ok("unknown bot. No exchange order was sent.");
+      const internal = reference.startsWith("rejected_") || reference.startsWith("blocked_") || reference.includes("no funds moved");
+      if (status === "REJECTED" && !internal) return ok(`${reference}. No exchange order was sent.`);
+      return ok(quantRecordNote(status, side, pair, size));
     }
     case "review_tx": {
+      requirePreviewPin(a.pin);
       const tx = state.transactions.find((t) => t.id === a.txId);
-      if (!tx || tx.policyDecision !== "pending_approval") return ok("Nothing pending.");
+      if (!tx || tx.policyDecision !== "pending_approval") return ok("Nothing pending. No chain transfer was broadcast.");
+      const order = (state.quantOrders ?? []).find((item) => item.status === "WORKING" && item.reference === `pending_approval:${String(a.txId)}`);
       if (!a.approve) {
         tx.policyDecision = "rejected_by_user";
-        return ok("rejected_by_user");
+        if (order) order.status = "REJECTED";
+        return ok("rejected_by_user. No chain transfer was broadcast.");
       }
       const blocked = applyMoney(tx.rail, tx.amountUsd, tx.effect === "credit" ? "credit" : "spend", "approved_by_user", tx.actor || "agent");
-      if (blocked) return ok(blocked);
+      if (blocked) return ok(`${plainBalance(blocked)}. No chain transfer was broadcast.`);
       tx.policyDecision = "approved_by_user";
       tx.txHashOrRef = nid("sandbox");
-      return ok("approved_by_user");
+      if (order) order.status = state.ledgerMode === "live_signer" ? "FILLED" : "SIMULATED";
+      return ok("approved_by_user. No chain transfer was broadcast.");
     }
     case "refresh_workspace": {
       let released = 0;
@@ -2352,10 +2803,102 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
         note.relations = relations;
         return ok(action === "unlink" ? `Removed the link to "${target}". The note was not changed.` : `Linked "${note.title}" to "${target}" (${relation}). The note was not changed.`);
       }
-      return { ...ok("Vault search runs in the desktop app."), payload: { hits: [], events: [] } };
+      if (action === "search") {
+        const query = String(a.query ?? "").trim().toLowerCase();
+        const terms = query.split(/[^a-z0-9_]+/).filter((t) => t.length >= 2);
+        const hits = state.memories
+          .filter((item) => !item.invalidAt)
+          .map((item) => {
+            const relText = (item.relations ?? []).map((r) => `${r.relation} ${r.target}`).join(" ");
+            const titleLower = item.title.toLowerCase();
+            const bodyLower = `${item.contentMarkdown}\n${relText}\n${item.wikilinks.join(" ")}`.toLowerCase();
+            let hitWeight = 0;
+            for (const term of terms) {
+              if (titleLower.includes(term)) hitWeight += 2;
+              else if (bodyLower.includes(term)) hitWeight += 1;
+            }
+            const score = terms.length ? Math.min(1, hitWeight / (terms.length * 1.5)) : 0;
+            return { id: item.id, title: item.title, content: item.contentMarkdown.slice(0, 280), score, relations: item.relations ?? [] };
+          })
+          .filter((hit) => hit.score > 0.05)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 20);
+        const neighbors = hits.slice(0, 5).flatMap((hit) =>
+          hit.relations.map((rel) => {
+            const linked = state.memories.find((m) => m.title.toLowerCase() === rel.target.toLowerCase());
+            return { source: hit.title, relation: rel.relation, target: rel.target, excerpt: linked?.contentMarkdown.slice(0, 140) ?? "" };
+          }),
+        );
+        return { ...ok("Searched the preview vault."), payload: { hits, neighbors, events: [] } };
+      }
+      if (action === "extract") {
+        const raw = String(a.content ?? "").trim();
+        const scopeRaw = String(a.target ?? "").trim();
+        const scopedBotId = !scopeRaw || scopeRaw === "global" || scopeRaw === "Workspace default"
+          ? null
+          : state.profiles.find((p) => p.id === scopeRaw || p.handle.toLowerCase() === scopeRaw.toLowerCase())?.id ?? null;
+        const lines = raw.split(/\r?\n|(?<=[.?!])\s+/).map((s) => s.replace(/^[-*•\d.]+\s*/, "").trim()).filter((s) => s.length >= 14 && !s.endsWith("?"));
+        let added = 0;
+        let updated = 0;
+        let skipped = 0;
+        for (const fact of lines.slice(0, 25)) {
+          const title = fact.includes(":") && fact.indexOf(":") < 42 && !fact.includes("://")
+            ? fact.slice(0, fact.indexOf(":")).trim()
+            : fact.split(/\s+/).slice(0, 6).join(" ").slice(0, 58);
+          const links = [...fact.matchAll(/\[\[(.+?)\]\]/g)].map((m) => m[1]);
+          const existing = state.memories.find((m) => m.title.toLowerCase() === title.toLowerCase() && (m.scopedBotId ?? null) === scopedBotId);
+          if (existing) {
+            if (existing.contentMarkdown.trim().toLowerCase() === fact.toLowerCase()) {
+              skipped += 1;
+            } else {
+              existing.contentMarkdown = fact;
+              existing.wikilinks = links;
+              existing.updatedAt = Date.now();
+              updated += 1;
+            }
+          } else {
+            state.memories.unshift({
+              id: nid("mem"),
+              title,
+              contentMarkdown: fact,
+              sourceType: "smart_extract",
+              scopedBotId,
+              filePathOrUri: "",
+              wikilinks: links,
+              updatedAt: Date.now(),
+              engineOrigin: state.memoryRoute.engineId || "mem0_builtin",
+              syncedEngines: [],
+              validFrom: Date.now(),
+              invalidAt: null,
+              relations: [],
+            });
+            added += 1;
+          }
+        }
+        return { ...ok(`Extracted in preview: ${added} added, ${updated} updated, ${skipped} deduped.`), payload: { added, updated, skipped, usedModel: false } };
+      }
+      return { ...ok("Vault search runs in the desktop app."), payload: { hits: [], neighbors: [], events: [] } };
     }
     case "workspace_git": {
       const action = String(a.action ?? "");
+      if (action === "list_agents") {
+        const agents = [
+          { id: "claude", label: "Claude Code CLI", protocol: "cli" },
+          { id: "codex", label: "Codex CLI", protocol: "cli" },
+          { id: "opencode", label: "OpenCode CLI", protocol: "cli" },
+          { id: "gemini", label: "Gemini CLI", protocol: "cli" },
+          { id: "aider", label: "Aider", protocol: "cli" },
+          { id: "cursor", label: "Cursor Agent", protocol: "acp" },
+          { id: "vscode", label: "VS Code / GitHub Copilot", protocol: "acp" },
+          { id: "qwen", label: "Qwen Code", protocol: "acp" },
+          { id: "kilo", label: "Kilo Code", protocol: "acp" },
+          { id: "vibe", label: "Mistral Vibe", protocol: "acp" },
+        ].map((agent) => ({ ...agent, ready: false, custom: false, configured: false, syncsContext: false, command: "", executable: "", args: [] }));
+        return { ...ok(null), payload: { agents, defaultAgent: state.ideAgent || "claude" } };
+      }
+      if (["dispatch", "write_file", "create_file", "save_agent", "remove_agent"].includes(action)) {
+        return { ...ok("This action runs in the Ronic OS desktop app."), payload: null };
+      }
       if (action === "cancel") {
         return { ...ok("Stopped coding agent preview."), payload: { cancelled: true } };
       }
@@ -2434,6 +2977,7 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
       if (!wf) return ok("Missing workflow.");
       const prevNodes = wf.nodes;
       if (a.patch.nodes) {
+        workflowOrder(a.patch.nodes);
         wf.nodes = a.patch.nodes;
       } else if (a.patch.yamlSource) {
         const parsed = parseWorkflowYaml(String(a.patch.yamlSource));
@@ -2457,7 +3001,7 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
       if (a.patch.currentStatus) wf.currentStatus = a.patch.currentStatus;
       if (a.patch.schedule !== undefined) {
         const schedule = String(a.patch.schedule ?? "").trim();
-        wf.triggers = wf.triggers.filter((trigger) => !/^(daily |every |cron:|schedule:)/i.test(trigger));
+        wf.triggers = wf.triggers.filter((trigger) => !/^(daily |every |cron:|cron |schedule:|dow |once |webhook$)/i.test(trigger));
         if (schedule) wf.triggers.unshift(schedule);
         wf.lastFiredAt = 0;
       }
@@ -2493,8 +3037,14 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
       const wf = state.workflows.find((w) => w.id === a.id);
       if (!wf) return ok("Missing workflow.");
       const only = String(a.nodeId ?? a.node_id ?? "");
-      const targets = only ? wf.nodes.filter((n) => n.id === only) : wf.nodes;
+      const order = workflowOrder(wf.nodes);
+      const targets = only ? order.filter((n) => n.id === only) : order;
       if (only && targets.length === 0) return ok("Missing step.");
+      if (only) {
+        const input = workflowDependencies(wf.nodes, wf.nodes.findIndex((node) => node.id === only))
+          .find((id) => wf.nodes.some((node) => node.id === id && node.status !== "done"));
+        if (input !== undefined) throw new Error(`Complete prerequisite '${input}' before running step '${only}'.`);
+      }
       if (!only && wf.nodes.length > 0) {
         wf.checkpoint = {};
         wf.nodes.forEach((n) => {
@@ -2526,7 +3076,7 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
       const wf = state.workflows.find((w) => w.id === a.id);
       if (wf) {
         const targetNodeId = a.nodeId ?? a.node_id;
-        const node = targetNodeId ? wf.nodes.find((n) => n.id === targetNodeId) : wf.nodes.find((n) => n.status !== "done");
+        const node = targetNodeId ? wf.nodes.find((n) => n.id === targetNodeId) : workflowOrder(wf.nodes).find((n) => n.status !== "done");
         if (node) {
           node.status = "paused";
           wf.pausedAtNodeId = node.id;
@@ -2545,7 +3095,7 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
     case "resume_workflow": {
       const wf = state.workflows.find((w) => w.id === a.id);
       if (wf) {
-        wf.nodes.forEach((n) => {
+        workflowOrder(wf.nodes).forEach((n) => {
           if (n.status !== "done") n.status = "done";
         });
         wf.currentStatus = "completed";
@@ -2697,6 +3247,19 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
       }
       return ok(note);
     }
+    case "set_team_reports": {
+      const incoming = a.reports && typeof a.reports === "object" ? a.reports as Record<string, string> : {};
+      const ids = new Set(state.profiles.map((bot) => bot.id));
+      let next: Record<string, string> = {};
+      for (const [botId, managerId] of Object.entries(incoming)) {
+        if (!ids.has(botId) || !ids.has(String(managerId))) return ok("That bot does not exist.");
+        const placed = assignManager(next, botId, String(managerId));
+        if (!placed.ok) return ok(placed.error);
+        next = placed.reports;
+      }
+      state.teamReports = next;
+      return ok("Team updated.");
+    }
     case "appoint_chief_officer": {
       const botId = String(a.botId ?? "").trim();
       if (!botId) {
@@ -2711,6 +3274,7 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
       const issuerBotId = String(a.issuerBotId ?? "");
       const groupId = String(a.groupId ?? "");
       const objective = String(a.objective ?? "");
+      const assigneeBotId = String(a.assigneeBotId ?? "");
       const group = groupId ? state.botGroups.find((item) => item.id === groupId) : undefined;
       if (groupId && !group) return ok("Group not found.");
       const planGroup: PlanGroup | null = group
@@ -2718,12 +3282,14 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
         : null;
       if (!state.delegationContracts) state.delegationContracts = [];
       if (!state.delegationReports) state.delegationReports = [];
-      const planned = planDelegation(objective, issuerBotId, state.chiefBotId || "", planGroup, delegationBots());
+      const planned = planDelegation(objective, issuerBotId, state.chiefBotId || "", planGroup, delegationBots(), assigneeBotId);
       if (!planned.ok) return ok(planned.error);
       const now = Date.now();
       const issuer = issuerBotId;
+      const contractIds: string[] = [];
       for (const plan of planned.plans) {
         const id = nid("ctr");
+        contractIds.push(id);
         const commitment = executionCommitment(id, plan.subGoal, plan.scopes);
         state.delegationContracts.unshift({
           id,
@@ -2756,14 +3322,18 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
           createdAt: now,
         });
       }
-      state.delegationContracts = state.delegationContracts.slice(0, 40);
+      state.delegationContracts = [
+        ...state.delegationContracts.filter((contract) => contract.status !== "verified_complete"),
+        ...state.delegationContracts.filter((contract) => contract.status === "verified_complete").slice(0, 40),
+      ];
       state.delegationReports = state.delegationReports.slice(0, 40);
-      return ok(planned.toast);
+      return ok(planned.toast, { contractIds });
     }
     case "resolve_delegation_friction": {
       const id = String(a.contractId ?? "");
       const note = String(a.note ?? "").trim();
       if ([...note].length < 8) return ok("Add a clarification of at least 8 characters.");
+      if ([...note].length > 4000) return ok("That clarification is too long.");
       if (!state.delegationContracts) state.delegationContracts = [];
       if (!state.delegationReports) state.delegationReports = [];
       const contract = state.delegationContracts.find((item) => item.id === id);
@@ -2777,7 +3347,8 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
         state.delegationReports.unshift({ id: nid("rep"), contractId: id, fromBotId: contract.assigneeBotId, toBotId: contract.issuerBotId, reportType: "cognitive_friction_challenge", summary: reason, commitment: contract.commitment, createdAt: now });
         return ok(`Still waiting on a decision: ${reason}`);
       }
-      contract.subGoal = `${contract.subGoal} Clarification: ${note}`;
+      if (!state.profiles.some((bot) => bot.id === contract.assigneeBotId)) return ok("The assignee no longer exists.");
+      contract.subGoal = clarifiedDelegationGoal(contract.subGoal, note);
       contract.status = "in_progress";
       contract.frictionReason = "";
       contract.commitment = executionCommitment(contract.id, contract.subGoal, contract.scopes);
@@ -2803,11 +3374,15 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
     }
     case "handle_mobile_chief_command":
       return ok("Phone commands run in the desktop app, and only after that channel is connected.");
+    case "handle_phone_control":
+      return ok("Halt, resume, and wallet review run in the desktop app after the channel owner is saved.");
     case "snapshot_poll":
       return ok(null);
     case "license_status":
       return ok(`License ${state.license?.status ?? "unsigned_dev"}.`);
     case "bot_circuit_toggle": {
+      requirePreviewPro();
+      requirePreviewPin(a.pin);
       const bot = state.profiles.find((item) => item.id === String(a.botId ?? ""));
       if (!bot) return ok("Unknown bot.");
       if (!Array.isArray(state.botAllowances)) state.botAllowances = [];
@@ -2831,12 +3406,13 @@ export async function browserCall(cmd: string, args: Record<string, unknown>): P
       return ok(bot.walletFrozen ? `${bot.handle} wallet frozen. Agent spends are rejected.` : `${bot.handle} wallet re-armed.`);
     }
     case "set_ledger_mode": {
+      requirePreviewPin(a.pin);
       const mode = String(a.mode ?? "");
       if (mode !== "sandbox" && mode !== "live_signer") throw new Error("ledger mode must be sandbox or live_signer");
       state.ledgerMode = mode;
       return ok(mode === "live_signer"
-        ? "LIVE-SIGNER armed. External network rails stay locked in this build."
-        : "Switched to the SANDBOX simulation ledger.");
+        ? "Policy signer armed for ledger spends. External rails stay locked. No exchange order or chain transfer is sent."
+        : "Policy ledger spends stay on this computer. No exchange order or chain transfer is sent.");
     }
     case "set_takeover": {
       const bot = state.profiles.find((item) => item.id === a.botId);
@@ -3010,6 +3586,7 @@ function seed(): Snapshot {
     steps: [],
     botGroups: [],
     chiefBotId: "",
+    teamReports: null,
     delegationContracts: [],
     delegationReports: [],
     gatewayAudits: [],
@@ -3062,10 +3639,10 @@ function seed(): Snapshot {
     workflowRuns: [],
     policy,
     balances: [
-      { rail: "crypto_x402", label: "Crypto & x402", amountUsd: 0, nativeAmount: "0.00 USDC", nativeValue: 0, detail: "Sandbox ledger. No exchange is connected." },
-      { rail: "razorpay_upi", label: "Razorpay India", amountUsd: 0, nativeAmount: "₹0", nativeValue: 0, detail: "Sandbox ledger. No payout account is connected." },
-      { rail: "stripe_card", label: "Stripe virtual card", amountUsd: 0, nativeAmount: "No card", nativeValue: 0, detail: "Sandbox ledger. No card is connected." },
-      { rail: "hyperliquid_ws", label: "Hyperliquid L1 margin", amountUsd: 0, nativeAmount: "0.00 USDC", nativeValue: 0, detail: "Sandbox ledger. Quant rail over wss://api.hyperliquid.xyz/ws." },
+      { rail: "crypto_x402", label: "Crypto & x402", amountUsd: 0, nativeAmount: "0.00 USDC", nativeValue: 0, detail: "Not a live balance. Connect a wallet to read one." },
+      { rail: "razorpay_upi", label: "Razorpay India", amountUsd: 0, nativeAmount: "₹0", nativeValue: 0, detail: "Not a live balance. Connect a wallet to read one." },
+      { rail: "stripe_card", label: "Stripe virtual card", amountUsd: 0, nativeAmount: "No card", nativeValue: 0, detail: "Not a live balance. Connect a wallet to read one." },
+      { rail: "hyperliquid_ws", label: "Hyperliquid L1 margin", amountUsd: 0, nativeAmount: "0.00 USDC", nativeValue: 0, detail: "Not a live balance. Connect a wallet to read one." },
     ],
     transactions: [],
     positions: [],

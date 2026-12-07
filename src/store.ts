@@ -20,11 +20,13 @@ type QueuedMessage = {
   queuedAt: number;
 };
 
-export type ApprovalMode = "auto" | "ask" | "manual";
+export type ApprovalMode = "auto" | "ask" | "outcome" | "manual";
 
 type State = {
   snap: Snapshot | null;
   screen: ScreenId;
+  /** Set only when Team opens a bot profile, so that screen can return there. */
+  profileBack: "team" | null;
   loading: boolean;
   error: string | null;
   toast: string | null;
@@ -39,7 +41,7 @@ type State = {
   approvalMode: ApprovalMode;
   setApprovalMode: (mode: ApprovalMode) => void;
   boot: () => Promise<void>;
-  go: (screen: ScreenId) => void;
+  go: (screen: ScreenId, profileBack?: "team") => void;
   run: (cmd: string, args?: Record<string, unknown>) => Promise<CommandResult | null>;
   pauseWorkflow: (id: string) => Promise<void>;
   recover: () => Promise<void>;
@@ -59,6 +61,7 @@ type State = {
 export const useRonic = create<State>((set, get) => ({
   snap: null,
   screen: "onboarding",
+  profileBack: null,
   loading: true,
   error: null,
   toast: null,
@@ -73,7 +76,7 @@ export const useRonic = create<State>((set, get) => ({
   pending: null,
   generation: 0,
   messageQueue: [],
-  approvalMode: (typeof window !== "undefined" && (localStorage.getItem("ronic.approvalMode") as ApprovalMode)) || "auto",
+  approvalMode: (typeof window !== "undefined" && (localStorage.getItem("ronic.approvalMode") as ApprovalMode)) || "ask",
   setApprovalMode: (mode) => {
     try {
       localStorage.setItem("ronic.approvalMode", mode);
@@ -126,9 +129,9 @@ export const useRonic = create<State>((set, get) => ({
       startSnapshotPolling();
     });
   },
-  go: (screen) => {
+  go: (screen, profileBack) => {
     sessionStorage.setItem("ronic.screen", screen);
-    set({ screen, palette: false });
+    set({ screen, palette: false, profileBack: profileBack ?? null });
   },
   run: async (cmd, args) => {
     const ticket = generation;
@@ -230,13 +233,10 @@ function scanMachine() {
       const scanned = await call("scan_environment");
       if (ticket !== generation) return;
       const current = useRonic.getState().snap;
-      if (current !== baseline) {
-        const fresh = await call("refresh_workspace");
-        if (ticket !== generation) return;
+      const fresh = current === baseline ? scanned : await call("snapshot_poll");
+      if (ticket === generation && useRonic.getState().snap === current) {
         useRonic.setState({ snap: fresh.snapshot, toast: scanned.toast });
-        return;
       }
-      useRonic.setState({ snap: scanned.snapshot, toast: scanned.toast });
     } catch {
       /* a missed scan leaves the last snapshot in place */
     }
@@ -247,44 +247,43 @@ function scanMachine() {
 // and run states move without user input, so the UI refreshes on a slow tick
 // instead of only when a button is pressed. While a model turn is in flight
 // (pending is set) the poll keeps running so the live "bot is working on X"
-// indicator updates in real time — the kernel is read-only between commands,
-// so snapshot_poll cannot race the model call. A missed poll is a no-op.
-let pollTimer: ReturnType<typeof setInterval> | null = null;
+// indicator updates while the model is working.
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
 const POLL_MS = 4000;
 const POLL_BUSY_MS = 1500;
 
 export function startSnapshotPolling() {
   if (pollTimer || !isTauri()) return;
-  const tick = () => {
+  const tick = async () => {
     const { snap, busy, recovering, loading, pending } = useRonic.getState();
+    const ticket = generation;
     const modelTurnInFlight = pending === "send_message" || pending === "run_routine" || pending === "resolve_gateway";
-    const nextDelay = modelTurnInFlight ? POLL_BUSY_MS : POLL_MS;
-    pollTimer = setTimeout(tick, nextDelay);
-    void (async () => {
+    const backgroundBusy =
+      Boolean(snap?.turnActivity?.trim()) ||
+      Boolean(snap?.workflowRuns?.some((r) => r.status === "running")) ||
+      Boolean(snap?.profiles?.some((p) => p.runStatus === "running" || p.statusLine.startsWith("Working · ")));
+    const nextDelay = modelTurnInFlight || backgroundBusy ? POLL_BUSY_MS : POLL_MS;
+    try {
       if (!snap || !snap.vaultUnlocked || recovering || loading) return;
       // During a model turn the snapshot poll stays live so turnActivity
       // updates stream through; otherwise a busy app skips to avoid racing
       // mutating commands.
       if (!modelTurnInFlight && (busy || depth > 0)) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      try {
-        const res = await call("snapshot_poll");
-        if (!modelTurnInFlight && depth > 0) return;
-        const latestPending = useRonic.getState().pending;
-        const stillBusy = latestPending === "send_message" || latestPending === "run_routine" || latestPending === "resolve_gateway";
-        if (!stillBusy && useRonic.getState().busy) return;
-        // Merge by stable key, not length: always take the server's persisted
-        // step list (so finished turns drop their turn_activity markers) and
-        // only re-attach the client's own optimistic bubbles on top.
-        const prevSnap = useRonic.getState().snap;
-        const nextSnap = prevSnap
-          ? { ...res.snapshot, steps: [...res.snapshot.steps, ...prevSnap.steps.filter((s) => s.id.startsWith("optimistic_"))] }
-          : res.snapshot;
-        useRonic.setState({ snap: nextSnap });
-      } catch {
-        /* a missed poll leaves the last snapshot in place */
-      }
-    })();
+      const res = await call("snapshot_poll");
+      const latest = useRonic.getState();
+      if (ticket !== generation || latest.snap !== snap) return;
+      if (!modelTurnInFlight && depth > 0) return;
+      const stillBusy = latest.pending === "send_message" || latest.pending === "run_routine" || latest.pending === "resolve_gateway";
+      if (!stillBusy && latest.busy) return;
+      useRonic.setState({
+        snap: { ...res.snapshot, steps: [...res.snapshot.steps, ...snap.steps.filter((step) => step.id.startsWith("optimistic_"))] },
+      });
+    } catch {
+      /* a missed poll leaves the last snapshot in place */
+    } finally {
+      pollTimer = setTimeout(tick, nextDelay);
+    }
   };
   pollTimer = setTimeout(tick, POLL_MS);
 }

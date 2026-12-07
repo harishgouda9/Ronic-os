@@ -23,6 +23,7 @@ import {
   Store,
   Wallet,
   Wrench,
+  Waypoints,
   RefreshCw,
   Terminal as TerminalIcon,
   type LucideIcon,
@@ -31,10 +32,9 @@ import { useEffect, useMemo, useRef, useState, Suspense, lazy, type ReactNode } 
 import { UpdateNotice } from "./UpdateNotice";
 import { RAIL, type ScreenId } from "../types";
 import { useRonic } from "../store";
-import { Pill } from "./bits";
-import { call, isTauri } from "../api";
+import { money, Pill } from "./bits";
+import { invokeRaw, isTauri } from "../api";
 import { SuperchargeControl } from "../components/Harness2Studio";
-import { ChoiceSelect } from "./ChoiceSelect";
 
 import { useDesktopChrome, WindowControls } from "./WindowChrome";
 
@@ -43,40 +43,6 @@ import { useDesktopChrome, WindowControls } from "./WindowChrome";
 const TerminalPanel = lazy(() => import("../components/TerminalPanel"));
 
 const RAIL_KEY = "ronic.railWidth";
-
-function LedgerChoice({ mode, sandbox }: { mode: string; sandbox: boolean }) {
-  const value = mode === "live_signer" ? "live_signer" : "sandbox";
-  const [busy, setBusy] = useState(false);
-
-  async function choose(next: string) {
-    if (next === value || busy) return;
-    setBusy(true);
-    try {
-      const res = await call("set_ledger_mode", { mode: next });
-      useRonic.setState({ snap: res.snapshot, toast: res.toast });
-    } catch (error) {
-      useRonic.setState({ toast: error instanceof Error ? error.message : String(error) });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <ChoiceSelect
-      ariaLabel="Ledger mode"
-      title="Wallet ledger"
-      value={value}
-      valueLabel={value === "sandbox" && !sandbox ? "Live off" : undefined}
-      tone={value === "live_signer" ? "live" : "sandbox"}
-      disabled={busy}
-      options={[
-        { value: "sandbox", label: "Sandbox", hint: "Virtual funds. Nothing moves on a real rail." },
-        { value: "live_signer", label: "Live signed", hint: "Policy signer is armed. External rails stay locked in this build." },
-      ]}
-      onChange={(next) => void choose(next)}
-    />
-  );
-}
 
 function clampRail(width: number) {
   return Math.min(320, Math.max(56, Math.round(width)));
@@ -101,6 +67,7 @@ function writeRail(width: number) {
 
 const ICONS: Record<string, LucideIcon> = {
   chat: Bot,
+  team: Waypoints,
   bots: MessageSquare,
   providers: Cable,
   memory: Brain,
@@ -202,8 +169,8 @@ export function Shell({ children }: { children: ReactNode }) {
     handle.addEventListener("pointerup", end);
   }
   const bare = screen === "onboarding" || screen === "vault" || !snap.vaultUnlocked;
-  const usdc = snap.balances.find((b) => b.rail === "crypto_x402");
-  const inr = snap.balances.find((b) => b.rail === "razorpay_upi");
+  const watched = snap.connectedWallets ?? [];
+  const verifiedUsd = watched.reduce((sum, wallet) => sum + ((wallet.verifiedAt ?? 0) > 0 ? wallet.balanceUsd : 0), 0);
   const [railWidth, setRailWidth] = useState(readRail);
   const [railCollapsed, setRailCollapsed] = useState(false);
   const railDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
@@ -318,6 +285,17 @@ export function Shell({ children }: { children: ReactNode }) {
               <span>Close</span>
             </button>
           )}
+          <button
+            type="button"
+            className={`btn small team-nav-btn${screen === "team" ? " on" : ""}`}
+            onClick={() => navigate("team")}
+            title="Team map"
+            aria-label="Team"
+            aria-current={screen === "team" ? "page" : undefined}
+          >
+            <Waypoints size={13} />
+            <span>Team</span>
+          </button>
         </div>
 
         <button className="cmdk" onClick={() => setPalette(true)}>
@@ -333,11 +311,9 @@ export function Shell({ children }: { children: ReactNode }) {
             <span className="quote-chip" key={`${plugin.id}-${bit.label}`}>{bit.label}</span>
           )))}
           {snap.kernel === "browser" ? <Pill kind="warn">BROWSER PREVIEW</Pill> : null}
-          <button className="wallet-pill" onClick={() => navigate("wallet")}>
-            <span>{usdc?.nativeAmount ?? "—"}</span>
-            <span className="faint">{inr?.nativeAmount ?? ""}</span>
+          <button className="wallet-pill" onClick={() => navigate("wallet")} title="Live wallet">
+            <span>{watched.length ? money(verifiedUsd) : "No wallet"}</span>
           </button>
-          <LedgerChoice mode={snap.ledgerMode} sandbox={snap.sandbox} />
           {snap.kernel === "browser" ? (
             <span className="quote-chip" title="The watchdog runs in the desktop shell">no watchdog</span>
           ) : (
@@ -377,6 +353,7 @@ export function Shell({ children }: { children: ReactNode }) {
         </div>
         {chrome ? <WindowControls /> : null}
       </header>
+      <CodingAgentPermission />
       <div className="body">
         {bare ? null : (
           <>
@@ -393,7 +370,7 @@ export function Shell({ children }: { children: ReactNode }) {
             <div className="resize-handle vertical rail-handle" onPointerDown={beginRailDrag} aria-label="Resize rail" role="separator" tabIndex={0} />
           </>
         )}
-        <main className={`main ${screen === "chat" || screen === "ide" || screen === "workflows" || screen === "market" || screen === "bots" || screen === "fleet" || screen === "computer" || screen === "harness2" || screen === "mesh" || screen === "wallet" || screen === "repair" || screen === "billing" || screen === "extensions" || screen === "providers" || screen === "profiles" || screen === "skills" || screen === "capabilities" || screen === "memory" || screen === "settings" ? "main-flush" : ""}`} data-nav={navDir}>{children}</main>
+        <main className={`main ${screen === "team" || screen === "chat" || screen === "ide" || screen === "workflows" || screen === "market" || screen === "bots" || screen === "fleet" || screen === "computer" || screen === "harness2" || screen === "mesh" || screen === "wallet" || screen === "repair" || screen === "billing" || screen === "extensions" || screen === "providers" || screen === "profiles" || screen === "skills" || screen === "capabilities" || screen === "memory" || screen === "settings" ? "main-flush" : ""}`} data-nav={navDir}>{children}</main>
       </div>
       <div
         className="global-terminal-drawer"
@@ -427,6 +404,69 @@ export function Shell({ children }: { children: ReactNode }) {
       {debug ? <DebugDrawer onClose={() => setDebug(false)} /> : null}
       {bug ? <BugModal onClose={() => setBug(false)} /> : null}
     </div>
+  );
+}
+
+type CodingPermission = {
+  runId: string;
+  requestId: string;
+  agent: string;
+  title: string;
+  detail: string;
+};
+
+function CodingAgentPermission() {
+  const [requests, setRequests] = useState<CodingPermission[]>([]);
+  const [deciding, setDeciding] = useState("");
+  const setToast = useRonic((s) => s.setToast);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let mounted = true;
+    const unsubscribe = import("@tauri-apps/api/event").then(({ listen }) =>
+      listen<CodingPermission | { runId: string; requestId: null }>("coding-agent-permission", ({ payload }) => {
+        if (!mounted) return;
+        setRequests((current) => payload.requestId === null
+          ? current.filter((request) => request.runId !== payload.runId)
+          : [...current, payload]);
+      }),
+    );
+    return () => {
+      mounted = false;
+      void unsubscribe.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  const request = requests[0];
+  if (!request) return null;
+
+  async function decide(request: CodingPermission, allow: boolean) {
+    setDeciding(request.requestId);
+    try {
+      const result = await invokeRaw<{ payload: { applied: boolean } }>("workspace_git_fast", {
+        action: "resolve_permission", path: request.runId, agent: request.requestId, prompt: allow ? "allow" : "deny",
+      });
+      setRequests((current) => current.filter((item) => item.requestId !== request.requestId));
+      if (!result.payload.applied) setToast("That permission request is no longer active.");
+    } catch (error) {
+      setToast(String(error));
+    } finally {
+      setDeciding("");
+    }
+  }
+
+  return (
+    <section aria-label="Coding agent permission" className="shrink-0 space-y-2 border-b border-amber-300 bg-amber-50 px-4 py-2 text-slate-900">
+      <p role="status"><strong>{request.agent} needs permission</strong></p>
+      <div tabIndex={0} aria-label="Requested action" role="region" className="max-h-32 overflow-auto font-mono text-xs">
+        <p className="whitespace-pre-wrap break-all">{request.title}</p>
+        {request.detail !== "{}" && <pre className="whitespace-pre-wrap break-all">{request.detail}</pre>}
+      </div>
+      <div className="flex gap-2">
+        <button type="button" className="btn small" disabled={Boolean(deciding)} onClick={() => void decide(request, false)}>Deny</button>
+        <button type="button" className="btn small primary" disabled={Boolean(deciding)} onClick={() => void decide(request, true)}>Allow once</button>
+      </div>
+    </section>
   );
 }
 

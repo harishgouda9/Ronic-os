@@ -38,7 +38,7 @@ export function ChoiceSelect({
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ top: number; left: number; minWidth: number; up: boolean } | null>(null);
+  const [pos, setPos] = useState<{ top: number; left: number; minWidth: number; up: boolean; maxHeight: number } | null>(null);
   const id = useId();
   const current = options.find((option) => option.value === value);
 
@@ -48,17 +48,24 @@ export function ChoiceSelect({
       const el = rootRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
-      const up = menu === "up";
       const minWidth = Math.max(rect.width, 210);
+      const estimated = Math.min(options.length * 56 + 12, 280);
+      const spaceBelow = window.innerHeight - rect.bottom - 8;
+      const spaceAbove = rect.top - 8;
+      const preferUp = menu === "up";
+      const up = preferUp
+        ? spaceAbove >= Math.min(estimated, 120) || spaceAbove > spaceBelow
+        : spaceBelow < 120 && spaceAbove > spaceBelow;
       setPos({
         top: up ? rect.top - 4 : rect.bottom + 4,
         left: Math.max(8, Math.min(rect.left, window.innerWidth - minWidth - 8)),
         minWidth,
         up,
+        maxHeight: Math.max(96, up ? spaceAbove : spaceBelow),
       });
     }
     place();
-    function onPointer(event: MouseEvent) {
+    function onPointer(event: PointerEvent) {
       const target = event.target as Node;
       if (rootRef.current?.contains(target) || menuRef.current?.contains(target)) return;
       setOpen(false);
@@ -66,17 +73,17 @@ export function ChoiceSelect({
     function onKey(event: KeyboardEvent) {
       if (event.key === "Escape") setOpen(false);
     }
-    window.addEventListener("mousedown", onPointer);
+    window.addEventListener("pointerdown", onPointer);
     window.addEventListener("keydown", onKey);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {
-      window.removeEventListener("mousedown", onPointer);
+      window.removeEventListener("pointerdown", onPointer);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [open, menu]);
+  }, [open, menu, options.length]);
 
   return (
     <div className={`choice-select${compact ? " compact" : ""}${tone ? ` tone-${tone}` : ""}`} ref={rootRef}>
@@ -107,6 +114,8 @@ export function ChoiceSelect({
                 bottom: pos.up ? window.innerHeight - pos.top : undefined,
                 left: pos.left,
                 minWidth: pos.minWidth,
+                maxHeight: pos.maxHeight,
+                overflowY: "auto",
               }}
             >
               {options.map((option) => (
@@ -117,7 +126,9 @@ export function ChoiceSelect({
                   aria-label={option.label}
                   aria-selected={option.value === value}
                   className={option.value === value ? "on" : ""}
-                  onClick={() => {
+                  onPointerDown={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
                     setOpen(false);
                     if (option.value !== value) onChange(option.value);
                   }}

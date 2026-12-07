@@ -47,7 +47,7 @@ fn extract(html: &str) -> Vec<DomNode> {
             let tag = rest.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or("");
             let tag_l = tag.to_ascii_lowercase();
             if matches!(tag_l.as_str(), "a" | "button" | "input" | "select" | "textarea") {
-                let end = rest.find('>').unwrap_or(rest.len().min(240));
+                let end = rest.find('>').unwrap_or_else(|| rest.char_indices().nth(240).map(|(index, _)| index).unwrap_or(rest.len()));
                 let raw = &rest[..end];
                 let label = attr(raw, "aria-label")
                     .or_else(|| attr(raw, "placeholder"))

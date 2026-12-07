@@ -1,6 +1,7 @@
 import type { Snapshot } from "../types";
 import { gatewayAssistantReply } from "./messagingGateway";
 import { composerModelFor, effortFor } from "./modelPrefs";
+import { replyContractPrompt } from "./replyContract";
 
 type Runner = (cmd: string, payload?: Record<string, unknown>) => Promise<{ snapshot: Snapshot } | null>;
 
@@ -38,9 +39,11 @@ export async function runGatewayTurn(
     );
     const bound = bot.engineKind === "openai_api" || bot.engineKind === "subscription";
     const selected = bound ? null : composerModelFor(bot.id);
+    const contract = replyContractPrompt(channelName);
+    const augmented = `${contract}\n\n---\n\n${prompt}`;
     const sent = await run("send_message", selected
-      ? { prompt, providerId: selected.providerId, model: selected.upstreamModel, modelId: selected.id, effort: effortFor(selected.id) }
-      : { prompt });
+      ? { prompt: augmented, providerId: selected.providerId, model: selected.upstreamModel, modelId: selected.id, effort: effortFor(selected.id) }
+      : { prompt: augmented });
     const steps = sent?.snapshot?.steps ?? readSnap()?.steps ?? [];
     reply = gatewayAssistantReply(steps, threadId, before);
   } finally {

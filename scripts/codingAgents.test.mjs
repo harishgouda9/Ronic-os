@@ -61,6 +61,20 @@ test("the editor button prefers the selected installed app", () => {
   assert.equal(mod.dispatchOutput({}), "");
 });
 
+test("coding agent options and file previews reflect desktop capabilities", () => {
+  const agent = { id: "custom_1", label: "My agent", protocol: "acp", ready: true, custom: true };
+  assert.deepEqual(mod.agentCatalogFromPayload({ agents: [agent], defaultAgent: agent.id }).agents, [agent]);
+  assert.equal(mod.agentCatalogFromPayload({ agents: [] }), null);
+  assert.equal(mod.fileContentFromPayload({ path: "preview.txt", content: "***REDACTED***", readOnly: true }).readOnly, true);
+});
+
+test("interrupted runs keep their transcript and stop reason in history", () => {
+  const notice = "Agent stopped after 30 minutes without activity.";
+  assert.equal(mod.dispatchOutput({ exitCode: 124, output: "partial result" }, "", notice), `${notice}\n\npartial result`);
+  assert.equal(mod.dispatchOutput(null, "streamed result", notice), `${notice}\n\nstreamed result`);
+  assert.equal(mod.dispatchOutput({ exitCode: 0, output: "done" }, "", "Agent finished."), "done");
+});
+
 test("project list upserts, pins, sorts, and removes projects", () => {
   let list = mod.upsertProject([], "C:\\Work\\Alpha", 100);
   list = mod.upsertProject(list, "C:\\Work\\Beta\\", 200);
@@ -68,6 +82,9 @@ test("project list upserts, pins, sorts, and removes projects", () => {
   assert.equal(list[0].name, "Beta");
   list = mod.togglePinProject(list, "c:\\work\\alpha");
   assert.equal(list[0].name, "Alpha");
+  assert.notEqual(mod.normalizeProjectKey("/Work"), mod.normalizeProjectKey("/work"));
+  assert.equal(mod.normalizeProjectKey("C:/Work/"), mod.normalizeProjectKey("c:\\work"));
+  assert.equal(mod.normalizeProjectKey("/"), "/");
   assert.equal(list[0].pinned, true);
   list = mod.removeProject(list, "C:\\Work\\Beta");
   assert.equal(list.length, 1);
@@ -212,6 +229,8 @@ test("model parsing, deduplication, and interactive CLI command include model an
   });
   assert.match(agyCmd, /--model gemini-3\.8-flash-low/);
   assert.match(agyCmd, /--effort low/);
+  assert.equal(mod.projectLocationCommand("C:\\Work\\it's $literal", true), "Set-Location -LiteralPath 'C:\\Work\\it''s $literal' -ErrorAction Stop");
+  assert.equal(mod.projectLocationCommand("/work/it's $literal", false), "cd -- '/work/it'\\''s $literal'");
 
   const codexCmd = mod.interactiveCliCommand({
     agent: "codex",

@@ -1,7 +1,7 @@
 import * as Sentry from "@sentry/react";
 import posthog from "posthog-js";
 import { createClient, type Session, type SupabaseClient } from "@supabase/supabase-js";
-import { classifySignup, parseAuthCallback, type SignUpResult } from "./accountAuth";
+import { classifySignup, parseAuthCallback, sessionCallbackAllowed, type SignUpResult } from "./accountAuth";
 
 export type StoreListing = {
   id: string;
@@ -21,8 +21,9 @@ const posthogKey = String(import.meta.env.VITE_POSTHOG_KEY ?? "").trim();
 const posthogHost = String(import.meta.env.VITE_POSTHOG_HOST ?? "").trim() || "https://us.i.posthog.com";
 const checkoutUrl = String(import.meta.env.VITE_STORE_CHECKOUT_URL ?? "").trim();
 const leaseUrl = String(import.meta.env.VITE_LEASE_URL ?? "").trim();
-const bounceUrl = String(import.meta.env.VITE_AUTH_BOUNCE_URL ?? "").trim() || "https://ronic.os/auth/bounce";
+const bounceUrl = String(import.meta.env.VITE_AUTH_BOUNCE_URL ?? "").trim() || "https://www.ronicos.com/auth/bounce";
 const checkoutApi = String(import.meta.env.VITE_CHECKOUT_API ?? "").trim();
+const IMPLICIT_UNTIL_KEY = "ronic.auth.implicit-until";
 
 export const cloudConfig = {
   supabase: Boolean(url && anon),
@@ -192,8 +193,16 @@ function clearCustomVerifier() {
 
 function takeCustomVerifier(): string {
   const fromMemory = memoryVerifier;
+  // A webview reload between opening the browser and the deep-link callback
+  // loses module memory; the stored copy keeps PKCE valid.
+  let stored = "";
+  try {
+    stored = localStorage.getItem(PKCE_VERIFIER_KEY) || "";
+  } catch {
+    /* private mode */
+  }
   clearCustomVerifier();
-  return fromMemory;
+  return fromMemory || stored;
 }
 
 function startAuthHooks() {
@@ -228,6 +237,25 @@ async function exchangeCustomCode(code: string, verifier: string): Promise<strin
   return error ? error.message : "";
 }
 
+function expectImplicitSession(): void {
+  try {
+    localStorage.setItem(IMPLICIT_UNTIL_KEY, String(Date.now() + 60 * 60 * 1000));
+  } catch { /* a private window can refuse storage; the link then stays refused */ }
+}
+
+function implicitSessionExpected(): boolean {
+  let until: number | null = null;
+  try {
+    const raw = localStorage.getItem(IMPLICIT_UNTIL_KEY);
+    localStorage.removeItem(IMPLICIT_UNTIL_KEY);
+    const parsed = Number(raw);
+    until = Number.isFinite(parsed) ? parsed : null;
+  } catch {
+    until = null;
+  }
+  return sessionCallbackAllowed(until, Date.now());
+}
+
 async function completeAuthCallback(raw: string): Promise<string> {
   const db = supabase();
   if (!db) return "Supabase is not configured.";
@@ -235,6 +263,9 @@ async function completeAuthCallback(raw: string): Promise<string> {
   if (parsed.kind === "empty") return "The sign-in was canceled.";
   if (parsed.kind === "error") return parsed.message;
   if (parsed.kind === "session") {
+    if (!implicitSessionExpected()) {
+      return "This sign-in link was not started by Ronic OS.";
+    }
     if (parsed.recovery) passwordRecovery = true;
     const { error } = await db.auth.setSession({ access_token: parsed.accessToken, refresh_token: parsed.refreshToken });
     return error ? error.message : "";
@@ -392,7 +423,31 @@ export async function signIn(email: string, password: string) {
   if (!db) return "Supabase is not configured.";
   authNotice = "";
   const { error } = await db.auth.signInWithPassword({ email: email.trim(), password });
-  return error ? error.message : "";
+  if (error) {
+    const msg = error.message;
+    if (msg.toLowerCase().includes("email not confirmed") || msg.toLowerCase().includes("not confirmed") || msg.toLowerCase().includes("email_not_confirmed")) {
+      return "Check your inbox for confirmation: Your email is not confirmed yet. Click the confirmation link sent to your email to activate your account.";
+    }
+    return msg;
+  }
+  return "";
+}
+
+export async function resendConfirmationEmail(email: string): Promise<string> {
+  const db = supabase();
+  if (!db) return "Supabase is not configured.";
+  const { error } = await db.auth.resend({
+    type: "signup",
+    email: email.trim(),
+    options: { emailRedirectTo: bounceUrl },
+  });
+  if (error) {
+    if (error.message.toLowerCase().includes("security purposes") || error.message.toLowerCase().includes("rate limit")) {
+      return "For security purposes, please check your inbox (and spam folder) for the confirmation message already sent, or wait before requesting another.";
+    }
+    return error.message;
+  }
+  return "Confirmation email resent! Please check your inbox and spam folder.";
 }
 
 export async function signUp(email: string, password: string, displayName: string): Promise<SignUpResult> {
@@ -637,7 +692,14 @@ export async function resetPassword(email: string): Promise<string> {
   if (!db) return "Password recovery needs the account cloud (Supabase).";
   if (!email.trim().includes("@")) return "Enter a valid email address.";
   const { error } = await db.auth.resetPasswordForEmail(email.trim(), { redirectTo: bounceUrl });
-  return error ? error.message : "";
+  if (!error) expectImplicitSession();
+  if (error) {
+    if (error.message.toLowerCase().includes("security purposes") || error.message.toLowerCase().includes("rate limit")) {
+      return "Email rate limit exceeded. Please check your inbox and spam folder for any existing reset link, or wait before requesting another.";
+    }
+    return error.message;
+  }
+  return "";
 }
 
 export async function updatePassword(password: string, currentPassword = ""): Promise<string> {

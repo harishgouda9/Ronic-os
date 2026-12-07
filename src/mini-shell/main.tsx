@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ipc, errorMessage } from "./ipc";
 import type { ShellBoot, ShellState } from "./types";
 import { ShellBody, useMiniTheme, useShellEvents } from "./apps/ShellBody";
@@ -64,14 +64,7 @@ export function App() {
   return (
     <div className={`msh-root ${theme === "dark" ? "msh-dark" : ""}`}>
       <MiniShellErrorBoundary fallbackTitle="Mini computer desktop view stopped working">
-        <ShellBody
-          boot={boot}
-          shell={shell}
-          setShell={setShell}
-          onSwitchApp={switchApp}
-          theme={theme}
-          onToggleTheme={toggleTheme}
-        />
+        <ShellBody boot={boot} shell={shell} onSwitchApp={switchApp} theme={theme} onToggleTheme={toggleTheme} />
       </MiniShellErrorBoundary>
       {error ? (
         <div className="msh-toast" role="status" onClick={() => setError(null)}>
@@ -82,8 +75,22 @@ export function App() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(
-  <MiniShellErrorBoundary fallbackTitle="Mini computer could not start">
-    <App />
-  </MiniShellErrorBoundary>
-);
+// Dev HMR can re-run this module; createRoot may only see a container once.
+const container = document.getElementById("root")!;
+const mounted = (container as unknown as { __ronicMiniRoot?: { render: (node: React.ReactNode) => void } })
+  .__ronicMiniRoot;
+if (mounted) {
+  mounted.render(
+    <MiniShellErrorBoundary fallbackTitle="Mini computer could not start">
+      <App />
+    </MiniShellErrorBoundary>,
+  );
+} else {
+  const root = createRoot(container);
+  (container as unknown as { __ronicMiniRoot?: unknown }).__ronicMiniRoot = root;
+  root.render(
+    <MiniShellErrorBoundary fallbackTitle="Mini computer could not start">
+      <App />
+    </MiniShellErrorBoundary>,
+  );
+}

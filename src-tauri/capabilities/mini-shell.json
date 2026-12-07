@@ -27,6 +27,7 @@
     "allow-mini-chrome-nav",
     "allow-mini-fs-list",
     "allow-mini-fs-read",
+    "allow-mini-fs-bytes",
     "allow-mini-fs-write",
     "allow-mini-fs-write-bytes",
     "allow-mini-fs-mkdir",

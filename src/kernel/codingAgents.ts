@@ -1,3 +1,29 @@
+export interface CodingAgentOption {
+  id: string;
+  label: string;
+  protocol: "acp" | "cli";
+  ready: boolean;
+  custom: boolean;
+  configured: boolean;
+  syncsContext: boolean;
+  command: string;
+  executable: string;
+  args: string[];
+}
+
+export interface CodingAgentCatalog {
+  agents: CodingAgentOption[];
+  defaultAgent: string;
+  savedAgent?: string;
+}
+
+export function agentCatalogFromPayload(payload: unknown): CodingAgentCatalog | null {
+  if (!payload || typeof payload !== "object") return null;
+  const value = payload as Partial<CodingAgentCatalog>;
+  if (!Array.isArray(value.agents) || typeof value.defaultAgent !== "string") return null;
+  return { agents: value.agents, defaultAgent: value.defaultAgent, savedAgent: value.savedAgent };
+}
+
 export interface ModifiedFile {
   path: string;
   additions: number;
@@ -34,10 +60,11 @@ function payloadExit(payload: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-export function dispatchOutput(payload: unknown): string {
-  if (!payload || typeof payload !== "object") return "";
-  const output = (payload as { output?: unknown }).output;
-  return typeof output === "string" ? output : "";
+export function dispatchOutput(payload: unknown, streamed = "", notice = ""): string {
+  const output = payload && typeof payload === "object" ? (payload as { output?: unknown }).output : "";
+  const transcript = (typeof output === "string" ? output : "") || streamed;
+  if (transcript && notice && payloadExit(payload) !== 0) return `${notice}\n\n${transcript}`;
+  return transcript || notice;
 }
 
 /**
@@ -90,6 +117,7 @@ export interface ProjectFileContent {
   lines: number;
   binary: boolean;
   truncated: boolean;
+  readOnly: boolean;
 }
 
 export interface GitMeta {
@@ -142,6 +170,7 @@ export function fileContentFromPayload(payload: unknown): ProjectFileContent | n
     lines: Number(row.lines) || 0,
     binary: Boolean(row.binary),
     truncated: Boolean(row.truncated),
+    readOnly: Boolean(row.readOnly),
   };
 }
 
@@ -212,7 +241,11 @@ export function projectLabel(folderPath: string): string {
 }
 
 export function normalizeProjectKey(folderPath: string): string {
-  return folderPath.trim().replace(/[\\/]+$/, "").toLowerCase();
+  const path = folderPath.trim();
+  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(path)) {
+    return path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  }
+  return path.replace(/\/+$/, "") || (path.startsWith("/") ? "/" : "");
 }
 
 export function upsertProject(list: ProjectEntry[], folderPath: string, now = Date.now()): ProjectEntry[] {
@@ -640,10 +673,10 @@ export function interactiveCliCommand(opts: {
   effort?: CodingEffort;
   isWin: boolean;
 }): string {
-  const quoted = opts.agentPath.includes(" ") ? `& "${opts.agentPath}"` : opts.agentPath;
+  const quoted = `${opts.isWin ? "& " : ""}${literalShellArg(opts.agentPath, opts.isWin)}`;
   const args: string[] = [];
   const model = (opts.model || "").trim();
-  if (model && model !== "auto" && !/[\s"'&|;]/.test(model)) {
+  if (model && model !== "auto" && /^[\w][\w.:/@+\-]*$/.test(model)) {
     if (opts.agent === "codex" || opts.agent === "opencode") args.push("-m", model);
     else args.push("--model", model);
   }
@@ -654,11 +687,17 @@ export function interactiveCliCommand(opts: {
       args.push("--effort", effort);
     }
   }
-  const safeRoot = opts.projectRoot.replace(/"/g, "");
-  const cdPrefix = safeRoot
-    ? opts.isWin
-      ? `Set-Location -LiteralPath "${safeRoot}"; `
-      : `cd "${safeRoot}" && `
-    : "";
+  const cd = projectLocationCommand(opts.projectRoot, opts.isWin);
+  const cdPrefix = cd ? `${cd}${opts.isWin ? "; " : " && "}` : "";
   return `${cdPrefix}${quoted}${args.length ? " " + args.join(" ") : ""}`;
+}
+
+function literalShellArg(value: string, isWin: boolean): string {
+  return `'${value.replace(/'/g, isWin ? "''" : "'\\''")}'`;
+}
+
+export function projectLocationCommand(root: string, isWin: boolean): string {
+  if (!root) return "";
+  const path = literalShellArg(root, isWin);
+  return isWin ? `Set-Location -LiteralPath ${path} -ErrorAction Stop` : `cd -- ${path}`;
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dispatch-remote-messaging-command"
+description = "Enables the dispatch_remote_messaging_command command without any pre-configured scope."
+commands.allow = ["dispatch_remote_messaging_command"]
+
+[[permission]]
+identifier = "deny-dispatch-remote-messaging-command"
+description = "Denies the dispatch_remote_messaging_command command without any pre-configured scope."
+commands.deny = ["dispatch_remote_messaging_command"]

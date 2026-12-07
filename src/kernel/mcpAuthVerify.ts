@@ -1,5 +1,6 @@
 import type { AdvancedAuthConfig, MarketplaceCatalogItem } from "./marketplaceCatalog";
 import { isPlaceholderCredential } from "./marketplaceCatalog";
+import { atlassianApiHost, datadogApiHost } from "./vendorHosts";
 
 export interface McpVerifyInput {
   identity?: string;
@@ -11,9 +12,20 @@ export interface McpVerifyInput {
 export interface McpVerifyResult {
   identity: string;
   detail: string;
+  /** Credential to store when it differs from the pasted value (e.g. a minted token). */
+  secret?: string;
+  /** Provider-declared expiry, so a stale token stops showing as connected. */
+  expiresAt?: number;
 }
 
 type Run = (cmd: string, args: Record<string, unknown>) => Promise<unknown>;
+
+// The verify call in progress. Desktop checks go through provider_http so the webview's CORS wall does not refuse them.
+let activeRun: Run | undefined;
+
+function inDesktop(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
 
 const GOOGLE_IDS = new Set([
   "mcp-google-docs",
@@ -30,6 +42,20 @@ const MICROSOFT_IDS = new Set(["mcp-outlook", "mcp-onedrive"]);
  * A typed value, a placeholder, or a catalog URL that does not answer is not a connection.
  */
 export async function verifyMcpCredentials(
+  item: MarketplaceCatalogItem,
+  input: McpVerifyInput,
+  run?: Run,
+): Promise<McpVerifyResult> {
+  const previous = activeRun;
+  activeRun = run;
+  try {
+    return await checkCredential(item, input, run);
+  } finally {
+    activeRun = previous;
+  }
+}
+
+async function checkCredential(
   item: MarketplaceCatalogItem,
   input: McpVerifyInput,
   run?: Run,
@@ -61,23 +87,28 @@ export async function verifyMcpCredentials(
   if (item.id === "mcp-notion") return verifyNotion(secret || config.accessToken || config.apiKey || "");
   if (item.id === "mcp-linear") return verifyLinear(secret || config.apiKey || config.accessToken || "");
   if (item.id === "mcp-slack") return verifySlack(secret || config.accessToken || config.apiKey || "");
-  if (item.id === "mcp-sentry") return verifyBearer("https://sentry.io/api/0/", secret || config.apiKey || "", "Sentry", jsonIdentity);
+  if (item.id === "mcp-sentry") return verifyBearer("https://sentry.io/api/0/auth/", secret || config.apiKey || "", "Sentry", jsonIdentity);
   if (item.id === "mcp-shopify") return verifyShopify(config);
   if (item.id === "mcp-stripe" || item.slug.includes("stripe")) return verifyStripe(secret || config.apiKey || config.secretKey || "");
-  if (item.id === "mcp-firecrawl") return verifyBearer("https://api.firecrawl.dev/v1/team", secret || config.apiKey || "", "Firecrawl", jsonIdentity);
+  if (item.id === "mcp-firecrawl") return verifyBearer("https://api.firecrawl.dev/v2/team/credit-usage", secret || config.apiKey || "", "Firecrawl", jsonIdentity);
   if (item.id === "mcp-posthog") return verifyBearer("https://us.posthog.com/api/users/@me/", secret || config.apiKey || "", "PostHog", jsonIdentity);
   if (item.id === "mcp-datadog") return verifyDatadog(secret || config.apiKey || "", input.advanced?.endpointUrl);
   if (item.id === "mcp-apify") return verifyBearer("https://api.apify.com/v2/users/me", secret || config.apiKey || "", "Apify", jsonIdentity);
   if (item.id === "mcp-razorpay") return verifyRazorpay(secret || config.apiKey || "", config.keySecret || config.password || "");
   if (MICROSOFT_IDS.has(item.id)) return verifyBearer("https://graph.microsoft.com/v1.0/me", secret, "Microsoft", jsonIdentity);
-  if (item.id === "mcp-composio") {
-    return verifyHeader(
-      "https://backend.composio.dev/api/v1/client/auth/session",
-      "x-api-key",
-      secret || config.apiKey || "",
-      "Composio",
-      jsonIdentity,
-    );
+  if (item.id === "mcp-composio" || item.id === "composio-skill") {
+    return verifyComposio(secret || config.apiKey || "", run);
+  }
+  if (item.id === "mcp-exa") return verifyExa(secret || config.apiKey || "");
+  if (item.id === "mcp-apollo") return verifyApollo(secret || config.apiKey || "");
+  if (item.id === "mcp-perplexity") return verifyPerplexity(secret || config.apiKey || "");
+  if (item.id === "mcp-finance") return verifyPolygon(secret || config.apiKey || "");
+  if (item.id === "mcp-parallel" || item.id === "mcp-granola" || item.id === "mcp-higgsfield" || item.id === "mcp-ramp" || item.id === "mcp-tavily") {
+    const url = item.mcpConfig?.url || "";
+    if (!url.startsWith("https://")) {
+      throw new Error(`${item.name} has no live credential check in this build, so it stays unauthenticated. A saved form is not a connection.`);
+    }
+    return verifyMcpSession(url, secret || config.apiKey || "", item.name);
   }
   if (item.id === "mcp-email") return verifyEmail(config);
   if (item.id === "mcp-redis") return verifyRedis(item, config, secret, run);
@@ -92,6 +123,14 @@ export async function verifyMcpCredentials(
   if (item.id === "mcp-link") return verifyLink(secret || config.apiKey || "");
   if (item.id === "mcp-atlassian") return verifyAtlassian(secret || config.apiKey || config.accessToken || "", input.identity || "", input.advanced?.endpointUrl);
   if (item.id === "mcp-1password") return probeLocal(item, run, { kind: "op", path: secret || config.apiKey || "" });
+  // A connector the user added has no vendor check. The host itself has to accept the token.
+  if (item.id.startsWith("mcp-custom-")) {
+    const url = item.mcpConfig?.url || "";
+    if (!url.startsWith("https://")) {
+      throw new Error(`${item.name} needs an https MCP address. It was not marked connected.`);
+    }
+    return verifyMcpSession(url, secret || config.apiKey || "", item.name);
+  }
 
   throw new Error(
     `${item.name} has no live credential check in this build, so it stays unauthenticated. A saved form is not a connection.`,
@@ -129,18 +168,38 @@ async function verifyGoogle(
     const access = String(exchanged.access_token || "");
     if (!access) throw new Error("Google did not return an access token for that service account.");
     await googleTokenInfo(access);
-    return { identity: account.clientEmail, detail: `Google accepted the service account ${account.clientEmail}.` };
+    const expiresIn = Number(exchanged.expires_in || 0);
+    // Store the minted token: the JSON key itself is not a bearer token.
+    return {
+      identity: account.clientEmail,
+      detail: `Google accepted the service account ${account.clientEmail}.`,
+      secret: access,
+      expiresAt: expiresIn > 0 ? Date.now() + expiresIn * 1000 : undefined,
+    };
   }
   if (!secret || isPlaceholderCredential(secret)) {
     throw new Error("Paste a Google access token or a service-account JSON key. A blank field is not a connection.");
   }
   const info = await googleTokenInfo(secret);
+  const expiresIn = Number(info.expires_in || 0);
+  const expiresAt = expiresIn > 0 ? Date.now() + expiresIn * 1000 : undefined;
+  const required = item.authConfig?.scopes || [];
+  const missing = missingGoogleScopes(String(info.scope || ""), required);
+  if (String(info.scope || "").trim() && missing.length > 0) {
+    throw new Error(`That Google token is missing: ${missing.join(", ")}. Sign in again and approve those scopes.`);
+  }
   const email = String(info.email || info.sub || "").trim();
   if (!email || isPlaceholderCredential(email)) {
     const scope = String(info.scope || info.azp || "token");
-    return { identity: scope.slice(0, 80), detail: "Google accepted the access token." };
+    return { identity: scope.slice(0, 80), detail: "Google accepted the access token.", expiresAt };
   }
-  return { identity: email, detail: `Google accepted the token for ${email}.` };
+  return { identity: email, detail: `Google accepted the token for ${email}.`, expiresAt };
+}
+
+/** Scopes the token must carry. An empty granted list is left to the server. */
+export function missingGoogleScopes(grantedScopes: string, required: string[]): string[] {
+  const granted = new Set(grantedScopes.split(/\s+/).filter(Boolean));
+  return required.filter((scope) => !granted.has(scope));
 }
 
 async function googleTokenInfo(token: string): Promise<Record<string, unknown>> {
@@ -214,18 +273,10 @@ async function verifySupabase(config: Record<string, string>): Promise<McpVerify
   }
   if (parsed.protocol !== "https:") throw new Error("Supabase project URLs must start with https://.");
   if (!key || isPlaceholderCredential(key)) throw new Error("Supabase needs the anon or service-role key. It was not marked connected.");
-  const health = `${parsed.origin}/auth/v1/health`;
-  const response = await fetch(health, {
+  await requestJson(`${parsed.origin}/auth/v1/health`, {
     method: "GET",
     headers: { apikey: key, Authorization: `Bearer ${key}` },
-    signal: AbortSignal.timeout(15000),
   });
-  if (response.status === 401 || response.status === 403) {
-    throw new Error("Supabase rejected that key. It was not marked connected.");
-  }
-  if (!response.ok) {
-    throw new Error(`Supabase returned ${response.status} for ${parsed.host}. It was not marked connected.`);
-  }
   return { identity: parsed.host, detail: `Supabase accepted the key for ${parsed.host}.` };
 }
 
@@ -288,9 +339,9 @@ async function verifyStripe(secret: string): Promise<McpVerifyResult> {
 
 async function verifyDatadog(secret: string, site?: string): Promise<McpVerifyResult> {
   const key = requireSecret(secret, "Datadog");
-  const host = (site || "https://api.datadoghq.com").replace(/\/+$/, "");
-  const endpoint = host.startsWith("http") ? host : `https://${host}`;
-  const body = await requestJson(`${endpoint.replace(/\/api\/v1\/validate$/, "")}/api/v1/validate`, {
+  const host = datadogApiHost(site);
+  if (!host) throw new Error("Datadog site is not a known API host. The key was not sent.");
+  const body = await requestJson(`https://${host}/api/v1/validate`, {
     method: "GET",
     headers: { "DD-API-KEY": key },
   });
@@ -326,10 +377,102 @@ async function verifyBearer(
     },
   });
   const identity = identityOf(body);
-  if (!identity || isPlaceholderCredential(identity)) {
-    throw new Error(`${provider} answered without an account identity. It was not marked connected.`);
+  const named = identity && !isPlaceholderCredential(identity) ? identity : "";
+  // A 2xx answer already proved the credential; a missing display name is not
+  // a rejection (Apify and Firecrawl nest their account under "data").
+  return {
+    identity: named || `${provider} account (verified)`,
+    detail: named ? `${provider} accepted the credential for ${named}.` : `${provider} accepted the credential.`,
+  };
+}
+
+async function verifyComposio(secret: string, run?: Run): Promise<McpVerifyResult> {
+  const token = requireSecret(secret, "Composio");
+  if (!run) throw new Error("This check runs in the desktop app.");
+  // The page cannot call Composio: the old session URL is gone (410) and the
+  // current API does not allow this webview. The desktop command checks the key.
+  const res = await run("composio_connected_accounts", { apiKey: token });
+  if (!res || typeof res !== "object") {
+    const toast = (await import("../store")).useRonic.getState().toast;
+    throw new Error(toast || "Composio did not accept that key. It was not marked connected.");
   }
-  return { identity, detail: `${provider} accepted the credential for ${identity}.` };
+  const payload = (res as { payload?: { accounts?: unknown } }).payload;
+  const count = Array.isArray(payload?.accounts) ? payload.accounts.length : 0;
+  const consumer = token.startsWith("ck_") || (res as { payload?: { consumer?: boolean } }).payload?.consumer === true;
+  return {
+    identity: "Composio",
+    detail: consumer
+      ? "Composio accepted the consumer key."
+      : count === 0
+        ? "Composio accepted the key. No apps are connected in that project yet."
+        : `Composio accepted the key. ${count} app(s) are connected.`,
+  };
+}
+
+const MCP_INIT = JSON.stringify({
+  jsonrpc: "2.0",
+  id: 1,
+  method: "initialize",
+  params: {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "ronic-os", version: "0" },
+  },
+});
+
+/** The host returned 401 for a fake bearer and 200 for a real session. */
+async function verifyMcpSession(url: string, secret: string, provider: string): Promise<McpVerifyResult> {
+  const token = requireSecret(secret, provider);
+  const body = await requestJson(url, {
+    method: "POST",
+    headers: {
+      Authorization: token.toLowerCase().startsWith("bearer ") ? token : `Bearer ${token}`,
+      Accept: "application/json, text/event-stream",
+      "Content-Type": "application/json",
+    },
+    body: MCP_INIT,
+  });
+  if (body.error) throw new Error(`${provider} rejected that credential. It was not marked connected.`);
+  return { identity: provider, detail: `${provider} accepted the credential.` };
+}
+
+async function verifyExa(secret: string): Promise<McpVerifyResult> {
+  const key = requireSecret(secret, "Exa");
+  await requestJson("https://api.exa.ai/search", {
+    method: "POST",
+    headers: { "x-api-key": key, Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ query: "exa", numResults: 1, type: "keyword" }),
+  });
+  return { identity: "Exa", detail: "Exa accepted the key." };
+}
+
+async function verifyApollo(secret: string): Promise<McpVerifyResult> {
+  const key = requireSecret(secret, "Apollo");
+  const body = await requestJson("https://api.apollo.io/api/v1/auth/health", {
+    method: "GET",
+    headers: { "x-api-key": key, Accept: "application/json" },
+  });
+  if (body.is_logged_in !== true) throw new Error("Apollo rejected that key. It was not marked connected.");
+  return { identity: "Apollo", detail: "Apollo accepted the key." };
+}
+
+async function verifyPerplexity(secret: string): Promise<McpVerifyResult> {
+  const key = requireSecret(secret, "Perplexity");
+  await requestJson("https://api.perplexity.ai/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "sonar", messages: [{ role: "user", content: "ping" }], max_tokens: 1 }),
+  });
+  return { identity: "Perplexity", detail: "Perplexity accepted the key." };
+}
+
+async function verifyPolygon(secret: string): Promise<McpVerifyResult> {
+  const key = requireSecret(secret, "Polygon");
+  await requestJson(`https://api.polygon.io/v1/marketstatus/now?apiKey=${encodeURIComponent(key)}`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+  });
+  return { identity: "Polygon", detail: "Polygon accepted the key." };
 }
 
 async function verifyHeader(
@@ -350,8 +493,29 @@ function githubIdentity(body: Record<string, unknown>): string {
 }
 
 function jsonIdentity(body: Record<string, unknown>): string {
-  const user = body.user as { email?: string; name?: string } | undefined;
-  return String(body.email || body.login || body.name || body.id || user?.email || user?.name || body.team || "");
+  const record = (value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  const data = record(body.data) || record(body.user) || record(body.account) || record(body.profile);
+  const first = Array.isArray(body.results) ? record(body.results[0]) : undefined;
+  const pick = (value: unknown) =>
+    typeof value === "string" ? value.trim() : typeof value === "number" ? String(value) : "";
+  return (
+    pick(body.email) ||
+    pick(body.login) ||
+    pick(body.username) ||
+    pick(body.name) ||
+    pick(body.id) ||
+    pick(body.team) ||
+    pick(data?.email) ||
+    pick(data?.login) ||
+    pick(data?.username) ||
+    pick(data?.name) ||
+    pick(data?.id) ||
+    pick(first?.email) ||
+    pick(first?.username) ||
+    pick(first?.name) ||
+    ""
+  );
 }
 
 function requireSecret(secret: string, provider: string): string {
@@ -362,32 +526,93 @@ function requireSecret(secret: string, provider: string): string {
   return token;
 }
 
+function headerRecord(headers: HeadersInit | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headers)) {
+    for (const [key, value] of headers) out[key] = value;
+    return out;
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    if (Array.isArray(parsed)) return { items: parsed.length };
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function parseProviderBody(text: string): Record<string, unknown> {
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  const direct = parseJsonObject(trimmed);
+  if (direct) return direct;
+  for (const line of trimmed.split(/\r?\n/)) {
+    const data = line.startsWith("data:") ? line.slice(5).trim() : "";
+    if (!data.startsWith("{")) continue;
+    const parsed = parseJsonObject(data);
+    if (parsed) return parsed;
+  }
+  if (trimmed.startsWith("event:") || trimmed.startsWith("data:")) return { sse: true };
+  throw new Error("The provider answer was not JSON. It was not marked connected.");
+}
+
+function providerStatus(status: number, text: string): Record<string, unknown> {
+  if (status === 401 || status === 403) {
+    throw new Error("The provider rejected that credential. It was not marked connected.");
+  }
+  if (status === 404) {
+    throw new Error("The provider address was not found. It was not marked connected.");
+  }
+  if (status < 200 || status >= 300) {
+    throw new Error(`The provider returned ${status}. It was not marked connected.`);
+  }
+  return parseProviderBody(text);
+}
+
 async function requestJson(url: string, init: RequestInit): Promise<Record<string, unknown>> {
+  if (activeRun && inDesktop()) {
+    const headers = headerRecord(init.headers);
+    const body = typeof init.body === "string" ? init.body : init.body instanceof URLSearchParams ? init.body.toString() : undefined;
+    let res: unknown;
+    try {
+      res = await activeRun("provider_http", {
+        method: (init.method || "GET").toUpperCase(),
+        url,
+        headers,
+        body,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      throw new Error(message || "The provider could not be reached. It was not marked connected.");
+    }
+    const payload = res && typeof res === "object" ? (res as { payload?: { status?: number; body?: string } }).payload : undefined;
+    if (!payload || typeof payload.status !== "number") {
+      throw new Error("The provider could not be reached. It was not marked connected.");
+    }
+    return providerStatus(payload.status, String(payload.body || ""));
+  }
   let response: Response;
   try {
     response = await fetch(url, { ...init, signal: AbortSignal.timeout(15000) });
   } catch {
     throw new Error("The provider could not be reached. It was not marked connected.");
   }
-  const text = await response.text();
-  if (response.status === 401 || response.status === 403) {
-    throw new Error("The provider rejected that credential. It was not marked connected.");
-  }
-  if (response.status === 404) {
-    throw new Error("The provider address was not found. It was not marked connected.");
-  }
-  if (!response.ok) {
-    throw new Error(`The provider returned ${response.status}. It was not marked connected.`);
-  }
-  if (!text.trim()) return {};
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
-    if (Array.isArray(parsed)) return { items: parsed.length };
-    return {};
-  } catch {
-    throw new Error("The provider answer was not JSON. It was not marked connected.");
-  }
+  return providerStatus(response.status, await response.text());
 }
 
 async function verifyEmail(config: Record<string, string>): Promise<McpVerifyResult> {
@@ -485,13 +710,12 @@ async function verifyLink(secret: string): Promise<McpVerifyResult> {
 
 async function verifyAtlassian(secret: string, identity: string, endpoint?: string): Promise<McpVerifyResult> {
   const token = requireSecret(secret, "Atlassian");
-  const siteRaw = [endpoint || "", identity].find((value) => value.includes("atlassian.net")) || "";
+  const host = [endpoint || "", identity].map((value) => atlassianApiHost(value)).find((value) => value) || "";
   const email = [identity, endpoint || ""].find((value) => value.includes("@")) || "";
-  if (token.startsWith("ATATT") && (!siteRaw || !email)) {
+  if (token.startsWith("ATATT") && (!host || !email)) {
     throw new Error("An Atlassian API token needs the account email and the site (your-site.atlassian.net). It was not marked connected.");
   }
-  if (siteRaw && email) {
-    const host = siteRaw.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  if (host && email) {
     const body = await requestJson(`https://${host}/rest/api/3/myself`, {
       method: "GET",
       headers: { Authorization: `Basic ${btoa(`${email}:${token}`)}`, Accept: "application/json" },

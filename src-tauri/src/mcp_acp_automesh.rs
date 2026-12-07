@@ -1,9 +1,8 @@
 //! Universal MCP and ACP mesh.
 //!
 //! MCP stays the tool and memory bus (the existing authenticated bridge).
-//! ACP is a local JSON-RPC inbox for peer tasks. Neither port is opened
-//! without the bridge bearer token. Config writes merge `ronic-os`
-//! and leave every other server in place.
+//! The peer inbox uses local JSON-RPC. Coding Agents speaks ACP over stdio.
+//! Tool calls require the bridge bearer token. Config writes preserve other servers.
 
 use crate::capabilities::{self, in_index};
 use crate::code_mode;
@@ -48,14 +47,14 @@ const KNOWN: &[Known] = &[
     Known { id: "grok_web", name: "Grok Web", kind: "webapp", protocol: "Site chat · context attach (MCP via tunnel)" },
     Known { id: "cursor_ide", name: "Cursor", kind: "desktop_ide", protocol: "MCP Streamable HTTP" },
     Known { id: "vscode_ide", name: "VS Code", kind: "desktop_ide", protocol: "MCP Streamable HTTP" },
-    Known { id: "claude_desktop", name: "Claude Desktop", kind: "desktop_ide", protocol: "MCP Streamable HTTP" },
-    Known { id: "claude_cli", name: "Claude Code CLI", kind: "coding_cli", protocol: "ACP + MCP Hybrid" },
-    Known { id: "codex_cli", name: "Codex CLI", kind: "coding_cli", protocol: "ACP + MCP Hybrid" },
-    Known { id: "agy_cli", name: "Gemini CLI", kind: "coding_cli", protocol: "ACP + MCP Hybrid" },
-    Known { id: "aider", name: "Aider", kind: "coding_cli", protocol: "ACP + MCP Hybrid" },
-    Known { id: "opencode", name: "OpenCode", kind: "coding_cli", protocol: "ACP + MCP Hybrid" },
-    Known { id: "grokbot", name: "Grokbot", kind: "external_bot", protocol: "ACP + MCP Hybrid" },
-    Known { id: "hermes", name: "Hermes", kind: "external_bot", protocol: "ACP + MCP Hybrid" },
+    Known { id: "claude_desktop", name: "Claude Desktop", kind: "desktop_ide", protocol: "MCP stdio" },
+    Known { id: "claude_cli", name: "Claude Code CLI", kind: "coding_cli", protocol: "MCP Streamable HTTP" },
+    Known { id: "codex_cli", name: "Codex CLI", kind: "coding_cli", protocol: "MCP Streamable HTTP" },
+    Known { id: "agy_cli", name: "Gemini CLI", kind: "coding_cli", protocol: "MCP Streamable HTTP" },
+    Known { id: "aider", name: "Aider", kind: "coding_cli", protocol: "Context file" },
+    Known { id: "opencode", name: "OpenCode", kind: "coding_cli", protocol: "MCP Streamable HTTP" },
+    Known { id: "grokbot", name: "Grokbot", kind: "external_bot", protocol: "Peer inbox" },
+    Known { id: "hermes", name: "Hermes", kind: "external_bot", protocol: "Peer inbox" },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,12 +123,14 @@ pub struct MeshStatus {
     pub dts_tokens: u32,
     pub raw_schema_tokens: u32,
     pub apps: Vec<MeshApp>,
+    pub agents: Vec<crate::peer_tasks::Agent>,
     pub tunnel: crate::tunnel::TunnelStatus,
 }
 
 pub fn start(app: AppHandle) {
     let alias = app.clone();
     std::thread::spawn(move || serve_alias(alias));
+    crate::peer_tasks::spawn(app.clone());
     std::thread::spawn(move || serve_acp(app));
 }
 
@@ -139,6 +140,52 @@ pub fn code_mode_enabled(home: &Path) -> bool {
 
 pub fn known_target(id: &str) -> bool {
     KNOWN.iter().any(|item| item.id == id) || id == "mem0"
+}
+
+pub(crate) fn external_apps() -> impl Iterator<Item = (&'static str, &'static str)> {
+    KNOWN.iter().map(|app| (app.id, app.name))
+}
+
+pub(crate) fn external_name(id: &str) -> Option<&'static str> {
+    external_apps().find_map(|(app, name)| (app == id).then_some(name))
+}
+
+pub(crate) fn external_app_for_host(host: &str) -> Option<&'static str> {
+    let under = |domain: &str| host == domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'));
+    if under("chatgpt.com") || under("openai.com") { Some("chatgpt_web") }
+    else if under("claude.ai") || under("claude.com") || under("anthropic.com") { Some("claude_web") }
+    else if under("gemini.google.com") { Some("gemini_web") }
+    else if under("grok.com") || under("x.ai") { Some("grok_web") }
+    else { None }
+}
+
+pub(crate) fn local_target(target: &str) -> bool {
+    matches!(target.trim().to_ascii_lowercase().as_str(), "ronic-os" | "ronic os" | "ronic_os" | "ronicos")
+}
+
+pub(crate) fn peer_allowed(home: &Path, id: &str) -> bool {
+    read_peer_flags(home).is_some_and(|flags| flags.apps.get(id).map_or(true, |entry| entry.allow_peer_calls))
+}
+
+pub(crate) fn peer_shares(home: &Path, bot: &str, caller: &crate::peer_tasks::Caller, capability: &str) -> bool {
+    let Some(flags) = read_peer_flags(home) else { return false };
+    [Some(bot), Some(caller.id.as_str()), caller.app.as_deref()].into_iter().flatten().all(|id| {
+        flags.apps.get(id).map_or(true, |entry| match capability {
+            "memory" => entry.share_memory,
+            "skills" => entry.share_skills,
+            "plugins" => entry.share_plugins,
+            _ => false,
+        })
+    })
+}
+
+fn read_peer_flags(home: &Path) -> Option<FlagsFile> {
+    let _guard = IO.lock().unwrap_or_else(|poison| poison.into_inner());
+    match fs::read_to_string(home.join("mesh").join("flags.json")) {
+        Ok(text) => serde_json::from_str(&text).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(FlagsFile::default()),
+        Err(_) => None,
+    }
 }
 
 pub fn ask_peer(conn: &Connection, home: &Path, source: &str, target: &str, task: &str) -> Result<Value, String> {
@@ -205,7 +252,7 @@ pub fn ask_peer(conn: &Connection, home: &Path, source: &str, target: &str, task
     }))
 }
 
-pub fn status_of(conn: &Connection, home: &Path) -> MeshStatus {
+pub fn status_of(conn: &Connection, home: &Path, unlocked: bool) -> MeshStatus {
     let flags = load_flags(home);
     let settings = db::settings_of(conn).unwrap_or_default();
     let bridge = workspace_bridge::status();
@@ -218,7 +265,7 @@ pub fn status_of(conn: &Connection, home: &Path) -> MeshStatus {
         bridge.endpoint.clone()
     };
     let acp_endpoint = if acp_port == 0 {
-        "ACP bus is still starting".to_string()
+        "Peer inbox is still starting".to_string()
     } else {
         format!("http://127.0.0.1:{acp_port}/acp")
     };
@@ -260,7 +307,8 @@ pub fn status_of(conn: &Connection, home: &Path) -> MeshStatus {
         dts_tokens: spec.token_count_estimate,
         raw_schema_tokens: spec.raw_mcp_schema_tokens,
         apps,
-        tunnel: tunnel::status(&read_token()),
+        agents: crate::peer_tasks::list(conn, home, unlocked).unwrap_or_default(),
+        tunnel: tunnel::status(),
     }
 }
 
@@ -272,9 +320,8 @@ pub fn connect_all(app: &AppHandle, conn: &Connection, home: &Path) -> Result<Ve
     let settings = db::settings_of(conn).unwrap_or_default();
     for item in KNOWN {
         let (installed, _, _) = locate(item.id, &settings, home);
-        let mut entry = AppFlags::all_on();
+        let entry = flags.apps.entry(item.id.to_string()).or_insert_with(AppFlags::all_on);
         entry.auto_connected = installed;
-        flags.apps.insert(item.id.to_string(), entry);
     }
     save_flags_locked(home, &flags)?;
     let mut notes = Vec::new();
@@ -291,7 +338,7 @@ pub fn connect_all(app: &AppHandle, conn: &Connection, home: &Path) -> Result<Ve
         Err(error) => notes.push(error),
     }
     notes.push(write_hub(home)?);
-    notes.extend(extra_configs(conn, home)?);
+    notes.extend(extra_configs()?);
     Ok(notes)
 }
 
@@ -312,9 +359,6 @@ pub fn set_flags(
         flags.code_mode_on = value;
     }
     if let (Some(app_id), Some(field), Some(value)) = (app_id, field, value) {
-        if !KNOWN.iter().any(|item| item.id == app_id) {
-            return Err("That app is not on the mesh.".into());
-        }
         let entry = flags.apps.entry(app_id.to_string()).or_insert_with(AppFlags::all_on);
         match field {
             "autoConnected" => entry.auto_connected = value,
@@ -391,28 +435,8 @@ pub fn open_webapp(app: &AppHandle, app_id: &str) -> Result<String, String> {
 /// harness account itself. That registration — not the sign-in — is what
 /// makes the harness speak MCP.
 pub fn open_connector_setup(app: &AppHandle, app_id: &str) -> Result<String, String> {
-    let (title, url, steps) = match app_id {
-        "chatgpt_web" => (
-            "ChatGPT",
-            "https://chatgpt.com/#settings/apps",
-            "In ChatGPT: Settings, Apps & Connectors. Enable developer mode if asked, then create an app from the MCP URL below. ChatGPT fetches it from OpenAI's servers, which is why the public tunnel is required.",
-        ),
-        "claude_web" => (
-            "Claude",
-            "https://claude.ai/settings/connectors",
-            "In Claude: Settings, Connectors, Add custom connector. Paste the MCP URL below. Claude fetches it from Anthropic's servers, which is why the public tunnel is required.",
-        ),
-        "grok_web" => (
-            "Grok",
-            "https://grok.com/settings",
-            "Grok's app settings open where its integrations live. If custom MCP apps are available on your account, paste the MCP URL below.",
-        ),
-        "gemini_web" => {
-            return Err("Gemini web has no custom MCP connector for consumer accounts. Use the Gemini CLI (already on the local MCP hub) or point any MCP client at the tunnel URL.".into())
-        }
-        _ => return Err("That app has no connector setup page.".into()),
-    };
-    open_webapp_at(app, app_id, title, url, format!("{steps}"))
+    let connector = crate::dock_mcp::web_connector(app_id)?;
+    open_webapp_at(app, app_id, connector.title, connector.url, connector.note.into())
 }
 
 fn open_webapp_at(app: &AppHandle, app_id: &str, title: &str, url: &str, note: String) -> Result<String, String> {
@@ -525,14 +549,14 @@ fn locate(id: &str, settings: &crate::models::Settings, home: &Path) -> (bool, S
         "grokbot" => {
             let (inst, path, _) = edition_status("grokbot", "Grokbot");
             if inst {
-                (true, path, "MCP & ACP Connected · Detected on disk".into())
+                (true, path, "Detected on disk".into())
             } else {
                 let grok_dir = user_home().join(".grok");
                 let grokbot_dir = user_home().join(".grokbot");
                 let web_dir = crate::site_window::profile_dir(home, "webapp_grok");
                 let web_dir2 = crate::site_window::profile_dir(home, "ronic_webapp_grok_web");
                 if grokbot_dir.is_dir() || grok_dir.is_dir() {
-                    (true, (if grokbot_dir.is_dir() { grokbot_dir } else { grok_dir }).display().to_string(), "MCP & ACP Connected · ~/.grokbot".into())
+                    (true, (if grokbot_dir.is_dir() { grokbot_dir } else { grok_dir }).display().to_string(), "Detected on disk".into())
                 } else if web_dir.exists() || web_dir2.exists() {
                     (true, "https://grok.com".into(), "Grok web session on disk · chat only".into())
                 } else {
@@ -605,15 +629,15 @@ fn client_paths() -> Vec<PathBuf> {
     let home = user_home();
     let mut paths = vec![
         home.join(".claude.json"),
-        home.join(".cursor").join("mcp.json"),
+        workspace_bridge::cursor_mcp_config(&home),
+        workspace_bridge::copilot_mcp_config(&home),
         home.join(".gemini").join("settings.json"),
         home.join(".codex").join("config.toml"),
         home.join(".config").join("opencode").join("opencode.json"),
         home.join(".ronicos").join("mcp-hub.json"),
     ];
+    paths.extend(workspace_bridge::vscode_mcp_configs(&home).into_iter().map(|(_, path)| path));
     if let Some(appdata) = appdata() {
-        paths.push(appdata.join("Code").join("User").join("mcp.json"));
-        paths.push(appdata.join("Code - Insiders").join("User").join("mcp.json"));
         paths.push(appdata.join("Claude").join("claude_desktop_config.json"));
     }
     paths
@@ -623,8 +647,7 @@ fn write_hub(home: &Path) -> Result<String, String> {
     let entry = hub_entry()?;
     let path = home.join("mcp-hub.json");
     backup(home, &path);
-    let payload = json!({ "mcpServers": { "ronic-os": entry } });
-    fs::write(&path, serde_json::to_vec_pretty(&payload).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
+    workspace_bridge::upsert_mcp(&path, &entry, true)?;
     Ok(format!("Master CLI hub ({})", path.display()))
 }
 
@@ -646,36 +669,12 @@ fn hub_entry() -> Result<Value, String> {
     }))
 }
 
-fn extra_configs(conn: &Connection, home: &Path) -> Result<Vec<String>, String> {
+fn extra_configs() -> Result<Vec<String>, String> {
     let entry = match hub_entry() {
         Ok(entry) => entry,
         Err(error) => return Ok(vec![error]),
     };
     let mut notes = Vec::new();
-    if let Some(appdata) = appdata() {
-        let insiders = appdata.join("Code - Insiders").join("User");
-        if insiders.is_dir() {
-            let path = insiders.join("mcp.json");
-            backup(home, &path);
-            match workspace_bridge::upsert_mcp_map(&path, "servers", &entry, true) {
-                Ok(_) => notes.push(format!("VS Code Insiders ({})", path.display())),
-                Err(error) => notes.push(error),
-            }
-        }
-    }
-    let settings = db::settings_of(conn).unwrap_or_default();
-    let root = settings.project_root.trim();
-    if !root.is_empty() {
-        let vscode = PathBuf::from(root).join(".vscode");
-        if vscode.is_dir() {
-            let path = vscode.join("mcp.json");
-            backup(home, &path);
-            match workspace_bridge::upsert_mcp_map(&path, "servers", &entry, true) {
-                Ok(_) => notes.push(format!("Workspace VS Code ({})", path.display())),
-                Err(error) => notes.push(error),
-            }
-        }
-    }
     notes.push(append_codex(&entry)?);
     notes.push(merge_opencode(&entry)?);
     notes.push("Aider and OpenCode read ~/.ronicos/mcp-hub.json when they are started with that MCP config. Their own config files were left alone unless OpenCode's JSON was already present.".into());
@@ -687,10 +686,6 @@ fn append_codex(entry: &Value) -> Result<String, String> {
     if !path.is_file() {
         return Ok(format!("Codex config was left absent ({})", path.display()));
     }
-    let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-    if text.contains("ronicos-mcp-hub") {
-        return Ok(format!("Codex already has the Ronic hub marker ({})", path.display()));
-    }
     let url = entry.get("url").and_then(|value| value.as_str()).unwrap_or("");
     let token = entry
         .pointer("/headers/Authorization")
@@ -699,13 +694,8 @@ fn append_codex(entry: &Value) -> Result<String, String> {
         .trim_start_matches("Bearer ")
         .trim();
     backup(&crate::util::product_home(), &path);
-    let mut file = fs::OpenOptions::new().append(true).open(&path).map_err(|error| error.to_string())?;
-    writeln!(
-        file,
-        "\n# ronicos-mcp-hub\n[mcp_servers.ronic-os]\nurl = \"{url}\"\n\n[mcp_servers.ronic-os.http_headers]\nAuthorization = \"Bearer {token}\"\n"
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(format!("Codex config appended ({})", path.display()))
+    let changed = workspace_bridge::upsert_codex_mcp_toml(&path, url, token)?;
+    Ok(format!("Codex config {} ({})", if changed { "updated" } else { "retained" }, path.display()))
 }
 
 fn merge_opencode(entry: &Value) -> Result<String, String> {
@@ -713,25 +703,9 @@ fn merge_opencode(entry: &Value) -> Result<String, String> {
     if !path.is_file() {
         return Ok(format!("OpenCode config was left absent ({})", path.display()));
     }
-    let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-    let mut root: Value = match serde_json::from_str::<Value>(&text) {
-        Ok(value) if value.is_object() => value,
-        _ => return Ok(format!("OpenCode config is not a JSON object, so it was left unchanged ({})", path.display())),
-    };
-    let mcp = root.as_object_mut().unwrap().entry("mcp").or_insert_with(|| json!({}));
-    if !mcp.is_object() {
-        return Ok(format!("OpenCode mcp field is not an object, so it was left unchanged ({})", path.display()));
-    }
     backup(&crate::util::product_home(), &path);
-    mcp.as_object_mut().unwrap().insert(
-        "ronic-os".into(),
-        json!({
-            "type": "remote",
-            "url": entry.get("url").cloned().unwrap_or(Value::Null),
-            "headers": entry.get("headers").cloned().unwrap_or_else(|| json!({})),
-        }),
-    );
-    fs::write(&path, serde_json::to_vec_pretty(&root).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
+    let config = json!({ "type":"remote", "url":entry["url"], "headers":entry["headers"] });
+    workspace_bridge::upsert_mcp_map(&path, "mcp", &config, false)?;
     Ok(format!("OpenCode config merged ({})", path.display()))
 }
 
@@ -771,7 +745,7 @@ fn append_task(home: &Path, record: &Value) -> Result<(), String> {
     writeln!(file, "{record}").map_err(|error| error.to_string())
 }
 
-fn active_profile(conn: &Connection) -> String {
+pub(crate) fn active_profile(conn: &Connection) -> String {
     if let Ok(Some(id)) = db::kv_get(conn, "active_profile") {
         if !id.trim().is_empty() {
             return id;
@@ -789,6 +763,10 @@ fn clip(text: &str, max_chars: usize) -> String {
     out
 }
 
+pub(crate) fn alias_ready() -> bool {
+    ALIAS_PORT.load(Ordering::Acquire) == MCP_ALIAS
+}
+
 fn serve_alias(app: AppHandle) {
     for _ in 0..50 {
         if workspace_bridge::status().port != 0 {
@@ -800,33 +778,19 @@ fn serve_alias(app: AppHandle) {
         Ok(listener) => listener,
         Err(_) => return,
     };
-    ALIAS_PORT.store(MCP_ALIAS, Ordering::Relaxed);
+    ALIAS_PORT.store(MCP_ALIAS, Ordering::Release);
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else { continue };
         let app = app.clone();
         std::thread::spawn(move || {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
-            let Ok((head, headers, body)) = workspace_bridge::read_request(&mut stream) else { return };
-            let mut parts = head.split_whitespace();
-            let method = parts.next().unwrap_or("");
-            let target = parts.next().unwrap_or("/");
-            let token = read_token();
-            let reply = crate::mcp_oauth::dispatch(crate::mcp_oauth::store(), method, target, &headers, &body, &token);
-            if reply.rpc {
-                // An authorized call through this port is real evidence that a
-                // client — local or through the tunnel — spoke MCP.
+            let Ok(store) = crate::mcp_oauth::store() else {
+                let _ = workspace_bridge::write_response(&mut stream, 503, "application/json", br#"{"error":"Local OAuth storage is unavailable"}"#);
+                return;
+            };
+            if crate::mcp_oauth::serve_http(&mut stream, store, |caller, name, args| workspace_bridge::tool_response(&app, caller, name, args)) {
                 tunnel::record_mcp_call();
-                match workspace_bridge::mcp_json_rpc(&app, &body) {
-                    Some(bytes) => {
-                        let _ = workspace_bridge::write_response(&mut stream, 200, "application/json", &bytes);
-                    }
-                    None => {
-                        let _ = workspace_bridge::write_response(&mut stream, 202, "application/json", b"");
-                    }
-                }
-            } else {
-                let _ = workspace_bridge::write_response_extra(&mut stream, reply.status, reply.content_type, &reply.body, &reply.headers);
             }
         });
     }
@@ -880,7 +844,7 @@ fn acp_rpc(app: &AppHandle, body: &[u8]) -> Vec<u8> {
         "initialize" | "ping" => Ok(json!({
             "protocol": "acp-jsonrpc-2.0",
             "methods": ["initialize", "ping", "session/prompt", "ronic/askPeer"],
-            "note": "session/prompt stores a peer ticket. It does not stream a diff or start a PTY."
+            "note": "Named bots receive durable tasks. MCP exposes status, results and conversations."
         })),
         "session/prompt" | "ronic/askPeer" => {
             let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -888,9 +852,7 @@ fn acp_rpc(app: &AppHandle, body: &[u8]) -> Vec<u8> {
             let task = params.get("prompt").or_else(|| params.get("task")).and_then(|value| value.as_str()).unwrap_or("");
             match app.try_state::<AppState>() {
                 Some(state) => {
-                    let home = state.home.clone();
-                    let conn = state.conn.lock().unwrap_or_else(|poison| poison.into_inner());
-                    ask_peer(&conn, &home, "acp", target, task).map_err(|error| error)
+                    crate::peer_tasks::legacy(&state, &crate::peer_tasks::Caller::local(), &json!({"target":target,"task":task}), false)
                 }
                 None => Err("workspace database is not open".into()),
             }
@@ -911,7 +873,7 @@ fn read_token() -> String {
 #[tauri::command]
 pub async fn mesh_status(state: State<'_, AppState>) -> Result<MeshStatus, String> {
     let conn = state.conn.lock().unwrap_or_else(|poison| poison.into_inner());
-    Ok(status_of(&conn, &state.home))
+    Ok(status_of(&conn, &state.home, state.unlocked.load(Ordering::SeqCst)))
 }
 
 #[tauri::command]
@@ -922,7 +884,7 @@ pub async fn mesh_connect_all(app: AppHandle, state: State<'_, AppState>) -> Res
     };
     let mut status = {
         let conn = state.conn.lock().unwrap_or_else(|poison| poison.into_inner());
-        status_of(&conn, &state.home)
+        status_of(&conn, &state.home, state.unlocked.load(Ordering::SeqCst))
     };
     status.note = note;
     Ok(status)
@@ -937,6 +899,13 @@ pub async fn mesh_set_flags(
     field: Option<String>,
     value: Option<bool>,
 ) -> Result<MeshStatus, String> {
+    let conn = state.conn.lock().unwrap_or_else(|poison| poison.into_inner());
+    let unlocked = state.unlocked.load(Ordering::SeqCst);
+    if let Some(id) = app_id.as_deref() {
+        if external_name(id).is_none() && !crate::peer_tasks::list(&conn, &state.home, unlocked)?.iter().any(|agent| agent.id == id) {
+            return Err("That app or agent is not on the mesh.".into());
+        }
+    }
     set_flags(
         &state.home,
         auto_connect_on_auth,
@@ -945,8 +914,7 @@ pub async fn mesh_set_flags(
         field.as_deref(),
         value,
     )?;
-    let conn = state.conn.lock().unwrap_or_else(|poison| poison.into_inner());
-    Ok(status_of(&conn, &state.home))
+    Ok(status_of(&conn, &state.home, unlocked))
 }
 
 #[tauri::command]
@@ -962,7 +930,6 @@ pub async fn open_mcp_connected_webapp(app: AppHandle, app_id: String) -> Result
 
 #[tauri::command]
 pub async fn open_harness_mcp_setup(app: AppHandle, app_id: String) -> Result<String, String> {
-    crate::mcp_oauth::arm_consent();
     open_connector_setup(&app, app_id.trim())
 }
 
@@ -977,9 +944,8 @@ pub async fn get_webapp_mcp_context_bundle(state: State<'_, AppState>, origin: S
 }
 
 #[tauri::command]
-pub async fn ronic_ask_peer_app(state: State<'_, AppState>, source: String, target: String, task: String) -> Result<Value, String> {
-    let conn = state.conn.lock().unwrap_or_else(|poison| poison.into_inner());
-    ask_peer(&conn, &state.home, source.trim(), target.trim(), task.trim())
+pub async fn ronic_ask_peer_app(state: State<'_, AppState>, target: String, task: String) -> Result<Value, String> {
+    crate::peer_tasks::legacy(&state, &crate::peer_tasks::Caller::desktop(), &json!({"target":target,"task":task}), false)
 }
 
 #[cfg(test)]

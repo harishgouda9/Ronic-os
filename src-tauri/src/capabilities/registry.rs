@@ -1,14 +1,19 @@
 use crate::models::{McpServer, PluginPackage, RegistryTool};
 
 pub const BUILTINS: &[(&str, &str)] = &[
-    ("list_memory", "List workspace memories as short structured markdown cards."),
-    ("search_memory", "Search memory titles and body text. Each hit is a short structured markdown card."),
+    ("list_memory", "List workspace and bot memories as short structured markdown cards."),
+    ("search_memory", "Hybrid keyword + semantic search over active memory titles, body text, and graph links."),
+    ("read_memory", "Read the full unclipped text and 1-hop graph links of one memory by id or title."),
     ("save_memory", "Save or update a memory. The same title updates that note and keeps its vault, file, scope, and graph links. The save rewrites a structured markdown sheet. Edit with this tool, not by rewriting the file."),
+    ("forget_memory", "Invalidate and remove an outdated or incorrect memory by id or title from active recall."),
     ("curate_memory", "Add, replace, or remove one short always-on fact. A write over the cap is refused."),
     ("update_memory_graph", "Add, change, or remove one graph link without rewriting the note."),
+    ("read_memory_graph", "Inspect outgoing and incoming knowledge-graph links and excerpts for an entity or memory title."),
     ("list_skills", "List the skill index for this profile."),
     ("list_providers", "List providers and their status."),
     ("list_threads", "List chat tasks."),
+    ("set_task", "Record this chat's open task status (doing, blocked, waiting, done) and next step."),
+    ("send_message", "Post a short progress update while working (mode='update') or finish cleanly with a final answer (mode='final')."),
     ("load_skill", "Load one SKILL.md playbook for this turn."),
     ("load_skill_file", "Load one supporting reference or script as text."),
     ("skill_manage", "Propose a new or updated SKILL.md. A person approves the write."),

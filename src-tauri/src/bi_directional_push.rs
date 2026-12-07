@@ -48,27 +48,20 @@ fn execute_push_callback(
     sender_id: &str,
     allowlisted_owner_id: &str,
 ) -> Result<String, String> {
-    if sender_id.trim() != allowlisted_owner_id.trim() {
+    let sender = sender_id.trim();
+    let owner = allowlisted_owner_id.trim();
+    if sender.is_empty() || owner.is_empty() || sender != owner {
         return Err("UNAUTHORIZED: Push action callback rejected from invalid sender ID.".to_string());
     }
 
     if callback_action_id.starts_with("approve_tx_") {
-        Ok(format!(
-            "✅ [Remote Callback] Processed button '{}' -> Signed transaction via <1ms Rust Policy Signer.",
-            callback_action_id
-        ))
+        Ok("This check does not sign. A connected phone owner reviews that pending transaction.".into())
     } else if callback_action_id.starts_with("reject_tx_") {
-        Ok(format!(
-            "❌ [Remote Callback] Processed button '{}' -> Transaction rejected; Fail-Closed gate stays locked.",
-            callback_action_id
-        ))
+        Ok("This check does not reject a transaction. A connected phone owner sends the rejection.".into())
     } else if callback_action_id == "view_pip_screenshot" {
-        Ok(
-            "📸 [Remote Callback] Captured fresh Set-of-Marks PNG of active Bot Mini-Computer window and sent photo to your phone chat."
-                .to_string(),
-        )
+        Ok("Phone screenshot is not available. Open the desktop computer view.".into())
     } else {
-        Ok(format!("✓ Executed remote callback action: {}", callback_action_id))
+        Ok(format!("This check does not run {callback_action_id}."))
     }
 }
 
@@ -96,13 +89,14 @@ mod tests {
     #[test]
     fn callback_routes_approve_reject_and_screen() {
         let approve = execute_push_callback("approve_tx_901", "6194820194", "6194820194").unwrap();
-        assert!(approve.contains("Signed transaction"));
+        assert!(!approve.to_ascii_lowercase().contains("signed"));
+        assert!(approve.contains("does not sign"));
         let reject = execute_push_callback("reject_tx_901", "6194820194", "6194820194").unwrap();
-        assert!(reject.contains("rejected"));
+        assert!(reject.contains("does not reject"));
         let screen = execute_push_callback("view_pip_screenshot", "6194820194", "6194820194").unwrap();
-        assert!(screen.contains("Set-of-Marks"));
+        assert!(screen.contains("desktop computer view"));
         let other = execute_push_callback("custom_ping", "6194820194", "6194820194").unwrap();
-        assert!(other.contains("custom_ping"));
+        assert!(other.contains("does not run"));
     }
 
     #[test]
@@ -111,5 +105,6 @@ mod tests {
         assert!(execute_push_callback("approve_tx_1", " 6194820194 ", "6194820194").is_ok());
         // An empty or missing sender id never matches a real owner id.
         assert!(execute_push_callback("approve_tx_1", "", "6194820194").is_err());
+        assert!(execute_push_callback("approve_tx_1", "", "").is_err());
     }
 }

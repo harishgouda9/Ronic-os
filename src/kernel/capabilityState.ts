@@ -1,5 +1,5 @@
 import type { McpServer, PluginPackage, Skill, SkillProposal, Snapshot } from "../types";
-import { rememberSecret } from "./liveChat";
+import { forgetSecret, rememberSecret } from "./liveChat";
 import { INCLUDED } from "./includedCatalog";
 import { keepDesktop } from "./pluginScreen";
 import { hiddenReason, indexLine, knownToolNames, parseFront, rebuildRegistry, sanitizeSlug } from "./skillIndex";
@@ -311,6 +311,7 @@ export function trustMcp(state: Snapshot, id: string) {
 export function removeMcp(state: Snapshot, id: string) {
   if (!state.mcpServers.some((server) => server.id === id)) return "MCP server not found.";
   state.mcpServers = state.mcpServers.filter((server) => server.id !== id);
+  forgetSecret(`mcp:${id}`);
   redecorate(state);
   return "MCP server removed.";
 }

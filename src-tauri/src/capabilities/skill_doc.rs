@@ -116,7 +116,7 @@ pub fn parse_plugin(raw: &str, fallback_slug: &str) -> ParsedPlugin {
                     tools.push(tool);
                 }
                 "desktop" => {
-                    let mut bit = DesktopBit { kind: String::new(), label: String::new(), target: String::new() };
+                    let mut bit = DesktopBit { kind: String::new(), label: String::new(), target: String::new(), icon: String::new() };
                     if let Some((key, value)) = split_kv(rest) {
                         assign_desktop(&mut bit, key, value);
                     }
@@ -183,6 +183,9 @@ pub fn render_plugin(doc: &ParsedPlugin) -> String {
     out.push_str("desktop:\n");
     for bit in &doc.desktop {
         out.push_str(&format!("  - kind: {}\n    label: {}\n    target: {}\n", bit.kind, bit.label, bit.target));
+        if !bit.icon.is_empty() {
+            out.push_str(&format!("    icon: {}\n", bit.icon));
+        }
     }
     out
 }
@@ -191,8 +194,8 @@ fn plugin_from_json(value: &serde_json::Value, fallback_slug: &str) -> ParsedPlu
     let slug = value.get("id").and_then(|v| v.as_str()).unwrap_or(fallback_slug).to_string();
     let name = value.get("name").and_then(|v| v.as_str()).unwrap_or(&slug).to_string();
     let version = value.get("version").and_then(|v| v.as_str()).unwrap_or("1.0.0").to_string();
-    let has_agent = value.get("has_agent_part").and_then(|v| v.as_bool()).unwrap_or(false);
-    let has_desktop = value.get("has_desktop_part").and_then(|v| v.as_bool()).unwrap_or(false);
+    let has_agent = value.get("has_agent_part").or_else(|| value.get("has_agent")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let has_desktop = value.get("has_desktop_part").or_else(|| value.get("has_desktop")).and_then(|v| v.as_bool()).unwrap_or(false);
     let tools = array_of(value, "tools", |item| DeclaredTool {
         name: item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         description: item.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -203,6 +206,7 @@ fn plugin_from_json(value: &serde_json::Value, fallback_slug: &str) -> ParsedPlu
         kind: item.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         label: item.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         target: item.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        icon: item.get("icon").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
     });
     finish_plugin(slug, name, version, has_agent, has_desktop, tools, hooks, skills, desktop, fallback_slug)
 }
@@ -245,6 +249,7 @@ pub fn keep_desktop(bits: Vec<DesktopBit>) -> Vec<DesktopBit> {
         }
         bit.kind = kind.into();
         bit.label = label;
+        bit.icon = bit.icon.trim().to_string();
         Some(bit)
     }).collect()
 }
@@ -339,11 +344,146 @@ fn assign_tool(tool: &mut DeclaredTool, key: &str, value: &str) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemotePlugin {
+    pub clone_url: String,
+    pub subdir: String,
+    pub slug: String,
+}
+
+/// A GitHub tree or blob link is a repo plus a folder, not a clone URL.
+pub fn remote_plugin(source: &str) -> Option<RemotePlugin> {
+    let source = source.trim().split('?').next().unwrap_or("").trim().trim_end_matches('/');
+    if source.is_empty() || manifest_url(source) {
+        return None;
+    }
+    if let Some(rest) = source.strip_prefix("git@") {
+        let slug = rest.split(['/', ':']).next_back().unwrap_or("plugin").trim_end_matches(".git");
+        return Some(RemotePlugin { clone_url: source.to_string(), subdir: String::new(), slug: sanitize_slug(slug) });
+    }
+    let lower = source.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    if let Some(rest) = github_path(source) {
+        let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+        if parts.len() >= 2 {
+            let owner = parts[0];
+            let repo = parts[1].trim_end_matches(".git");
+            let (subdir, folder) = github_subdir(&parts[2..]);
+            let slug = sanitize_slug(if folder.is_empty() { repo } else { &folder });
+            return Some(RemotePlugin { clone_url: format!("https://github.com/{owner}/{repo}.git"), subdir, slug });
+        }
+    }
+    let slug = sanitize_slug(source.split('/').next_back().unwrap_or("plugin").trim_end_matches(".git"));
+    Some(RemotePlugin { clone_url: source.to_string(), subdir: String::new(), slug })
+}
+
+pub fn manifest_url(source: &str) -> bool {
+    let path = source.trim().split('?').next().unwrap_or("").trim_end_matches('/');
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("github.com/") && (lower.contains("/tree/") || lower.contains("/blob/")) {
+        return false;
+    }
+    lower.ends_with("plugin.yaml") || lower.ends_with("plugin.yml") || lower.ends_with("plugin.json")
+}
+
+pub fn manifest_slug(source: &str) -> String {
+    let path = source.trim().split('?').next().unwrap_or("").trim_end_matches('/');
+    let mut parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    parts.pop();
+    sanitize_slug(parts.last().copied().unwrap_or("plugin"))
+}
+
+pub fn manifest_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    for name in ["plugin.yaml", "plugin.yml", "plugin.json"] {
+        let file = dir.join(name);
+        if file.is_file() {
+            return Some(file);
+        }
+    }
+    None
+}
+
+/// The folder that holds the manifest. A tree link's subdir wins, then the clone root, then the only child plugin.
+pub fn plugin_manifest_dir(root: &std::path::Path, subdir: &str) -> std::path::PathBuf {
+    let subdir = subdir.trim().trim_matches('/');
+    if !subdir.is_empty() && !subdir.contains("..") {
+        let nested = root.join(subdir);
+        if manifest_path(&nested).is_some() {
+            return nested;
+        }
+    }
+    if manifest_path(root).is_some() {
+        return root.to_path_buf();
+    }
+    let mut hits = Vec::new();
+    collect_manifests(root, 2, &mut hits);
+    if hits.len() == 1 {
+        return hits.remove(0);
+    }
+    root.to_path_buf()
+}
+
+fn collect_manifests(dir: &std::path::Path, depth: u8, hits: &mut Vec<std::path::PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "node_modules" || name == "target" {
+            continue;
+        }
+        if manifest_path(&path).is_some() {
+            hits.push(path);
+        } else {
+            collect_manifests(&path, depth - 1, hits);
+        }
+    }
+}
+
+/// Deleting a nested manifest removes the clone folder under plugins/, not only the inner directory.
+pub fn installed_tree(plugins_root: &std::path::Path, source_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let rel = source_path.strip_prefix(plugins_root).ok()?;
+    let name = rel.components().next()?;
+    Some(plugins_root.join(name))
+}
+
+fn github_path(source: &str) -> Option<&str> {
+    let lower = source.to_ascii_lowercase();
+    let at = lower.find("github.com/")?;
+    Some(&source[at + "github.com/".len()..])
+}
+
+fn github_subdir(parts: &[&str]) -> (String, String) {
+    if parts.len() >= 2 && (parts[0] == "tree" || parts[0] == "blob") {
+        let mut rest = parts[2..].to_vec();
+        if parts[0] == "blob" && rest.last().is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower == "plugin.yaml" || lower == "plugin.yml" || lower == "plugin.json"
+        }) {
+            rest.pop();
+        }
+        if rest.iter().any(|part| *part == ".." || part.contains('\\')) {
+            return (String::new(), String::new());
+        }
+        let folder = rest.last().copied().unwrap_or("").to_string();
+        return (rest.join("/"), folder);
+    }
+    (String::new(), String::new())
+}
+
 fn assign_desktop(bit: &mut DesktopBit, key: &str, value: &str) {
     match key {
         "kind" => bit.kind = value.to_string(),
         "label" => bit.label = value.to_string(),
         "target" => bit.target = value.to_string(),
+        "icon" => bit.icon = value.to_string(),
         _ => {}
     }
 }
@@ -354,7 +494,7 @@ fn array_of<T>(value: &serde_json::Value, key: &str, map: impl Fn(&serde_json::V
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_plugin, parse_skill};
+    use super::{installed_tree, manifest_slug, manifest_url, parse_plugin, parse_skill, plugin_manifest_dir, remote_plugin, render_plugin};
 
     #[test]
     fn webview_desktop_bit_becomes_a_side_pane() {
@@ -368,6 +508,44 @@ mod tests {
         assert_eq!(parsed.desktop[1].kind, "pane");
         assert_eq!(parsed.desktop[2].kind, "status");
         assert!(parsed.has_desktop);
+        assert_eq!(parsed.desktop[0].icon, "");
+    }
+
+    #[test]
+    fn plugin_install_keeps_the_screen_icon() {
+        let parsed = parse_plugin(
+            "id: docs-canvas\nname: Docs Canvas\nhas_desktop: true\ndesktop:\n  - kind: webview\n    label: Docs Canvas\n    icon: FileText\n    target: https://example.com/docs\n",
+            "docs-canvas",
+        );
+        assert_eq!(parsed.desktop[0].kind, "pane");
+        assert_eq!(parsed.desktop[0].icon, "FileText");
+        assert!(render_plugin(&parsed).contains("icon: FileText"));
+        let repo = remote_plugin("https://github.com/acme/docs-canvas").unwrap();
+        assert_eq!(repo.clone_url, "https://github.com/acme/docs-canvas.git");
+        assert_eq!(repo.subdir, "");
+        assert_eq!(repo.slug, "docs-canvas");
+        let tree = remote_plugin("https://github.com/acme/kit/tree/main/plugins/docs").unwrap();
+        assert_eq!(tree.clone_url, "https://github.com/acme/kit.git");
+        assert_eq!(tree.subdir, "plugins/docs");
+        assert_eq!(tree.slug, "docs");
+        let blob = remote_plugin("https://github.com/acme/kit/blob/main/plugins/docs/plugin.yaml").unwrap();
+        assert_eq!(blob.subdir, "plugins/docs");
+        assert_eq!(blob.slug, "docs");
+        assert!(remote_plugin("https://example.com/packs/docs/plugin.yaml").is_none());
+        assert!(manifest_url("https://example.com/packs/docs/plugin.yaml"));
+        assert_eq!(manifest_slug("https://example.com/packs/docs/plugin.yaml"), "docs");
+        let escaped = remote_plugin("https://github.com/acme/kit/tree/main/../../etc").unwrap();
+        assert_eq!(escaped.subdir, "");
+        let root = std::env::temp_dir().join(format!("ronic-plug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("plugins").join("docs")).unwrap();
+        std::fs::write(root.join("plugins").join("docs").join("plugin.yaml"), "name: Docs\n").unwrap();
+        assert_eq!(plugin_manifest_dir(&root, "plugins/docs"), root.join("plugins").join("docs"));
+        assert_eq!(plugin_manifest_dir(&root, ""), root.join("plugins").join("docs"));
+        let plugins = root.join("plugins");
+        assert_eq!(installed_tree(&plugins, &plugins.join("docs").join("inner")).unwrap(), plugins.join("docs"));
+        assert!(installed_tree(&plugins, &root.join("elsewhere")).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

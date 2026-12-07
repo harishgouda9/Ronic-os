@@ -2249,6 +2249,7 @@ fn ronic_call(
         ["computer", "inspectNative"] => dispatch("computer.inspectNative", &json!({ "windowFilter": arg_string(args, 0) })),
         ["computer", "haltStatus"] => dispatch("computer.haltStatus", &json!({})),
         ["acp", "askPeer"] => dispatch("acp.askPeer", &json!({ "target": arg_string(args, 0), "prompt": arg_string(args, 1) })),
+        ["agents", method] => dispatch(&format!("agents.{method}"), args.first().unwrap_or(&json!({}))),
         _ => Err(format!("`{}` is not an Ronic Code Mode binding.", path.join("."))),
     }
 }

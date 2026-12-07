@@ -86,7 +86,7 @@ function errorText(error: unknown) {
   return "Could not open this page.";
 }
 
-export function LiveBrowser({ botName, onAsk, onClose }: { botName: string; onAsk: (text: string) => void; onClose: () => void }) {
+export function LiveBrowser({ botName, onAsk, onClose, openUrl = "", openNonce = 0 }: { botName: string; onAsk: (text: string) => void; onClose: () => void; openUrl?: string; openNonce?: number }) {
   const [tabs, setTabs] = useState<PageTab[]>(() => {
     const saved = readPages();
     return saved.length ? saved : [blankTab()];
@@ -277,6 +277,15 @@ export function LiveBrowser({ botName, onAsk, onClose }: { botName: string; onAs
     setDraft(next);
     visit(next, focus, same);
   }
+
+  const opened = useRef("");
+  useEffect(() => {
+    if (!openUrl || openNonce === 0) return;
+    const token = `${openNonce}|${openUrl}`;
+    if (opened.current === token) return;
+    opened.current = token;
+    go(openUrl, true, true);
+  }, [openUrl, openNonce]);
 
   function select(index: number) {
     const url = tabs[index]?.url ?? "";

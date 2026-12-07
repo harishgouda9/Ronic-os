@@ -2,6 +2,8 @@ mod agent;
 mod bot_screen;
 mod bots;
 mod chief_delegation;
+mod coding_acp;
+mod coding_agents;
 mod capabilities;
 mod commands;
 mod computer;
@@ -13,9 +15,11 @@ mod memory;
 mod models;
 mod policy;
 mod proxy;
+mod provider_oauth;
 mod redact;
 mod repair;
 mod research;
+mod shopping;
 mod remediation_core;
 mod scan;
 mod site_session;
@@ -46,6 +50,7 @@ pub mod licensing;
 mod harness2_engine;
 mod kernel_ops;
 mod mcp_acp_automesh;
+mod peer_tasks;
 mod mcp_oauth;
 pub mod messaging_gateway;
 pub mod bi_directional_push;
@@ -74,6 +79,20 @@ pub struct AppState {
 }
 
 pub fn run() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
+        if let Err(error) = workspace_bridge::serve_stdio() {
+            eprintln!("MCP stdio: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // The bounce page starts a second exe with ronic://auth/callback. Killing
+    // the open app from that exe is what replaced the new window.
+    if let Some(url) = protocol_launch_url(std::env::args()) {
+        if forward_protocol_url(&url) || other_desktop_instance() {
+            std::process::exit(0);
+        }
+    }
     clear_stale_instances();
     let home = product_home();
     let _ = std::fs::create_dir_all(home.join("extensions").join("skills"));
@@ -81,15 +100,25 @@ pub fn run() {
     let _ = std::fs::create_dir_all(home.join("sandbox"));
     let _ = std::fs::create_dir_all(home.join(".shadow-git"));
     let _ = std::fs::create_dir_all(home.join("tickets"));
+    // A later ronic:// launch does not start in this folder. Remember it so
+    // that launch cannot fall through to another checkout's dev server.
+    #[cfg(debug_assertions)]
+    if let Some(root) = find_project_root() {
+        let _ = std::fs::write(home.join("dev-root"), root.display().to_string());
+    }
     let db_path = home.join("state.db");
     let conn = db::open(&db_path).expect("open state.db");
     db::migrate(&conn).expect("migrate");
     db::drop_reference_fixture(&conn, &home).expect("clear reference fixture");
     db::seed_if_empty(&conn, &home).expect("seed");
+    wallet_engine::purge_sandbox_faucet(&conn).expect("purge sandbox faucet");
     db::ensure_default_profile(&conn).expect("default profile");
     commands::recover_interrupted_workflows(&conn, &home).expect("recover interrupted workflows");
     let has_pass = db::kv_get(&conn, "vault_verifier").ok().flatten().is_some();
     let secrets = if has_pass { HashMap::new() } else { vault::load_plaintext(&home) };
+    if !has_pass {
+        let _ = db::reconcile_provider_secrets(&conn, &secrets);
+    }
     let heartbeat = Arc::new(AtomicU64::new(now_ms() as u64));
     let proxy_port = Arc::new(AtomicU16::new(0));
     let ipc = Arc::new(Mutex::new(VecDeque::new()));
@@ -123,17 +152,21 @@ pub fn run() {
             commands::select_thread,
             commands::create_thread,
             commands::send_message,
+            commands::stop_turn,
             commands::set_thread_model,
             commands::set_diff_status,
+            commands::shop_decide,
             commands::save_profile,
             commands::create_profile,
             commands::duplicate_profile,
             commands::create_bot_group,
             chief_delegation::appoint_chief_officer,
+            chief_delegation::set_team_reports,
             chief_delegation::dispatch_delegation,
             chief_delegation::resolve_delegation_friction,
             chief_delegation::attest_delegation_contract,
             chief_delegation::handle_mobile_chief_command,
+            chief_delegation::handle_phone_control,
             commands::open_group,
             commands::set_group_mode,
             commands::set_routine,
@@ -155,6 +188,12 @@ pub fn run() {
             commands::unmount_memory_companion,
             commands::sync_memories_to_engine,
             commands::refresh_memory_vault,
+            commands::discover_memory_sources,
+            commands::preview_memory_import,
+            commands::import_memories,
+            commands::export_memories_bundle,
+            commands::push_memories_to_workspace,
+            commands::maintain_memory_vault,
             commands::detect_backup_destinations,
             commands::write_backup_to_path,
             commands::save_skill,
@@ -172,6 +211,10 @@ pub fn run() {
             commands::toggle_mcp,
             commands::trust_mcp,
             commands::remove_mcp,
+            commands::composio_connected_accounts,
+            commands::composio_browse,
+            commands::composio_connect_app,
+            commands::provider_http,
             commands::scan_project_plugins,
             commands::install_market,
             commands::install_skill_from_url,
@@ -214,8 +257,11 @@ pub fn run() {
             commands::toggle_extension,
             commands::generate_extension,
             commands::open_provider_window,
+            commands::provider_oauth_login,
             commands::pick_paths,
             commands::save_exported_file,
+            commands::open_local_file,
+            commands::read_chat_media,
             commands::connect_external_bot,
             commands::set_bot_run,
             commands::set_app_path,
@@ -293,6 +339,9 @@ pub fn run() {
             mcp_acp_automesh::ronic_ask_peer_app,
             tunnel::mesh_tunnel_status,
             tunnel::mesh_arm_connector,
+            tunnel::mesh_oauth_pending,
+            tunnel::mesh_approve_connector,
+            tunnel::mesh_dismiss_connector,
             tunnel::mesh_tunnel_start,
             tunnel::mesh_tunnel_stop,
             tunnel::mesh_tunnel_download,
@@ -338,6 +387,7 @@ pub fn run() {
             mini_computer::mini_chrome_nav,
             mini_computer::mini_fs_list,
             mini_computer::mini_fs_read,
+            mini_computer::mini_fs_bytes,
             mini_computer::mini_fs_write,
             mini_computer::mini_fs_write_bytes,
             mini_computer::mini_fs_mkdir,
@@ -363,6 +413,10 @@ pub fn run() {
             if let Ok(mut h) = app.state::<AppState>().app_handle.lock() {
                 *h = Some(handle.clone());
             }
+            if let Ok(conn) = app.state::<AppState>().conn.lock() {
+                crate::computer_subsystem::restore_mini_shells(&conn);
+            }
+            proxy::bind_app(handle.clone());
             // Wire the GatewayManager's app_handle so emit_status can push
             // real-time gateway-connection-changed events to the frontend.
             if let Ok(mut h) = app.state::<Arc<gateway_connections::GatewayManager>>().app_handle.lock() {
@@ -372,44 +426,21 @@ pub fn run() {
             // sign-in (system browser -> Vercel bounce -> this deep link).
             // The raw query is re-emitted; the webview completes the token
             // exchange, so no tokens ever pass through this process.
+            // A second launch hands its URL to this listener and exits.
             #[cfg(desktop)]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
+                serve_protocol_handoff(handle.clone());
                 let emitter = handle.clone();
                 let _ = app.deep_link().register_all();
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    for url in urls {
+                        deliver_auth_callback(&emitter, url.as_str());
+                    }
+                }
                 app.deep_link().on_open_url(move |event| {
                     for url in event.urls() {
-                        if url.host_str() == Some("gateway") && url.path() == "/pair" {
-                            let mut channel = String::new();
-                            let mut code = String::new();
-                            for (key, value) in url.query_pairs() {
-                                if key == "channel" {
-                                    channel = value.into_owned();
-                                } else if key == "code" {
-                                    code = value.into_owned();
-                                }
-                            }
-                            if let Some(mgr) = emitter.try_state::<Arc<gateway_connections::GatewayManager>>() {
-                                let _ = mgr.complete_pairing(&channel, &code);
-                            }
-                        }
-                        if url.host_str() == Some("auth") && url.path() == "/callback" {
-                            let query = url.query().unwrap_or_default().to_string();
-                            let mut delivered = query.clone();
-                            if let Some(fragment) = url.fragment() {
-                                if !fragment.is_empty() {
-                                    if !delivered.is_empty() {
-                                        delivered.push('&');
-                                    }
-                                    delivered.push_str(fragment);
-                                }
-                            }
-                            if let Some(state) = emitter.try_state::<AppState>() {
-                                ipc_push(&state.ipc, &format!("auth/deep_link {query}"));
-                            }
-                            licensing::note_auth_callback(&delivered);
-                            let _ = emitter.emit("ronic://auth-code", delivered);
-                        }
+                        deliver_auth_callback(&emitter, url.as_str());
                     }
                 });
             }
@@ -449,35 +480,182 @@ pub fn run() {
             ensure_dev_server(handle);
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("Ronic OS window failed to start");
+        .build(tauri::generate_context!())
+        .expect("Ronic OS window failed to start")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                let _ = tunnel::stop();
+            }
+        });
 }
 
-/// The dev watcher restarts the exe while the previous instance can still
-/// hold the WebView2 profile, which fails startup with "resource is in use"
-/// (0x800700AA). A fresh instance clears any other running copy first — the
-/// same single-instance policy the launcher script applies.
-fn clear_stale_instances() {
+/// One `ronic://` argument, the way Windows starts a protocol handler.
+/// Any other command line is a normal launch and may replace a stale exe.
+fn protocol_launch_url<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut args = args.into_iter();
+    args.next()?;
+    let arg = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    let raw = arg.as_ref().trim();
+    if raw.is_empty() || raw.len() > 8000 {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    if url.scheme() != "ronic" {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// Query (and hash, for the implicit fallback) of `ronic://auth/callback`.
+fn auth_callback_query(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "ronic" || url.host_str() != Some("auth") || url.path() != "/callback" {
+        return None;
+    }
+    let mut delivered = url.query().unwrap_or_default().to_string();
+    if let Some(fragment) = url.fragment() {
+        if !fragment.is_empty() {
+            if !delivered.is_empty() {
+                delivered.push('&');
+            }
+            delivered.push_str(fragment);
+        }
+    }
+    if delivered.is_empty() { None } else { Some(delivered) }
+}
+
+fn deliver_auth_callback(app: &tauri::AppHandle, raw: &str) {
+    let Some(delivered) = auth_callback_query(raw) else { return };
+    if let Some(state) = app.try_state::<AppState>() {
+        ipc_push(&state.ipc, "auth/deep_link received");
+    }
+    licensing::note_auth_callback(&delivered);
+    let _ = app.emit("ronic://auth-code", delivered);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn instance_port_path() -> PathBuf {
+    product_home().join("instance.port")
+}
+
+/// Ask the already-open app to take this sign-in URL. Localhost only.
+fn forward_protocol_url(url: &str) -> bool {
+    use std::io::{Read, Write};
+    let Ok(text) = std::fs::read_to_string(instance_port_path()) else { return false };
+    let Ok(port) = text.trim().parse::<u16>() else { return false };
+    if port == 0 {
+        return false;
+    }
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    let mut stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+        Ok(stream) => stream,
+        Err(_) => {
+            let _ = std::fs::remove_file(instance_port_path());
+            return false;
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    if stream.write_all(format!("{url}\n").as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 8];
+    let Ok(n) = stream.read(&mut buf) else { return false };
+    n >= 2 && &buf[..2] == b"ok"
+}
+
+fn serve_protocol_handoff(app: tauri::AppHandle) {
+    let Ok(listener) = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)) else { return };
+    let Ok(addr) = listener.local_addr() else { return };
+    if std::fs::write(instance_port_path(), format!("{}\n", addr.port())).is_err() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            if let Ok(stream) = conn {
+                accept_protocol_handoff(&app, stream);
+            }
+        }
+    });
+}
+
+fn accept_protocol_handoff(app: &tauri::AppHandle, mut stream: std::net::TcpStream) {
+    use std::io::{Read, Write};
+    let loopback = stream.peer_addr().map(|peer| peer.ip().is_loopback()).unwrap_or(false);
+    if !loopback {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut buf = [0u8; 8001];
+    let mut used = 0usize;
+    while used < buf.len() {
+        match stream.read(&mut buf[used..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                used += n;
+                if buf[..used].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let end = buf[..used].iter().position(|byte| *byte == b'\n').unwrap_or(used);
+    let line = std::str::from_utf8(&buf[..end]).unwrap_or("").trim();
+    if line.len() > 8000 || auth_callback_query(line).is_none() {
+        let _ = stream.write_all(b"no\n");
+        return;
+    }
+    deliver_auth_callback(app, line);
+    let _ = stream.write_all(b"ok\n");
+}
+
+fn other_desktop_instance() -> bool {
+    !other_desktop_pids().is_empty()
+}
+
+fn other_desktop_pids() -> Vec<u32> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let self_pid = std::process::id();
-        let output = std::process::Command::new("tasklist")
-            .args(["/FI", "IMAGENAME eq ronicos.exe", "/FO", "CSV", "/NH"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let Ok(output) = output else { return };
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
-            if parts.len() < 2 || !parts[0].trim_matches('"').eq_ignore_ascii_case("ronicos.exe") {
-                continue;
-            }
-            let Ok(pid) = parts[1].trim_matches('"').parse::<u32>() else { continue };
-            if pid == self_pid {
-                continue;
-            }
+        // Stdio MCP hosts are independent clients and must survive a desktop restart.
+        let query = r#"Get-CimInstance Win32_Process -Filter "Name='ronicos.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '(?:^|\s)"?--mcp-stdio"?(?:\s|$)' } | Select-Object -ExpandProperty ProcessId"#;
+        let Ok(output) = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", query]).creation_flags(CREATE_NO_WINDOW).output()
+        else { return Vec::new(); };
+        String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| line.trim().parse::<u32>().ok())
+            .filter(|pid| *pid != self_pid).collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// The dev watcher restarts the exe while the previous instance can still
+/// hold the WebView2 profile, which fails startup with "resource is in use"
+/// (0x800700AA). A fresh instance clears any other running copy first.
+/// Do not call this for a ronic:// launch. That kill closed the open app.
+fn clear_stale_instances() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for pid in other_desktop_pids() {
             let _ = std::process::Command::new("taskkill")
                 .args(["/PID", &pid.to_string(), "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -498,9 +676,39 @@ fn clear_stale_instances() {
     {}
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DevPage {
+    Ours,
+    Foreign,
+    Other,
+}
+
+/// This checkout's index carries the marker. The older app uses the same title.
+fn dev_page_kind(html: &str) -> DevPage {
+    if html.contains("name=\"ronic-app\" content=\"ronicos\"") {
+        DevPage::Ours
+    } else if html.contains("<title>Ronic OS</title>") || html.contains("RonicWorkspace") {
+        DevPage::Foreign
+    } else {
+        DevPage::Other
+    }
+}
+
+fn checkout_is_ronicos(dir: &std::path::Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(dir.join("package.json")) else { return false };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else { return false };
+    value.get("name").and_then(|name| name.as_str()) == Some("ronicos")
+}
+
+fn saved_dev_root() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(product_home().join("dev-root")).ok()?;
+    let dir = PathBuf::from(text.trim());
+    if checkout_is_ronicos(&dir) { Some(dir) } else { None }
+}
+
 fn find_project_root() -> Option<PathBuf> {
     if let Ok(dir) = std::env::current_dir() {
-        if dir.join("package.json").exists() {
+        if checkout_is_ronicos(&dir) {
             return Some(dir);
         }
     }
@@ -508,7 +716,7 @@ fn find_project_root() -> Option<PathBuf> {
         let mut cur = exe.parent();
         for _ in 0..10 {
             if let Some(p) = cur {
-                if p.join("package.json").exists() {
+                if checkout_is_ronicos(p) {
                     return Some(p.to_path_buf());
                 }
                 cur = p.parent();
@@ -517,18 +725,50 @@ fn find_project_root() -> Option<PathBuf> {
             }
         }
     }
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        for sub in [r"OneDrive\Desktop\Omni Workspace OS", r"Desktop\Omni Workspace OS"] {
-            let candidate = PathBuf::from(&home).join(sub);
-            if candidate.join("package.json").exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    // Last launch of this checkout. Never a hardcoded path to another app.
+    saved_dev_root()
 }
 
-fn find_node_executable() -> PathBuf {
+fn probe_dev_page() -> DevPage {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 1420));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+        return DevPage::Other;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    if stream.write_all(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").is_err() {
+        return DevPage::Other;
+    }
+    let mut buf = [0u8; 16384];
+    let Ok(n) = stream.read(&mut buf) else { return DevPage::Other };
+    dev_page_kind(&String::from_utf8_lossy(&buf[..n]))
+}
+
+fn dev_port_open() -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 1420)),
+        Duration::from_millis(200),
+    )
+    .is_ok()
+}
+
+/// The listener on 1420 was already shown to be the older checkout.
+fn stop_foreign_vite() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let sweep = "Get-NetTCPConnection -LocalPort 1420 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Get-CimInstance Win32_Process -Filter \"ProcessId = $($_.OwningProcess)\" } | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*vite*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", sweep])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+pub(crate) fn find_node_executable() -> PathBuf {
     if let Some(found) = crate::util::which("node") {
         return PathBuf::from(found);
     }
@@ -549,12 +789,17 @@ fn find_node_executable() -> PathBuf {
 
 fn ensure_dev_server(handle: tauri::AppHandle) {
     std::thread::spawn(move || {
-        // If 1420 is already listening, nothing to do
-        if std::net::TcpStream::connect("127.0.0.1:1420").is_ok() {
-            return;
+        // An open port is not enough. The older checkout serves the same title on 1420.
+        match probe_dev_page() {
+            DevPage::Ours => return,
+            DevPage::Foreign => {
+                stop_foreign_vite();
+            }
+            DevPage::Other if dev_port_open() => return,
+            DevPage::Other => {}
         }
 
-        // 1420 is not listening yet. Show user-friendly connecting screen so WebView2 doesn't display Edge error page.
+        // 1420 is not this checkout yet. Show a connecting screen so WebView2 doesn't display the older app or an Edge error page.
         if let Some(window) = handle.get_webview_window("main") {
             let loading_html = r#"data:text/html,<!DOCTYPE html><html><head><meta charset='utf-8'><title>Ronic OS</title><style>body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#0F172A;color:#F8FAFC;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;user-select:none}.loader{width:40px;height:40px;border:3px solid rgba(255,255,255,0.08);border-top-color:#38BDF8;border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}h2{margin:22px 0 8px 0;font-size:16px;font-weight:600;letter-spacing:-0.02em}p{margin:0;font-size:12px;color:#94A3B8}#btn{margin-top:22px;padding:6px 16px;background:#1E293B;color:#E2E8F0;border:1px solid #334155;border-radius:6px;font-size:12px;cursor:pointer;transition:all .15s}#btn:hover{background:#334155}</style></head><body><div class='loader'></div><h2>Connecting to Ronic OS...</h2><p id='msg'>Starting workspace dev server on port 1420</p><button id='btn' onclick='window.location.href="http://127.0.0.1:1420/"'>Reload</button><script>let count=0;function check(){fetch('http://127.0.0.1:1420/',{mode:'no-cors',cache:'no-store'}).then(()=>{document.getElementById('msg').innerText='Connected! Loading workspace...';window.location.href='http://127.0.0.1:1420/'}).catch(()=>{count++;if(count>10){document.getElementById('msg').innerText='Waiting for Vite dev server (127.0.0.1:1420)...'}setTimeout(check,350)})}setTimeout(check,200)</script></body></html>"#;
             if let Ok(parsed) = url::Url::parse(loading_html) {
@@ -582,7 +827,7 @@ fn ensure_dev_server(handle: tauri::AppHandle) {
         // Poll up to 60 times (approx 15 seconds)
         for _ in 0..60 {
             std::thread::sleep(std::time::Duration::from_millis(250));
-            if std::net::TcpStream::connect("127.0.0.1:1420").is_ok() {
+            if probe_dev_page() == DevPage::Ours {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 if let Some(window) = handle.get_webview_window("main") {
                     if let Ok(target) = url::Url::parse("http://127.0.0.1:1420/") {
@@ -654,6 +899,45 @@ fn spawn_sentinel_monitor(db_path: PathBuf, home: PathBuf) {
 }
 
 #[cfg(test)]
+mod protocol_handoff {
+    use super::{auth_callback_query, protocol_launch_url};
+
+    #[test]
+    fn protocol_launch_keeps_the_open_app() {
+        assert_eq!(
+            protocol_launch_url(["ronicos.exe", "ronic://auth/callback?code=abc&state=s"]).as_deref(),
+            Some("ronic://auth/callback?code=abc&state=s")
+        );
+        assert!(protocol_launch_url(["ronicos.exe"]).is_none());
+        assert!(protocol_launch_url(["ronicos.exe", "ronic://auth/callback?code=abc", "--extra"]).is_none());
+        assert!(protocol_launch_url(["ronicos.exe", "https://example.com/auth/callback?code=abc"]).is_none());
+        assert_eq!(auth_callback_query("ronic://auth/callback?code=abc&state=s").as_deref(), Some("code=abc&state=s"));
+        assert_eq!(auth_callback_query("ronic://auth/callback#access_token=t").as_deref(), Some("access_token=t"));
+        assert!(auth_callback_query("ronic://other/callback?code=abc").is_none());
+        assert!(auth_callback_query("https://example.com/auth/callback?code=abc").is_none());
+        assert!(auth_callback_query("ronic://auth/callback").is_none());
+    }
+
+    #[test]
+    fn dev_server_root_must_be_this_checkout() {
+        use super::{checkout_is_ronicos, dev_page_kind, DevPage};
+        assert_eq!(dev_page_kind("<meta name=\"ronic-app\" content=\"ronicos\">"), DevPage::Ours);
+        assert_eq!(dev_page_kind("<title>Ronic OS</title>"), DevPage::Foreign);
+        assert_eq!(dev_page_kind("RonicWorkspace / Bots"), DevPage::Foreign);
+        assert_eq!(dev_page_kind("<meta name=\"ronic-app\" content=\"ronicos\"><title>Ronic OS</title>"), DevPage::Ours);
+        assert_eq!(dev_page_kind("<title>Other</title>"), DevPage::Other);
+        let root = std::env::temp_dir().join(format!("ronic-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"ronicworkspace"}"#).unwrap();
+        assert!(!checkout_is_ronicos(&root));
+        std::fs::write(root.join("package.json"), r#"{"name":"ronicos"}"#).unwrap();
+        assert!(checkout_is_ronicos(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
 mod kernel_flow {
     use crate::snapshot::Meta;
     use crate::util::now_ms;
@@ -680,21 +964,23 @@ mod kernel_flow {
         assert!(!snap.onboarding_complete);
         let before: f64 = conn.query_row("SELECT native_value FROM wallet_balances WHERE rail='crypto_x402'", [], |r| r.get(0)).unwrap();
         assert!(before.abs() < 0.0001);
-        let credit = crate::wallet::settle(&conn, "", "crypto_x402", 1.0, "$1.00", "self", "top-up", "user", "x402", None, "credit").unwrap();
+        let missing_bot = crate::wallet::settle(&conn, "", "crypto_x402", 0.02, "$0.02", "test", "tiny", "agent", "x402", Some(10), "spend").unwrap_err();
+        assert!(missing_bot.0.contains("a bot is required"));
+        let credit = crate::wallet::settle(&conn, "", "crypto_x402", 20.0, "$20.00", "self", "top-up", "user", "x402", None, "credit").unwrap();
         assert!(credit.contains("auto_signed_by_rust"), "{credit}");
-        let tiny = crate::wallet::settle(&conn, "", "crypto_x402", 0.02, "$0.02", "test", "tiny", "agent", "x402", Some(10), "spend").unwrap();
+        conn.execute(
+            "INSERT INTO bot_profiles (id, handle, display_name, avatar, soul_markdown, primary_account_id, long_context_account_id, fallback_account_id, daily_wallet_limit_usd, created_at) VALUES ('bot_cap','@cap','Cap','NW','soul','prov_ollama','prov_gemini','prov_openrouter',20,1)",
+            [],
+        ).unwrap();
+        let tiny = crate::wallet::settle(&conn, "bot_cap", "crypto_x402", 0.02, "$0.02", "test", "tiny", "agent", "x402", Some(10), "spend").unwrap();
         assert!(tiny.contains("auto_signed_by_rust"), "{tiny}");
         let after: f64 = conn.query_row("SELECT native_value FROM wallet_balances WHERE rail='crypto_x402'", [], |r| r.get(0)).unwrap();
-        assert!((after - 0.98).abs() < 0.0001);
-        let held = crate::wallet::settle(&conn, "", "crypto_x402", 12.0, "$12", "test", "big", "agent", "x402", Some(10), "spend").unwrap();
+        assert!((after - 19.98).abs() < 0.0001);
+        let held = crate::wallet::settle(&conn, "bot_cap", "crypto_x402", 12.0, "$12", "test", "big", "agent", "x402", Some(10), "spend").unwrap();
         assert!(held.contains("pending_approval"), "{held}");
         let still: f64 = conn.query_row("SELECT native_value FROM wallet_balances WHERE rail='crypto_x402'", [], |r| r.get(0)).unwrap();
         assert!((still - after).abs() < 0.0001);
-        conn.execute(
-            "INSERT INTO bot_profiles (id, handle, display_name, avatar, soul_markdown, primary_account_id, long_context_account_id, fallback_account_id, daily_wallet_limit_usd, created_at) VALUES ('bot_cap','@cap','Cap','NW','soul','prov_ollama','prov_gemini','prov_openrouter',0.05,1)",
-            [],
-        )
-        .unwrap();
+        conn.execute("UPDATE bot_profiles SET daily_wallet_limit_usd = 0.07 WHERE id = 'bot_cap'", []).unwrap();
         let under = crate::wallet::settle(&conn, "bot_cap", "crypto_x402", 0.04, "$0.04", "test", "under bot cap", "agent", "x402", Some(10), "spend").unwrap();
         assert!(under.contains("auto_signed_by_rust"), "{under}");
         let over = crate::wallet::settle(&conn, "bot_cap", "crypto_x402", 0.02, "$0.02", "test", "over bot cap", "agent", "x402", Some(10), "spend").unwrap();

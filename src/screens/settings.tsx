@@ -1,6 +1,7 @@
 import { useEffect, useState, type ComponentType } from "react";
 import { Activity, ArrowLeft, Bot, Database, Globe, LayoutGrid, Monitor, RefreshCw, Sparkles, Terminal, UserRound, Wallet, X } from "lucide-react";
 import { UpdateSettings } from "./UpdateSettings";
+import { MemorySettings } from "./MemorySettings";
 import { normalizeUpdateSettings, rememberUpdatePrefs } from "../updates/feed";
 import { pickPaths } from "../api";
 import type { Policy, Settings } from "../types";
@@ -16,7 +17,7 @@ type SectionId = "general" | "account" | "binaries" | "bots" | "memory" | "skill
 const SECTIONS: { id: SectionId; label: string; detail: string; group: string; icon: ComponentType<{ size?: number }> }[] = [
   { id: "general", label: "General", detail: "Theme, density, project", group: "Workspace", icon: LayoutGrid },
   { id: "account", label: "Data and vault", detail: "Local workspace data", group: "Workspace", icon: UserRound },
-  { id: "memory", label: "Memory", detail: "Journal and vault", group: "Workspace", icon: Database },
+  { id: "memory", label: "Memory", detail: "Import, sync, and vault", group: "Workspace", icon: Database },
   { id: "binaries", label: "Local binaries", detail: "CLI paths", group: "Agents and tools", icon: Terminal },
   { id: "bots", label: "External bots", detail: "Fleet runners", group: "Agents and tools", icon: Bot },
   { id: "skills", label: "Skills and plugins", detail: "Where those live", group: "Agents and tools", icon: Sparkles },
@@ -161,7 +162,6 @@ export function SettingsScreen() {
   const groups = [...new Set(visible.map((item) => item.group))];
   const dirty = settingsDirty || policyDirty;
   const profile = snap.profiles.find((item) => item.id === profileId) ?? snap.profiles[0];
-  const engine = snap.memoryEngines.find((item) => item.id === snap.memoryRoute.engineId);
   const bots = snap.scan?.found.filter((hit) => hit.category === "bot") ?? [];
   const linked = BINARIES.filter(([, label]) => snap.scan?.found.some((hit) => hit.name === label)).length;
 
@@ -180,12 +180,30 @@ export function SettingsScreen() {
       if (!saved) return;
     }
     if (policyDirty) {
+      let pin = "";
+      if (!snap.walletPinSet) {
+        const created = window.prompt("Set a 4 to 8 digit wallet PIN. It is required to save spend rules. There is no default PIN.");
+        if (created === null) return;
+        const next = created.trim();
+        if (!/^\d{4,8}$/.test(next)) {
+          window.alert("Use a 4 to 8 digit PIN. There is no default PIN.");
+          return;
+        }
+        const createdPin = await run("set_wallet_pin", { pin: next, current: "" });
+        if (!createdPin) return;
+        pin = next;
+      } else {
+        const entered = window.prompt("Enter your wallet PIN to save spend rules.");
+        if (entered === null || !entered.trim()) return;
+        pin = entered.trim();
+      }
       await run("set_policy", {
         maxPerTxUsd: policy.maxPerTxUsd,
         dailyCapUsd: policy.dailyCapUsd,
         requireHumanApprovalAboveUsd: policy.requireHumanApprovalAboveUsd,
         maxSlippageBps: Math.round(policy.maxSlippageBps),
         killswitchEngaged: policy.killswitchEngaged,
+        pin,
       });
     }
   }
@@ -365,33 +383,7 @@ export function SettingsScreen() {
               </>
             ) : null}
 
-            {section === "memory" ? (
-              <>
-                <h2 className="h2">Memory</h2>
-                <p className="muted">Mem0 is the built-in vault. Open Memory to read, add, and edit notes. Other engines appear after a desktop scan.</p>
-                <article className="card">
-                  <div className="muted">Active engine</div>
-                  <strong>{engine?.label ?? snap.memoryRoute.engineId}</strong>
-                  <div className="faint">{engine?.detail || engine?.availability || "Not scanned"}</div>
-                </article>
-                <div className="stack">
-                  {snap.memoryEngines.map((item) => (
-                    <div key={item.id} className="between">
-                      <span>{item.label}</span>
-                      <Pill kind={item.availability === "builtin" || item.availability === "ready" || item.availability === "detected" ? "ok" : ""}>{item.availability}</Pill>
-                    </div>
-                  ))}
-                </div>
-                <label className="field"><span>Obsidian vault folder</span>
-                  <input className="input" value={draft.obsidianVault} onChange={(event) => set("obsidianVault", event.target.value)} placeholder="Folder the desktop scan can see" />
-                </label>
-                <div className="row-actions">
-                  <button className="btn ghost" disabled={busy} onClick={() => void run("scan_memory_engines")}>Scan memory engines</button>
-                  <button className="btn ghost" disabled={recovering} onClick={() => void recover()}>{recovering ? "Refreshing…" : "Refresh"}</button>
-                  <button className="btn ghost" onClick={() => go("memory")}>Open Memory</button>
-                </div>
-              </>
-            ) : null}
+            {section === "memory" ? <MemorySettings draft={draft} set={set} /> : null}
 
             {section === "skills" ? (
               <>
@@ -469,7 +461,7 @@ export function SettingsScreen() {
             {section === "network" ? (
               <>
                 <h2 className="h2">Network</h2>
-                <p className="muted">The desktop shell binds the local OpenAI-compatible endpoint. This screen does not move the port, reset site cookies, or change a browser user agent.</p>
+                <p className="muted">The desktop shell binds the local OpenAI-compatible endpoint. A client on this computer gets a text reply from the model already selected in chat. This endpoint does not run tools, files, the browser, or the wallet. This screen does not move the port, reset site cookies, or change a browser user agent.</p>
                 <article className="card between">
                   <span className="mono">{snap.proxyUrl}</span>
                   <button className="btn ghost small" onClick={() => void navigator.clipboard.writeText(snap.proxyUrl).then(() => setCopied(true)).catch(() => setCopied(false))}>{copied ? "Copied" : "Copy"}</button>

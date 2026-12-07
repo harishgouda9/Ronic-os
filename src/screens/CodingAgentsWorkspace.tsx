@@ -32,7 +32,7 @@ import {
   Search,
   Server,
   ShieldCheck,
-  Sparkles,
+  Settings2,
   Square,
   Terminal,
   Trash2,
@@ -42,6 +42,7 @@ import {
 } from "lucide-react";
 import { call, invokeRaw, isTauri, pickPaths } from "../api";
 import {
+  agentCatalogFromPayload,
   appendTurn,
   buildDispatchEnvelope,
   buildHistorySummary,
@@ -68,6 +69,7 @@ import {
   modelsFromPayload,
   normalizeProjectKey,
   projectLabel,
+  projectLocationCommand,
   removeProject,
   renameSession,
   reorderPanes,
@@ -82,6 +84,7 @@ import {
   treeFromPayload,
   upsertProject,
   type CodingEffort,
+  type CodingAgentCatalog,
   type CodingLayout,
   type CodingSession,
   type HarnessModelOption,
@@ -122,32 +125,13 @@ async function gitFast(
   }
 }
 
-interface AgentHarness {
-  id: "claude" | "aider" | "opencode" | "codex" | "gemini" | "cursor" | "vscode";
-  label: string;
-  category: "cli" | "ide";
-  mcpNative: boolean;
-}
-
-const HARNESSES: AgentHarness[] = [
-  { id: "claude", label: "Claude Code CLI", category: "cli", mcpNative: true },
-  { id: "aider", label: "Aider", category: "cli", mcpNative: false },
-  { id: "opencode", label: "OpenCode CLI", category: "cli", mcpNative: true },
-  { id: "codex", label: "Codex CLI", category: "cli", mcpNative: true },
-  { id: "gemini", label: "Gemini CLI", category: "cli", mcpNative: true },
-  { id: "cursor", label: "Cursor", category: "ide", mcpNative: true },
-  { id: "vscode", label: "VS Code", category: "ide", mcpNative: true },
-];
-
-function labelFor(id: string): string {
-  return HARNESSES.find((item) => item.id === id)?.label ?? id;
-}
-
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+const userQueryClass = "bg-[#CBCBCB] text-[#111111] border border-[#B0B0B0] rounded-xl p-3";
 
 function formatTimeAgo(ts: number): string {
   const diff = Math.max(0, Date.now() - ts);
@@ -166,10 +150,17 @@ export function CodingAgentsWorkspace() {
   const projectRoot = snap.settings.projectRoot || "";
   const activeProfileId = snap.activeProfileId || snap.profiles?.[0]?.id || "bot_default";
 
-  // Active harness
-  const [activeAgent, setActiveAgent] = useState<AgentHarness["id"]>(
-    (snap.ideAgent as AgentHarness["id"]) || "claude",
-  );
+  const [catalog, setCatalog] = useState<CodingAgentCatalog | null>(null);
+  const activeHarness = catalog?.agents.find((agent) => agent.id === snap.ideAgent)
+    ?? catalog?.agents.find((agent) => agent.id === catalog.defaultAgent);
+  const activeAgent = activeHarness?.id || "";
+  const activeLabel = activeHarness?.label || "coding agent";
+  const supportsMcpSync = activeHarness?.syncsContext === true;
+  const labelFor = (id: string) => catalog?.agents.find((agent) => agent.id === id)?.label ?? id;
+  const [agentDraft, setAgentDraft] = useState({ id: "", label: "", executable: "", args: "" });
+  const [agentFormError, setAgentFormError] = useState("");
+  const [savingAgent, setSavingAgent] = useState(false);
+  const agentDialog = useRef<HTMLDialogElement>(null);
 
   // Draggable & adjustable layout state (persisted)
   const [layout, setLayout] = useState<CodingLayout>(() => loadLayout());
@@ -180,11 +171,7 @@ export function CodingAgentsWorkspace() {
   const [projects, setProjects] = useState<ProjectEntry[]>(() => loadProjects(projectRoot));
 
   // Sessions & chat history (persisted)
-  const [sessions, setSessions] = useState<CodingSession[]>(() => {
-    const existing = loadSessions();
-    if (existing.length > 0) return existing;
-    return [createSession(projectRoot, (snap.ideAgent as AgentHarness["id"]) || "claude")];
-  });
+  const [sessions, setSessions] = useState<CodingSession[]>(loadSessions);
   const [activeSessionId, setActiveSessionId] = useState<string>(() => sessions[0]?.id || "");
   const [sessionSearch, setSessionSearch] = useState<string>("");
   const [sessionScope, setSessionScope] = useState<"project" | "all">("project");
@@ -225,12 +212,13 @@ export function CodingAgentsWorkspace() {
   const [isDispatching, setIsDispatching] = useState<boolean>(false);
   const [streamingPrompt, setStreamingPrompt] = useState<string>("");
   const [streamingOutput, setStreamingOutput] = useState<string>("");
+  const [runProgress, setRunProgress] = useState("");
   const [dispatchStartedAt, setDispatchStartedAt] = useState<number>(0);
   const [firstByteMs, setFirstByteMs] = useState<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [injectContext, setInjectContext] = useState<boolean>(true);
   const [fastContext, setFastContext] = useState<boolean>(true);
-  const [autoApprove, setAutoApprove] = useState<boolean>(true);
+  const [autoApprove, setAutoApprove] = useState<boolean>(false);
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -248,7 +236,8 @@ export function CodingAgentsWorkspace() {
   // Capabilities panel & automatic harness sync
   const [capTab, setCapTab] = useState<"skills" | "plugins" | "mcp" | "memory">("skills");
   const [capSearch, setCapSearch] = useState<string>("");
-  const [syncReport, setSyncReport] = useState<HarnessSyncReport | null>(null);
+  const [latestSync, setSyncReport] = useState<HarnessSyncReport | null>(null);
+  const syncReport = latestSync?.agent === activeAgent ? latestSync : null;
   const [isSyncingHarness, setIsSyncingHarness] = useState<boolean>(false);
 
   // Refs for layout drag measurements and terminal control
@@ -260,21 +249,22 @@ export function CodingAgentsWorkspace() {
   const dispatchStartedRef = useRef<number>(0);
   const firstByteRecordedRef = useRef<boolean>(false);
   const streamingOutputRef = useRef<string>("");
+  const runIdRef = useRef("");
 
-  const detectedPaths: Record<string, string> = useMemo(
-    () => ({
-      aider: snap.settings.aiderPath || "",
-      opencode: snap.settings.opencodePath || "",
-      claude: snap.settings.claudePath || "",
-      codex: snap.settings.codexPath || "",
-      gemini: snap.settings.geminiPath || "",
-      cursor: (snap.apps || []).find((app) => app.id === "app_cursor")?.executablePath || "",
-      vscode: (snap.apps || []).find((app) => app.id === "app_vscode")?.executablePath || "",
-      uv: snap.settings.uvPath || "",
-      bun: snap.settings.bunPath || "",
-    }),
-    [snap.settings, snap.apps],
-  );
+  const idePaths = {
+    cursor: snap.apps?.find((app) => app.id === "app_cursor")?.executablePath,
+    vscode: snap.apps?.find((app) => app.id === "app_vscode")?.executablePath,
+  };
+
+  const refreshAgents = useCallback(async () => {
+    const result = await gitFast("list_agents");
+    const next = agentCatalogFromPayload(result?.payload);
+    if (next) setCatalog(next);
+    return next;
+  }, []);
+
+  useEffect(() => { void refreshAgents(); }, [refreshAgents, snap.settings.aiderPath, snap.settings.claudePath,
+    snap.settings.codexPath, snap.settings.opencodePath, snap.settings.geminiPath]);
 
   // Persist layout, projects, sessions
   useEffect(() => {
@@ -313,25 +303,23 @@ export function CodingAgentsWorkspace() {
     return () => window.removeEventListener("mousedown", onDown);
   }, [modelPickerOpen]);
 
-  // Live streaming listener for coding agent stdout/stderr chunks
+  // Progress and output arrive on the same run-scoped stream.
   useEffect(() => {
     if (!isTauri()) return;
     let unlisten: (() => void) | null = null;
     let mounted = true;
     void import("@tauri-apps/api/event").then(({ listen }) => {
-      listen<{ agent?: string; chunk?: string; done?: boolean }>("coding-agent-stream", (event) => {
-        if (!mounted) return;
-        const chunk = event.payload?.chunk || "";
+      listen<{ runId: string; chunk?: string; progress?: string }>("coding-agent-stream", (event) => {
+        if (!mounted || event.payload.runId !== runIdRef.current) return;
+        const { chunk, progress } = event.payload;
+        if (progress) setRunProgress(progress);
         if (chunk) {
           if (!firstByteRecordedRef.current && dispatchStartedRef.current > 0) {
             firstByteRecordedRef.current = true;
             setFirstByteMs(Date.now() - dispatchStartedRef.current);
           }
-          setStreamingOutput((prev) => {
-            const next = prev.length > 24_000 ? prev : prev + chunk;
-            streamingOutputRef.current = next;
-            return next;
-          });
+          streamingOutputRef.current = (streamingOutputRef.current + chunk).slice(-24_000);
+          setStreamingOutput(streamingOutputRef.current);
         }
       }).then((fn) => {
         if (mounted) unlisten = fn;
@@ -360,28 +348,10 @@ export function CodingAgentsWorkspace() {
     }
   }, [projectRoot]);
 
-  // Keep activeAgent aligned with snapshot
-  useEffect(() => {
-    if (snap.ideAgent && snap.ideAgent !== activeAgent) {
-      const match = HARNESSES.find((h) => h.id === snap.ideAgent);
-      if (match) setActiveAgent(match.id);
-    }
-  }, [snap.ideAgent, activeAgent]);
-
-  // Ensure an active session always exists
   const activeSession = useMemo(() => {
-    return sessions.find((s) => s.id === activeSessionId) || sessions[0];
-  }, [sessions, activeSessionId]);
-
-  useEffect(() => {
-    if (!activeSession && sessions.length === 0) {
-      const fresh = createSession(projectRoot, activeAgent);
-      setSessions([fresh]);
-      setActiveSessionId(fresh.id);
-    } else if (activeSession && activeSession.id !== activeSessionId) {
-      setActiveSessionId(activeSession.id);
-    }
-  }, [activeSession, activeSessionId, sessions.length, projectRoot, activeAgent]);
+    const inProject = sessions.filter((session) => normalizeProjectKey(session.projectRoot || "") === normalizeProjectKey(projectRoot));
+    return inProject.find((session) => session.id === activeSessionId) ?? inProject[0];
+  }, [sessions, activeSessionId, projectRoot]);
 
   // Scroll chat to bottom when turns or streaming chunks update
   useEffect(() => {
@@ -438,7 +408,8 @@ export function CodingAgentsWorkspace() {
     }
   }, []);
 
-  const syncHarnessNow = useCallback(async (agentId: AgentHarness["id"], silent = false) => {
+  const syncHarnessNow = useCallback(async (agentId: string, silent = false) => {
+    if (!agentId) return;
     setIsSyncingHarness(true);
     try {
       const res = await gitFast("sync_harness", "", agentId);
@@ -450,7 +421,7 @@ export function CodingAgentsWorkspace() {
     }
   }, []);
 
-  const loadModelsForHarness = useCallback(async (agentId: AgentHarness["id"], forceRefresh = false) => {
+  const loadModelsForHarness = useCallback(async (agentId: string, forceRefresh = false) => {
     setLoadingModels(true);
     try {
       const res = await gitFast("list_models", forceRefresh ? "refresh" : "", agentId);
@@ -469,26 +440,29 @@ export function CodingAgentsWorkspace() {
     setExpandedDirs({});
     setOpenFile(null);
     setIsEditingFile(false);
+    setAttachedFiles([]);
+    setFiles([]);
     void Promise.all([
       refreshGitStatus(),
       loadDirectory(""),
-      syncHarnessNow(activeAgent, true),
-      loadModelsForHarness(activeAgent, false),
     ]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectRoot]);
+  }, [projectRoot, refreshGitStatus, loadDirectory]);
+
+  useEffect(() => {
+    if (supportsMcpSync) void syncHarnessNow(activeAgent, true);
+  }, [activeAgent, projectRoot, supportsMcpSync, syncHarnessNow]);
 
   // Also ensure models are loaded whenever activeAgent changes
   useEffect(() => {
-    if (!modelsByAgent[activeAgent]) {
+    if (activeAgent && !modelsByAgent[activeAgent]) {
       void loadModelsForHarness(activeAgent, false);
     }
   }, [activeAgent, modelsByAgent, loadModelsForHarness]);
 
   const activeFile = files[clampFileIndex(selectedFileIndex, files.length)];
-  const agentPath = detectedPaths[activeAgent] || "";
-  const agentReady = agentPath.trim().length > 0;
-  const activeLabel = labelFor(activeAgent);
+  const agentPath = activeHarness?.executable || "";
+  const agentReady = activeHarness?.ready === true;
+  const canDispatch = agentReady && Boolean(projectRoot);
 
   // Connected Ronic OS / Ollama models merged with live CLI / preset models + custom models
   const connectedModels: HarnessModelOption[] = useMemo(() => {
@@ -505,10 +479,10 @@ export function CodingAgentsWorkspace() {
   const availableModels = useMemo(() => {
     return mergeModelOptions(
       modelsByAgent[activeAgent] || [],
-      connectedModels,
+      activeHarness?.protocol === "acp" ? [] : connectedModels,
       customModels[activeAgent] || [],
     );
-  }, [modelsByAgent, activeAgent, connectedModels, customModels]);
+  }, [modelsByAgent, activeAgent, activeHarness?.protocol, connectedModels, customModels]);
 
   const activeModelId = selectedModels[activeAgent] || "";
   const activeModelObj = useMemo(
@@ -526,7 +500,10 @@ export function CodingAgentsWorkspace() {
 
   function handleAddCustomModel() {
     const clean = customModelDraft.trim();
-    if (!clean || /[\s"'&|;]/.test(clean)) return;
+    if (!/^[\w][\w.:/@+\-]{0,119}$/.test(clean)) {
+      setActionNotice("Enter the model ID published by this agent.");
+      return;
+    }
     setCustomModels((prev) => {
       const existing = prev[activeAgent] || [];
       return existing.includes(clean) ? prev : { ...prev, [activeAgent]: [clean, ...existing] };
@@ -540,40 +517,62 @@ export function CodingAgentsWorkspace() {
   }
 
   // Automatically sync Ronic OS skills, plugins, MCP servers & models whenever a harness is selected
-  async function handleSelectAgent(agentId: AgentHarness["id"]) {
-    setActiveAgent(agentId);
+  async function handleSelectAgent(agentId: string) {
     setIsSyncingHarness(true);
     try {
-      const [res] = await Promise.all([
-        run("set_ide_agent", { agent: agentId }),
-        loadModelsForHarness(agentId, false),
-      ]);
+      const res = await run("set_ide_agent", { agent: agentId });
+      if (!res) return;
       const report = syncReportFromPayload(res?.payload);
-      if (report) {
-        setSyncReport(report);
-        setActionNotice(
-          `${labelFor(agentId)} selected — auto-synced ${report.skillsCount} skills, ${report.pluginsCount} plugins, ${report.mcpCount} MCP servers.`,
-        );
-      } else {
-        await syncHarnessNow(agentId, false);
-      }
+      if (report) setSyncReport(report);
+      setActionNotice(null);
     } finally {
       setIsSyncingHarness(false);
     }
   }
 
+  function editAgent(id: string) {
+    const agent = catalog?.agents.find((item) => item.id === id);
+    setAgentDraft({ id, label: agent?.label || "", executable: agent?.executable || "", args: agent?.args.join("\n") || "" });
+    setAgentFormError("");
+  }
+
+  async function saveAgent(remove = false) {
+    setSavingAgent(true);
+    setAgentFormError("");
+    try {
+      const result = await gitFast(remove ? "remove_agent" : "save_agent", "", agentDraft.id, JSON.stringify({
+        label: agentDraft.label,
+        executable: agentDraft.executable,
+        args: agentDraft.args.split(/\r?\n/).filter((arg) => arg.length > 0),
+      }));
+      const next = agentCatalogFromPayload(result?.payload);
+      if (!next) {
+        setAgentFormError(result?.toast || "The agent could not be saved.");
+        return;
+      }
+      setCatalog(next);
+      agentDialog.current?.close();
+      if (next.savedAgent) await handleSelectAgent(next.savedAgent);
+      setActionNotice(result?.toast || "Coding agent settings updated.");
+    } finally {
+      setSavingAgent(false);
+    }
+  }
+
   async function handleSwitchProject(nextRoot: string) {
     const clean = nextRoot.trim();
-    if (!clean) return;
+    if (!clean || runIdRef.current) return false;
     setProjects((prev) => upsertProject(prev, clean));
-    if (normalizeProjectKey(clean) === normalizeProjectKey(projectRoot)) return;
-    await run("save_settings", {
+    if (normalizeProjectKey(clean) === normalizeProjectKey(projectRoot)) return true;
+    const result = await run("save_settings", {
       settings: {
         ...snap.settings,
         projectRoot: clean,
       },
     });
+    if (!result) return false;
     setToast(`Switched project to ${projectLabel(clean)}`);
+    return true;
   }
 
   async function handleAddProject() {
@@ -657,7 +656,7 @@ export function CodingAgentsWorkspace() {
   async function handleCreateNewFile() {
     const clean = newFilePath.trim().replace(/\\/g, "/").replace(/^\/+/, "");
     if (!clean) return;
-    const res = await gitFast("write_file", clean, "", "");
+    const res = await gitFast("create_file", clean);
     if (res?.payload) {
       setNewFilePath("");
       setCreatingFile(false);
@@ -672,8 +671,8 @@ export function CodingAgentsWorkspace() {
   }
 
   async function handleCancelDispatch() {
-    if (!isDispatching) return;
-    const res = await gitFast("cancel");
+    if (!runIdRef.current) return;
+    const res = await gitFast("cancel", runIdRef.current);
     if (res?.toast) setActionNotice(res.toast);
   }
 
@@ -684,8 +683,7 @@ export function CodingAgentsWorkspace() {
       setLayout((prev) => ({ ...prev, showTerminal: true }));
     }
     const isWin = typeof navigator !== "undefined" && navigator.platform.includes("Win");
-    const safeRoot = clean.replace(/"/g, "");
-    const cmd = isWin ? `Set-Location -LiteralPath "${safeRoot}"` : `cd "${safeRoot}"`;
+    const cmd = projectLocationCommand(clean, isWin);
     setTimeout(() => {
       terminalRef.current?.sendCommand(cmd);
       terminalRef.current?.focus();
@@ -694,22 +692,23 @@ export function CodingAgentsWorkspace() {
 
   async function handleDispatch(overridePrompt?: string) {
     const prompt = (overridePrompt ?? taskPrompt).trim();
-    if (!prompt) return;
-    if (!agentReady) {
-      setActionNotice(`${activeLabel} is not linked. Scan this computer, or set its path in Apps.`);
+    if (!prompt || runIdRef.current) return;
+    if (!canDispatch) {
+      setActionNotice(!projectRoot ? "Choose a project folder to run a task." : `Set up ${activeLabel} in Agent settings.`);
       return;
     }
 
-    // Ensure we have a session to record into
-    let targetSessionId = activeSession?.id;
-    if (!targetSessionId) {
-      const fresh = createSession(projectRoot, activeAgent);
-      setSessions((prev) => [fresh, ...prev]);
-      setActiveSessionId(fresh.id);
-      targetSessionId = fresh.id;
+    const session = activeSession ?? createSession(projectRoot, activeAgent);
+    if (!activeSession) {
+      const nextSessions = [session, ...sessions];
+      saveSessions(nextSessions);
+      setSessions(nextSessions);
+      setActiveSessionId(session.id);
     }
 
     const startedAt = Date.now();
+    const runId = `run_${startedAt}_${Math.random().toString(36).slice(2)}`;
+    runIdRef.current = runId;
     dispatchStartedRef.current = startedAt;
     firstByteRecordedRef.current = false;
     streamingOutputRef.current = "";
@@ -738,66 +737,48 @@ export function CodingAgentsWorkspace() {
         selectedSkills,
       });
 
-      const res = await gitFast("dispatch", "", activeAgent, envelope);
+      const res = await gitFast("dispatch", runId, activeAgent, envelope);
       const durationMs = Date.now() - startedAt;
-      const streamedSoFar = streamingOutputRef.current;
-
-      if (!res || !res.payload) {
-        const errMsg = res?.toast || "The agent did not finish.";
-        setActionNotice(errMsg);
-        setSessions((prev) =>
-          appendTurn(prev, targetSessionId!, {
-            id: `turn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            prompt,
-            output: streamedSoFar || errMsg,
-            agent: activeAgent,
-            model: activeModelId || undefined,
-            exitCode: 1,
-            createdAt: startedAt,
-            durationMs,
-            attachedFiles: [...attachedFiles],
-            selectedSkills: [...selectedSkills],
-            changedFiles: [],
-          }),
-        );
-        return;
-      }
-
-      const next = filesAfterDispatch(files, res.payload);
-      showFiles(next);
-      const output = dispatchOutput(res.payload);
-      const report = syncReportFromPayload(res.payload);
+      const payload = res?.payload;
+      const summary = (payload || {}) as { exitCode?: unknown; changedFiles?: unknown; error?: unknown; stopReason?: unknown };
+      const next = filesAfterDispatch(files, payload);
+      const report = syncReportFromPayload(payload);
       if (report) setSyncReport(report);
-      const exitCode =
-        res.payload && typeof res.payload === "object" && typeof (res.payload as { exitCode?: unknown }).exitCode === "number"
-          ? (res.payload as { exitCode: number }).exitCode
-          : null;
-
-      setSessions((prev) =>
-        appendTurn(prev, targetSessionId!, {
-          id: `turn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          prompt,
-          output: output || streamedSoFar || res.toast || "(Completed with no stdout output.)",
-          agent: activeAgent,
-          model: activeModelId || undefined,
-          exitCode,
-          createdAt: startedAt,
-          durationMs,
-          attachedFiles: [...attachedFiles],
-          selectedSkills: [...selectedSkills],
-          changedFiles: next.map((f) => f.path),
-        }),
-      );
-
-      setActionNotice(res.toast || "Dispatch completed.");
-      void loadDirectory("");
-      if (openFile && !isEditingFile) {
-        void handleOpenFile(openFile.path);
+      const exitCode = typeof summary.exitCode === "number" ? summary.exitCode : (payload ? null : -1);
+      const notice = res?.toast || (payload ? "Coding agent run finished." : "The agent did not finish.");
+      if ((!payload || summary.error || summary.stopReason === "idle_timeout") && overridePrompt === undefined) {
+        setTaskPrompt((draft) => draft || prompt);
+      }
+      const turn = {
+        id: runId,
+        prompt,
+        output: dispatchOutput(payload, streamingOutputRef.current, notice),
+        agent: activeAgent,
+        model: activeModelId || undefined,
+        exitCode,
+        createdAt: startedAt,
+        durationMs,
+        attachedFiles: [...attachedFiles],
+        selectedSkills: [...selectedSkills],
+        changedFiles: Array.isArray(summary.changedFiles)
+          ? summary.changedFiles.filter((path): path is string => typeof path === "string")
+          : payload ? next.map((file) => file.path) : [],
+      };
+      // The workspace screen can unmount while the user is controlling this run from Chat.
+      saveSessions(appendTurn(loadSessions(), session.id, turn));
+      setSessions((prev) => appendTurn(prev, session.id, turn));
+      setActionNotice(notice);
+      if (payload && useRonic.getState().snap?.settings.projectRoot === projectRoot) {
+        showFiles(next);
+        void loadDirectory("");
+        if (openFile && !isEditingFile) void handleOpenFile(openFile.path);
       }
     } finally {
+      runIdRef.current = "";
       setIsDispatching(false);
       setStreamingPrompt("");
       setStreamingOutput("");
+      setRunProgress("");
       streamingOutputRef.current = "";
       dispatchStartedRef.current = 0;
     }
@@ -817,11 +798,11 @@ export function CodingAgentsWorkspace() {
   }
 
   const idePartner = ideToOpen(activeAgent, {
-    cursor: Boolean(detectedPaths.cursor),
-    vscode: Boolean(detectedPaths.vscode),
+    cursor: Boolean(idePaths.cursor),
+    vscode: Boolean(idePaths.vscode),
   });
   const ideLabel = idePartner === "vscode" ? "VS Code" : "Cursor";
-  const ideReady = Boolean(detectedPaths[idePartner]);
+  const ideReady = Boolean(idePaths[idePartner]);
 
   function handleOpenIde() {
     if (!isTauri()) {
@@ -838,11 +819,12 @@ export function CodingAgentsWorkspace() {
   }
 
   function handleLaunchInteractiveInTerminal() {
+    if (activeHarness?.protocol !== "cli") return;
     if (!layout.showTerminal) {
       setLayout((prev) => ({ ...prev, showTerminal: true }));
     }
-    if (!agentReady) {
-      setActionNotice(`${activeLabel} is not linked yet.`);
+    if (!canDispatch) {
+      setActionNotice(`Choose a project folder and set up ${activeLabel}.`);
       return;
     }
     const isWin = typeof navigator !== "undefined" && navigator.platform.includes("Win");
@@ -859,7 +841,7 @@ export function CodingAgentsWorkspace() {
       terminalRef.current?.focus();
     }, 60);
     setActionNotice(
-      `Started ${activeLabel}${activeModelId ? ` (${activeModelId})` : ""} interactively in the terminal (Ronic OS MCP synced).`,
+      `Started ${activeLabel}${activeModelId ? ` (${activeModelId})` : ""} in the terminal.`,
     );
   }
 
@@ -1252,8 +1234,8 @@ export function CodingAgentsWorkspace() {
                 })
               )}
               <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 px-1 pt-1 border-t border-slate-100">
-                <span>uv: {detectedPaths.uv ? "Ready" : "Off"}</span>
-                <span>bun: {detectedPaths.bun ? "Ready" : "Off"}</span>
+                <span>uv: {snap.settings.uvPath ? "Ready" : "Off"}</span>
+                <span>bun: {snap.settings.bunPath ? "Ready" : "Off"}</span>
                 <span>{isGitRepo ? `${files.length} changed` : "No git"}</span>
               </div>
             </div>
@@ -1291,7 +1273,11 @@ export function CodingAgentsWorkspace() {
                     return (
                       <div
                         key={session.id}
-                        onClick={() => setActiveSessionId(session.id)}
+                        onClick={() => {
+                          void handleSwitchProject(session.projectRoot || projectRoot).then((opened) => {
+                            if (opened) setActiveSessionId(session.id);
+                          });
+                        }}
                         className={`group p-2 rounded-lg border text-xs transition cursor-pointer ${
                           isCurrent
                             ? "border-slate-900 bg-slate-50 shadow-2xs"
@@ -1650,15 +1636,22 @@ export function CodingAgentsWorkspace() {
                       <MessageSquare size={18} />
                     </div>
                     <div className="text-sm font-semibold text-slate-800">
-                      {activeLabel} is wired to Ronic OS
+                      {!projectRoot ? "Choose a project folder" : agentReady ? "Give " + activeLabel + " a task" : "Set up a coding agent"}
                     </div>
-                    <p className="text-xs text-slate-500 max-w-sm leading-relaxed">
-                      Selecting any coding agent automatically syncs Ronic OS skills ({enabledSkillsCount}), plugins ({enabledPluginsCount}), MCP servers ({enabledMcpCount + (syncReport?.bridgeOnline ? 1 : 0)}), and memory.
-                    </p>
+                    {!projectRoot && (
+                      <button type="button" onClick={() => void handleAddProject()} className="font-medium text-sm text-blue-700 underline">
+                        Choose folder
+                      </button>
+                    )}
+                    {activeHarness && !agentReady && projectRoot && (
+                      <p className="text-xs max-w-sm">
+                        {!isTauri() ? "Open the desktop app to run coding agents." : activeHarness.custom ? "Update its executable in Agent settings." :
+                          "Install " + activeHarness.command + " and sign in, or choose its executable in Agent settings."}
+                      </p>
+                    )}
                     <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
                       {[
                         "Inspect project structure and summarize architecture",
-                        "Check available Ronic OS skills, plugins, and MCP tools",
                         "Review uncommitted changes and run project tests",
                       ].map((suggestion) => (
                         <button
@@ -1676,14 +1669,14 @@ export function CodingAgentsWorkspace() {
                   activeSession.turns.map((turn) => (
                     <div key={turn.id} className="space-y-2">
                       {/* User Prompt Bubble */}
-                      <div className="bg-slate-900 text-white rounded-xl p-3 shadow-2xs">
-                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400 font-mono mb-1">
+                      <div className={userQueryClass}>
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-700 font-mono mb-1">
                           <span className="flex items-center gap-1.5">
-                            <span className="px-1.5 py-0.5 rounded bg-white/10 text-white font-semibold">
+                            <span className="px-1.5 py-0.5 rounded bg-black/10 text-[#111111] font-semibold">
                               {labelFor(turn.agent)}
                             </span>
                             {turn.model && (
-                              <span className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-200 font-medium">
+                              <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 font-medium">
                                 {turn.model}
                               </span>
                             )}
@@ -1692,8 +1685,8 @@ export function CodingAgentsWorkspace() {
                           <button
                             type="button"
                             onClick={() => void handleDispatch(turn.prompt)}
-                            disabled={isDispatching || !agentReady}
-                            className="text-slate-300 hover:text-white flex items-center gap-1 cursor-pointer"
+                            disabled={isDispatching || !canDispatch}
+                            className="text-slate-700 hover:text-slate-900 flex items-center gap-1 cursor-pointer"
                             title="Re-run this prompt"
                           >
                             <RotateCcw size={10} />
@@ -1704,12 +1697,12 @@ export function CodingAgentsWorkspace() {
                         {(turn.attachedFiles.length > 0 || turn.selectedSkills.length > 0) && (
                           <div className="flex flex-wrap gap-1 mt-2">
                             {turn.attachedFiles.map((f) => (
-                              <span key={f} className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-200">
+                              <span key={f} className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-100 text-blue-800">
                                 @{f}
                               </span>
                             ))}
                             {turn.selectedSkills.map((sk) => (
-                              <span key={sk} className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200">
+                              <span key={sk} className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
                                 /{sk}
                               </span>
                             ))}
@@ -1724,11 +1717,11 @@ export function CodingAgentsWorkspace() {
                             <span
                               className={`px-1.5 py-0.5 rounded font-semibold ${
                                 turn.exitCode === 0 || turn.exitCode === null
-                                  ? "bg-emerald-50 text-emerald-700"
+                                  ? (turn.exitCode === 0 ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-700")
                                   : "bg-rose-50 text-rose-700"
                               }`}
                             >
-                              {turn.exitCode === null ? "Launched" : turn.exitCode === 0 ? "Exit 0" : `Exit ${turn.exitCode}`}
+                              {turn.exitCode === null ? "No exit status" : turn.exitCode === 130 ? "Cancelled" : `Exit ${turn.exitCode}`}
                             </span>
                             <span>{(turn.durationMs / 1000).toFixed(1)}s</span>
                             {turn.changedFiles.length > 0 && (
@@ -1757,11 +1750,11 @@ export function CodingAgentsWorkspace() {
                 {isDispatching && (
                   <div className="space-y-2">
                     {streamingPrompt && (
-                      <div className="bg-slate-900 text-white rounded-xl p-3 shadow-2xs">
-                        <div className="flex items-center gap-1.5 text-[10px] text-slate-400 font-mono mb-1">
-                          <span className="px-1.5 py-0.5 rounded bg-white/10 text-white font-semibold">{activeLabel}</span>
+                      <div className={userQueryClass}>
+                        <div className="flex items-center gap-1.5 text-[10px] text-slate-700 font-mono mb-1">
+                          <span className="px-1.5 py-0.5 rounded bg-black/10 text-[#111111] font-semibold">{activeLabel}</span>
                           {activeModelId && (
-                            <span className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-200">{activeModelId}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800">{activeModelId}</span>
                           )}
                           <span>just now</span>
                         </div>
@@ -1770,12 +1763,12 @@ export function CodingAgentsWorkspace() {
                     )}
                     <div className="rounded-xl border border-blue-200 bg-blue-50/40 overflow-hidden">
                       <div className="px-3 py-1.5 bg-blue-50/80 border-b border-blue-200/70 flex items-center justify-between text-[10px] font-mono text-blue-800">
-                        <span className="flex items-center gap-1.5">
-                          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                          <span>
-                            {streamingOutput
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span className="w-2 h-2 shrink-0 rounded-full bg-emerald-500 animate-pulse" />
+                          <span role="status">
+                            {runProgress || (streamingOutput
                               ? `${activeLabel} streaming…`
-                              : `Waiting for ${activeLabel}${activeModelId ? ` (${activeModelId})` : ""}…`}
+                              : `Waiting for ${activeLabel}${activeModelId ? ` (${activeModelId})` : ""}…`)}
                           </span>
                         </span>
                         <span className="flex items-center gap-2 text-blue-700">
@@ -1784,7 +1777,7 @@ export function CodingAgentsWorkspace() {
                               first byte {(firstByteMs / 1000).toFixed(1)}s
                             </span>
                           )}
-                          <span>{elapsedSec.toFixed(1)}s</span>
+                          {!runProgress && <span>{elapsedSec.toFixed(1)}s</span>}
                           <button
                             type="button"
                             onClick={() => void handleCancelDispatch()}
@@ -1807,7 +1800,7 @@ export function CodingAgentsWorkspace() {
               </div>
 
               {/* Composer Area */}
-              <div className="p-3 border-t border-slate-200 bg-slate-50/80 space-y-2 shrink-0">
+              <div className="px-2 py-1.5 border-t border-slate-200 bg-slate-50/80 space-y-1 shrink-0">
                 {/* Direct Model Switcher + Reasoning Effort Row */}
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <div ref={modelPickerRef} className="relative">
@@ -1941,7 +1934,8 @@ export function CodingAgentsWorkspace() {
                   </div>
 
                   {/* Quick Effort Pills for Speed vs Depth */}
-                  <div className="flex items-center gap-0.5 bg-white border border-slate-200 rounded-lg p-0.5 text-[10px]">
+                  {(activeAgent === "claude" || /(?:^|[\\/])agy(?:\.exe|\.cmd)?$/i.test(agentPath)) && (
+                    <div className="flex items-center gap-0.5 bg-white border border-slate-200 rounded-lg p-0.5 text-[10px]">
                     {(
                       [
                         ["auto", "Auto"],
@@ -1966,12 +1960,13 @@ export function CodingAgentsWorkspace() {
                         {lbl}
                       </button>
                     ))}
-                  </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Auto-Capability, Speed & Permission Toggles */}
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
-                  <div className="flex items-center gap-2.5 flex-wrap">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <label
                       className="flex items-center gap-1 cursor-pointer text-slate-700 font-medium"
                       title="Compact MCP prompt (~450 chars) for faster first-token speed instead of dumping full inline lists"
@@ -1996,11 +1991,12 @@ export function CodingAgentsWorkspace() {
                     </label>
                     <label
                       className="flex items-center gap-1 cursor-pointer text-slate-700 font-medium"
-                      title="Auto-approve tool permissions in headless CLI dispatch (prevents permission auto-deny errors)"
+                      title="Automatically grant permissions requested by the agent on the next run."
                     >
                       <input
                         type="checkbox"
                         checked={autoApprove}
+                        disabled={isDispatching}
                         onChange={(e) => setAutoApprove(e.target.checked)}
                         className="accent-slate-900 rounded"
                       />
@@ -2008,7 +2004,7 @@ export function CodingAgentsWorkspace() {
                     </label>
                   </div>
                   <span className={`font-mono ${agentReady ? "text-emerald-600" : "text-slate-400"}`}>
-                    {agentReady ? "Ready" : "Not linked"}
+                    {agentReady ? (activeHarness?.protocol === "acp" ? "ACP · Executable found" : "CLI · Executable found") : "Setup required"}
                   </span>
                 </div>
 
@@ -2050,7 +2046,8 @@ export function CodingAgentsWorkspace() {
 
                 <textarea
                   id="agent-task-input"
-                  rows={3}
+                  aria-label="Coding agent task"
+                  rows={2}
                   value={taskPrompt}
                   onChange={(e) => setTaskPrompt(e.target.value)}
                   onKeyDown={(event) => {
@@ -2060,19 +2057,19 @@ export function CodingAgentsWorkspace() {
                     }
                   }}
                   placeholder={
-                    agentReady
+                    canDispatch
                       ? `Assign task to ${activeLabel}… (Ctrl+Enter to run)`
-                      : `Link ${activeLabel} before dispatching a task.`
+                      : "Choose a project and a coding agent to run a task."
                   }
-                  className="w-full p-2.5 text-xs font-sans border border-slate-300 rounded-xl outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900 bg-white text-slate-900 placeholder-slate-400 resize-none"
+                  className="w-full px-2 py-1.5 text-[11px] leading-snug font-sans border border-slate-300 rounded-lg outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900 bg-white text-slate-900 placeholder-slate-400 resize-none"
                 />
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5">
                   {isDispatching ? (
                     <button
                       type="button"
                       onClick={() => void handleCancelDispatch()}
-                      className="flex-1 py-2 text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 transition cursor-pointer bg-rose-600 hover:bg-rose-700 text-white shadow-2xs"
+                      className="flex-1 py-1.5 text-[11px] font-semibold rounded-lg flex items-center justify-center gap-1.5 transition cursor-pointer bg-rose-600 hover:bg-rose-700 text-white shadow-2xs"
                     >
                       <Square size={11} className="fill-current" />
                       <span>Stop {activeLabel} ({elapsedSec.toFixed(1)}s)</span>
@@ -2081,9 +2078,9 @@ export function CodingAgentsWorkspace() {
                     <button
                       type="button"
                       onClick={() => void handleDispatch()}
-                      disabled={!taskPrompt.trim() || !agentReady}
-                      className={`flex-1 py-2 text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 transition cursor-pointer ${
-                        !taskPrompt.trim() || !agentReady
+                      disabled={!taskPrompt.trim() || !canDispatch}
+                      className={`flex-1 py-1.5 text-[11px] font-semibold rounded-lg flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                        !taskPrompt.trim() || !canDispatch
                           ? "bg-slate-400 text-white cursor-not-allowed"
                           : "bg-slate-900 text-white hover:bg-slate-800 shadow-2xs"
                       }`}
@@ -2092,16 +2089,16 @@ export function CodingAgentsWorkspace() {
                       <span>Run {activeLabel}</span>
                     </button>
                   )}
-                  <button
+                  {activeHarness?.protocol === "cli" && <button
                     type="button"
                     onClick={handleLaunchInteractiveInTerminal}
-                    disabled={!agentReady}
+                    disabled={!canDispatch || isDispatching}
                     title={`Launch ${activeLabel} interactively inside the project terminal`}
-                    className="px-2.5 py-2 text-xs font-semibold bg-white border border-slate-300 hover:border-slate-900 disabled:opacity-50 text-slate-700 rounded-lg flex items-center gap-1 transition cursor-pointer shrink-0"
+                    className="px-2 py-1.5 text-[11px] font-semibold bg-white border border-slate-300 hover:border-slate-900 disabled:opacity-50 text-slate-700 rounded-lg flex items-center gap-1 transition cursor-pointer shrink-0"
                   >
                     <Terminal size={12} />
                     <span className="hidden sm:inline">Interactive</span>
-                  </button>
+                  </button>}
                 </div>
               </div>
             </div>
@@ -2157,7 +2154,7 @@ export function CodingAgentsWorkspace() {
                     >
                       +@ Prompt
                     </button>
-                    {!openFile.binary && !openFile.truncated && !isEditingFile && (
+                    {!openFile.binary && !openFile.truncated && !openFile.readOnly && !isEditingFile && (
                       <button
                         type="button"
                         onClick={() => {
@@ -2333,7 +2330,7 @@ export function CodingAgentsWorkspace() {
             <button
               type="button"
               onClick={() => void syncHarnessNow(activeAgent, false)}
-              disabled={isSyncingHarness}
+              disabled={!supportsMcpSync || isSyncingHarness}
               className="text-[10px] font-semibold text-blue-600 hover:underline flex items-center gap-1 px-1 cursor-pointer"
               title="Re-sync skills, plugins, and MCP servers to active harness"
             >
@@ -2363,7 +2360,7 @@ export function CodingAgentsWorkspace() {
               <span className="text-xs font-bold text-slate-900 truncate">{activeLabel}</span>
             </div>
             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/70 shrink-0">
-              Auto-Wired
+              {supportsMcpSync ? (syncReport?.configTargets.length ? "Config synced" : "Sync available") : "Agent-managed MCP"}
             </span>
           </div>
 
@@ -2378,7 +2375,7 @@ export function CodingAgentsWorkspace() {
             </div>
             <div className="bg-white border border-slate-200/80 rounded-lg py-1">
               <div className="text-xs font-bold text-slate-900">
-                {syncReport?.mcpCount ?? enabledMcpCount + 1}
+                {syncReport?.mcpCount ?? enabledMcpCount}
               </div>
               <div className="text-[9px] text-slate-500">MCPs</div>
             </div>
@@ -2647,8 +2644,79 @@ export function CodingAgentsWorkspace() {
     return renderWorkspacePane();
   }
 
+  const editedAgent = catalog?.agents.find((agent) => agent.id === agentDraft.id);
+  const editingCustomAgent = !editedAgent || editedAgent.custom;
+
   return (
     <div className="flex-1 h-full bg-[#eceef2] p-2.5 sm:p-4 overflow-hidden select-none flex flex-col font-sans">
+      <dialog ref={agentDialog} aria-labelledby="coding-agent-settings" className="m-auto max-h-[90vh] w-[calc(100%_-_2rem)] max-w-lg overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 text-slate-900 shadow-2xl backdrop:bg-slate-900/40">
+        <form onSubmit={(event) => { event.preventDefault(); void saveAgent(); }} className="space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 id="coding-agent-settings" className="text-lg font-semibold">Agent settings</h2>
+            <button
+              type="button"
+              aria-label="Close agent settings"
+              disabled={savingAgent}
+              onClick={() => agentDialog.current?.close()}
+              className="rounded-lg p-2 hover:bg-slate-100"
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <fieldset disabled={savingAgent} className="space-y-3">
+            <label className="block text-sm font-medium">
+              Agent
+              <select value={agentDraft.id} onChange={(event) => editAgent(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2">
+                <option value="">Add a custom ACP agent</option>
+                {catalog?.agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.label}</option>)}
+              </select>
+            </label>
+            {editingCustomAgent && (
+              <label className="block text-sm font-medium">
+                Name
+                <input required maxLength={60} value={agentDraft.label} onChange={(event) => setAgentDraft({ ...agentDraft, label: event.target.value })}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2" />
+              </label>
+            )}
+            <div className="space-y-1">
+              <label htmlFor="coding-agent-executable" className="text-sm font-medium">Executable path</label>
+              <div className="flex gap-2">
+                <input id="coding-agent-executable" required value={agentDraft.executable}
+                  onChange={(event) => setAgentDraft({ ...agentDraft, executable: event.target.value })}
+                  className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm" />
+                <button type="button" onClick={() => void pickPaths("program").then(([path]) => {
+                  if (path) setAgentDraft((current) => ({ ...current, executable: path }));
+                }).catch((error: unknown) => setAgentFormError(String(error)))}
+                  className="rounded-lg border border-slate-300 px-3 text-sm font-medium hover:bg-slate-50">
+                  Browse
+                </button>
+              </div>
+              <p className="text-xs text-slate-600">
+                {editingCustomAgent ? "Choose a trusted local executable that speaks ACP over stdio." :
+                  "Install and sign in to " + editedAgent.command + " before running tasks."}
+              </p>
+            </div>
+            {editingCustomAgent && (
+              <label className="block text-sm font-medium">
+                Arguments <span className="font-normal text-slate-500">(one per line)</span>
+                <textarea rows={3} spellCheck={false} value={agentDraft.args} onChange={(event) => setAgentDraft({ ...agentDraft, args: event.target.value })}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm" />
+              </label>
+            )}
+          </fieldset>
+          {agentFormError && <p role="alert" className="rounded-lg bg-rose-50 p-2 text-sm text-rose-800">{agentFormError}</p>}
+          <div className="flex flex-wrap items-center gap-2">
+            {editedAgent?.configured && (
+              <button type="button" onClick={() => void saveAgent(true)} disabled={savingAgent} className="rounded-lg border border-slate-300 px-3 py-2 text-sm hover:bg-slate-50">
+                {editedAgent.custom ? "Remove agent" : "Use auto-detected path"}
+              </button>
+            )}
+            <button type="submit" disabled={savingAgent} className="ml-auto rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60">
+              {savingAgent ? "Saving…" : "Save agent"}
+            </button>
+          </div>
+        </form>
+      </dialog>
       <div className="w-full max-w-[1800px] flex-1 min-h-0 bg-white rounded-3xl shadow-[0_12px_40px_-8px_rgba(0,0,0,0.06),0_2px_8px_-1px_rgba(0,0,0,0.03)] border border-slate-200/70 flex flex-col mx-auto overflow-hidden">
         {/* TOP HARNESS & LAYOUT HEADER */}
         <header className="h-14 bg-white border-b border-slate-100 px-3.5 flex items-center justify-between shrink-0 z-10 gap-2">
@@ -2664,46 +2732,33 @@ export function CodingAgentsWorkspace() {
               <span>Back</span>
             </button>
 
-            <div className="flex items-center gap-1.5 mr-1 shrink-0">
-              <Sparkles size={15} className="text-blue-500" />
-              <span className="font-bold text-[11px] uppercase tracking-wider text-slate-600">Harness:</span>
-            </div>
-
-            {HARNESSES.map((harness) => {
-              const isSelected = activeAgent === harness.id;
-              const pathVal = detectedPaths[harness.id] || "";
-              const isDetected = pathVal.trim().length > 0;
-              return (
-                <button
-                  key={harness.id}
-                  type="button"
-                  onClick={() => void handleSelectAgent(harness.id)}
-                  title={
-                    isDetected
-                      ? `${harness.label} (${pathVal}) — auto-syncs Ronic OS skills, plugins & MCPs`
-                      : `${harness.label} is not installed`
-                  }
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition shrink-0 cursor-pointer ${
-                    isSelected
-                      ? "bg-zinc-800 text-white border border-zinc-700/50 shadow-xs"
-                      : "bg-white border border-slate-200 text-slate-600 hover:text-slate-900 hover:border-slate-300"
-                  }`}
-                >
-                  <span>{harness.label}</span>
-                  <span
-                    className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
-                      isSelected
-                        ? "bg-white/20 text-white"
-                        : isDetected
-                          ? "bg-slate-100 text-emerald-600 font-medium"
-                          : "bg-slate-100 text-slate-400"
-                    }`}
-                  >
-                    {isDetected ? (isSelected ? "Active" : "Ready") : "Not linked"}
-                  </span>
-                </button>
-              );
-            })}
+            <select
+              aria-label="Coding agent"
+              title="Default coding agent for workspace runs and bot chat"
+              value={activeAgent}
+              onChange={(event) => void handleSelectAgent(event.target.value)}
+              disabled={!catalog || isDispatching || isSyncingHarness}
+              className="max-w-48 shrink-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold"
+            >
+              {!catalog && <option value="">Coding agents</option>}
+              {catalog?.agents.map((agent) => (
+                <option key={agent.id} value={agent.id}>{agent.label}{agent.ready ? "" : " · setup required"}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              aria-label="Agent settings"
+              title="Agent settings"
+              disabled={!isTauri() || isDispatching}
+              onClick={() => {
+                editAgent(activeAgent);
+                agentDialog.current?.showModal();
+                void refreshAgents();
+              }}
+              className="shrink-0 rounded-lg border border-slate-300 p-2 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <Settings2 size={14} />
+            </button>
           </div>
 
           {/* Right Model Quick-Switch + Layout Controls + Open IDE */}
@@ -2779,8 +2834,8 @@ export function CodingAgentsWorkspace() {
 
         {actionNotice && (
           <div className="bg-blue-50 border-b border-blue-200 px-4 py-1.5 text-xs font-medium text-blue-800 flex items-center justify-between shrink-0">
-            <span className="truncate">{actionNotice}</span>
-            <button type="button" onClick={() => setActionNotice(null)} className="text-blue-400 hover:text-blue-800 ml-2 cursor-pointer">
+            <span role="status" className="min-w-0 whitespace-pre-line wrap-anywhere">{actionNotice}</span>
+            <button type="button" aria-label="Dismiss coding agent notice" onClick={() => setActionNotice(null)} className="text-blue-600 hover:text-blue-800 ml-2 cursor-pointer">
               <X size={13} />
             </button>
           </div>

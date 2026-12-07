@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import {
   AppWindow,
   Check,
-  ChevronDown,
   Copy,
   ExternalLink,
   Eye,
@@ -22,6 +21,13 @@ import { useRonic } from "../store";
 import { Pill } from "../ui/bits";
 import { AppLogo } from "../ui/appLogos";
 import { ProviderConnectModal } from "../ui/ProviderConnectModal";
+import { WEB_APPS } from "../kernel/liveChat";
+
+function rememberWorkspaceSite(providerId: string) {
+  sessionStorage.setItem("ronic.focusHarness", providerId);
+  const site = WEB_APPS.find((app) => app.providerId === providerId)?.id;
+  if (site) sessionStorage.setItem("ronic.openWebApp", site);
+}
 
 const INSTALLS: Record<string, string> = {
   prov_claude: "https://docs.anthropic.com/en/docs/claude-code/setup",
@@ -146,7 +152,46 @@ function Chip({ children, tone = "slate" }: { children: ReactNode; tone?: "slate
 }
 
 const inputCls =
-  "w-full px-3.5 py-2.5 text-xs bg-slate-50/70 hover:bg-white focus:bg-white border border-slate-200 rounded-xl text-slate-800 outline-none focus:border-slate-400 focus:ring-2 focus:ring-slate-900/5 transition-all";
+  "w-full px-3 py-2 text-xs bg-slate-50/70 hover:bg-white focus:bg-white border border-slate-200 rounded-lg text-slate-800 outline-none focus:border-slate-400 focus:ring-2 focus:ring-slate-900/5 transition-all";
+
+function ExpandTile({
+  id,
+  name,
+  url,
+  status,
+  kind,
+  children,
+}: {
+  id: string;
+  name: string;
+  url?: string;
+  status: string;
+  kind?: string;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <article className={`bg-white border border-slate-200/80 rounded-xl transition-all ${open ? "col-span-2 p-3 shadow-xs" : "px-2 py-1.5 hover:border-slate-300"}`}>
+      <div className="flex items-center gap-2 min-w-0">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-label={open ? `Hide ${name}` : `Show ${name}`}
+          title={open ? `Hide ${name}` : `Show ${name}`}
+          onClick={() => setOpen((value) => !value)}
+          className="shrink-0 rounded-lg p-0.5 hover:bg-slate-100"
+        >
+          <AppLogo id={id} name={name} url={url} size={26} />
+        </button>
+        <button type="button" onClick={() => setOpen((value) => !value)} className="min-w-0 flex-1 text-left">
+          <span className="block text-[12px] font-semibold text-slate-900 truncate">{name}</span>
+        </button>
+        <Pill kind={kind}>{status}</Pill>
+      </div>
+      {open ? <div className="mt-2.5 space-y-2.5">{children}</div> : null}
+    </article>
+  );
+}
 
 export function Providers() {
   const snap = useRonic((s) => s.snap)!;
@@ -208,9 +253,10 @@ export function Providers() {
       setQuickConnectBusy(providerId);
       setQuickConnectStatus("");
       try {
-        await run("set_provider_secret", { id: providerId, secret });
-        await run("test_provider", { id: providerId });
-        setQuickConnectStatus(`Connected ${providerId.replace(/^prov_/, "")}.`);
+        const saved = await run("set_provider_secret", { id: providerId, secret });
+        if (!saved) throw new Error(useRonic.getState().toast || "Couldn't save that key. Try again.");
+        const tested = await run("test_provider", { id: providerId });
+        setQuickConnectStatus(tested?.toast || `Saved ${providerId.replace(/^prov_/, "")}. Its models refresh in chat.`);
       } finally {
         setQuickConnectBusy("");
       }
@@ -220,7 +266,7 @@ export function Providers() {
 
   const handleQuickOpenSite = useCallback(
     (providerId: string) => {
-      sessionStorage.setItem("ronic.focusHarness", providerId);
+      rememberWorkspaceSite(providerId);
       go("chat");
     },
     [go]
@@ -399,7 +445,7 @@ export function Providers() {
               <Chip tone={totalConnected > 0 ? "emerald" : "slate"}>{totalConnected} ready</Chip>
             </div>
             {totalConnected > 0 ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-2">
                 {(connectedFilter === "all" || connectedFilter === "providers") &&
                   filteredConnectedProviders.map((provider) => (
                     <ConnectedProviderCard key={provider.id} provider={provider} options={snap.providers} />
@@ -498,7 +544,7 @@ export function Providers() {
               ))}
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-2">
               {filteredWaitingProviders.map((provider) => (
                 <WaitingProviderCard key={provider.id} provider={provider} options={snap.providers} />
               ))}
@@ -509,7 +555,7 @@ export function Providers() {
               <button
                 type="button"
                 onClick={() => openAdd("provider")}
-                className="bg-white border-2 border-dashed border-slate-200 rounded-2xl p-5 shadow-xs hover:border-slate-400 hover:shadow-md transition-all flex flex-col items-center justify-center gap-2.5 text-center min-h-[180px] group"
+                className="bg-white border border-dashed border-slate-200 rounded-xl px-3 py-3 hover:border-slate-400 transition-all flex flex-col items-center justify-center gap-1.5 text-center min-h-[72px] group"
               >
                 <span className="w-10 h-10 rounded-full bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-500 group-hover:bg-zinc-800 group-hover:text-white group-hover:border-zinc-700 transition-all">
                   <Plus size={18} />
@@ -541,7 +587,7 @@ export function Providers() {
             <span className={`w-2 h-2 rounded-full shrink-0 ${totalConnected > 0 ? "bg-emerald-500" : "bg-slate-300"}`} />
             <span className="truncate">
               {totalConnected > 0
-                ? `${totalConnected} connected · keys live in the encrypted local vault`
+                ? `${totalConnected} connected · keys stay in the local vault`
                 : "Connect a provider or scan this computer to get started"}
             </span>
           </div>
@@ -584,7 +630,6 @@ function ConnectedProviderCard({ provider, options }: { provider: Provider; opti
   const go = useRonic((s) => s.go);
   const busy = useRonic((s) => s.busy);
 
-  const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [secret, setSecret] = useState("");
   const [showSecret, setShowSecret] = useState(false);
@@ -619,26 +664,14 @@ function ConnectedProviderCard({ provider, options }: { provider: Provider; opti
   }
 
   return (
-    <article className="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-xs hover:shadow-md hover:border-slate-300 transition-all space-y-3">
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-3 min-w-0">
-          <AppLogo id={provider.id} name={provider.name} url={provider.binaryOrEndpoint} size={40} />
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-sm font-bold text-slate-900 truncate">{provider.name}</span>
-              <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
-                {getProviderTypeLabel(provider.providerType)}
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-              {provider.hasSecret ? "Key stored" : provider.healthDetail || "Ready"}
-            </p>
-          </div>
-        </div>
-        <Pill kind={provider.isActive ? "ok" : "warn"}>{provider.isActive ? "Ready" : "Paused"}</Pill>
-      </div>
-
+    <ExpandTile
+      id={provider.id}
+      name={provider.name}
+      url={provider.binaryOrEndpoint}
+      status={provider.isActive ? "Ready" : "Paused"}
+      kind={provider.isActive ? "ok" : "warn"}
+    >
+      <p className="text-[11px] text-slate-500">{getProviderTypeLabel(provider.providerType)} · {provider.hasSecret ? "Key stored" : provider.healthDetail || "Ready"}</p>
       {endpoint ? (
         <div className="flex items-center gap-1.5 bg-slate-50/70 border border-slate-100 rounded-xl px-2.5 py-1.5" title={endpoint}>
           <span className="text-[11px] font-mono text-slate-600 truncate flex-1">{endpoint}</span>
@@ -668,7 +701,7 @@ function ConnectedProviderCard({ provider, options }: { provider: Provider; opti
             <button
               type="button"
               onClick={() => {
-                sessionStorage.setItem("ronic.focusHarness", provider.id);
+                rememberWorkspaceSite(provider.id);
                 go("chat");
               }}
               className="text-[11px] font-semibold px-3 py-1.5 rounded-full border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-all cursor-pointer active:scale-95"
@@ -677,18 +710,9 @@ function ConnectedProviderCard({ provider, options }: { provider: Provider; opti
             </button>
           ) : null}
         </div>
-        <button
-          type="button"
-          aria-expanded={open}
-          onClick={() => setOpen((prev) => !prev)}
-          className="text-[11px] font-semibold px-3 py-1.5 rounded-full border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-all cursor-pointer active:scale-95 flex items-center gap-1"
-        >
-          {open ? "Hide" : "Manage"} <ChevronDown size={12} className={open ? "rotate-180 transition-transform" : "transition-transform"} />
-        </button>
       </div>
 
-      {open && (
-        <div className="border-t border-slate-100 pt-3 space-y-3">
+      <div className="space-y-2.5">
           <label className="space-y-1 block">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Endpoint or Binary</span>
             <div className="flex items-center gap-1.5">
@@ -768,8 +792,9 @@ function ConnectedProviderCard({ provider, options }: { provider: Provider; opti
                 type="button"
                 disabled={busy || !secret.trim()}
                 onClick={() => {
-                  void run("set_provider_secret", { id: provider.id, secret });
-                  setSecret("");
+                  void run("set_provider_secret", { id: provider.id, secret }).then((result) => {
+                    if (result) setSecret("");
+                  });
                 }}
                 className="shrink-0 text-[11px] font-semibold px-3 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white border border-zinc-700/50 shadow-xs transition-all cursor-pointer active:scale-95 disabled:opacity-40"
               >
@@ -788,9 +813,8 @@ function ConnectedProviderCard({ provider, options }: { provider: Provider; opti
               {provider.isActive ? "Pause provider" : "Activate provider"}
             </button>
           </div>
-        </div>
-      )}
-    </article>
+      </div>
+    </ExpandTile>
   );
 }
 
@@ -803,26 +827,8 @@ function ConnectedAppCard({ app, onBrowse }: { app: LinkedApp; onBrowse: () => v
   const isRunning = Boolean(app.activePid);
 
   return (
-    <article className="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-xs hover:shadow-md hover:border-slate-300 transition-all space-y-3">
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-3 min-w-0">
-          <AppLogo id={app.id} name={app.appName} url={app.executablePath} size={40} />
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-sm font-bold text-slate-900 truncate">{app.appName}</span>
-              <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
-                {app.category || "Desktop App"}
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-              {isRunning ? `Running (pid ${app.activePid})` : "Found on computer"}
-            </p>
-          </div>
-        </div>
-        <Pill kind="ok">{isRunning ? "Running" : "Installed"}</Pill>
-      </div>
-
+    <ExpandTile id={app.id} name={app.appName} url={app.executablePath} status={isRunning ? "Running" : "Installed"} kind="ok">
+      <p className="text-[11px] text-slate-500">{app.category || "Desktop App"} · {isRunning ? `pid ${app.activePid}` : "Found on computer"}</p>
       <div className="flex items-center gap-1.5 bg-slate-50/70 border border-slate-100 rounded-xl px-2.5 py-1.5" title={app.executablePath}>
         <span className="text-[11px] font-mono text-slate-600 truncate flex-1">{app.executablePath}</span>
       </div>
@@ -858,7 +864,7 @@ function ConnectedAppCard({ app, onBrowse }: { app: LinkedApp; onBrowse: () => v
           <FolderOpen size={11} /> Change path
         </button>
       </div>
-    </article>
+    </ExpandTile>
   );
 }
 
@@ -898,31 +904,15 @@ function WaitingProviderCard({ provider, options }: { provider: Provider; option
 
   async function handleConnectKey() {
     if (!secret.trim()) return;
-    await run("set_provider_secret", { id: provider.id, secret });
+    const saved = await run("set_provider_secret", { id: provider.id, secret });
+    if (!saved) return;
     setSecret("");
     void run("test_provider", { id: provider.id });
   }
 
+  const waitingStatus = isApi ? "Needs key" : isOllama ? "Not running" : isWeb ? "Sign in" : "Not installed";
   return (
-    <article className="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-xs hover:shadow-md hover:border-slate-300 transition-all space-y-3">
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-3 min-w-0">
-          <AppLogo id={provider.id} name={provider.name} url={provider.binaryOrEndpoint} size={40} />
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-sm font-bold text-slate-900 truncate">{provider.name}</span>
-              <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
-                {getProviderTypeLabel(provider.providerType)}
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-500 mt-0.5">{provider.healthDetail || "Needs setup to connect"}</p>
-          </div>
-        </div>
-        <Pill kind="warn">
-          {isApi ? "Needs API Key" : isOllama ? "Not Running" : isWeb ? "Not Signed In" : "Not Installed"}
-        </Pill>
-      </div>
-
+    <ExpandTile id={provider.id} name={provider.name} url={provider.binaryOrEndpoint} status={waitingStatus} kind="warn">
       <p className="text-[11px] text-slate-500 leading-relaxed">
         {isApi
           ? `Provide your ${provider.name} API key to enable fast completion, chat models, and reasoning.`
@@ -979,7 +969,7 @@ function WaitingProviderCard({ provider, options }: { provider: Provider; option
           <button
             type="button"
             onClick={() => {
-              sessionStorage.setItem("ronic.focusHarness", provider.id);
+              rememberWorkspaceSite(provider.id);
               go("chat");
             }}
             className="text-[11px] font-semibold px-3 py-1.5 rounded-full border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-all cursor-pointer active:scale-95"
@@ -1037,7 +1027,7 @@ function WaitingProviderCard({ provider, options }: { provider: Provider; option
           </div>
         ) : null}
       </div>
-    </article>
+    </ExpandTile>
   );
 }
 
@@ -1048,23 +1038,8 @@ function MissingAppCard({ app, onBrowse }: { app: LinkedApp; onBrowse: () => voi
   const installUrl = INSTALLS[app.id];
 
   return (
-    <article className="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-xs hover:shadow-md hover:border-slate-300 transition-all space-y-3">
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-3 min-w-0">
-          <AppLogo id={app.id} name={app.appName} url={app.executablePath} size={40} />
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-sm font-bold text-slate-900 truncate">{app.appName}</span>
-              <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
-                {app.category || "Desktop App"}
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-500 mt-0.5">{app.detail || "Not found on system"}</p>
-          </div>
-        </div>
-        <Pill kind="warn">Not Installed</Pill>
-      </div>
-
+    <ExpandTile id={app.id} name={app.appName} url={app.executablePath} status="Not installed" kind="warn">
+      <p className="text-[11px] text-slate-500">{app.detail || app.category || "Not found on this computer"}</p>
       <p className="text-[11px] text-slate-500 leading-relaxed">
         Link the executable location for {app.appName} so your bots can launch and orchestrate this tool.
       </p>
@@ -1088,7 +1063,7 @@ function MissingAppCard({ app, onBrowse }: { app: LinkedApp; onBrowse: () => voi
           </a>
         ) : null}
       </div>
-    </article>
+    </ExpandTile>
   );
 }
 

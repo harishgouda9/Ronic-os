@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Camera, ChevronRight, Eye, EyeOff, Lock, QrCode, RefreshCw, Search, Shield, ShieldCheck, Trash2, Upload } from "lucide-react";
 import { invokeRaw, isTauri } from "../api";
-import { runGatewayTurn } from "../kernel/gatewayTurn";
 import { pairingQrDataUrl } from "../kernel/pairingQr";
 import { useRonic } from "../store";
 import {
@@ -23,9 +22,7 @@ import {
   liveStateToStatus,
   pruneChannelRouting,
   pushBlockReason,
-  pushButtonsForEvent,
   removeAllowedOwner,
-  resolveInboundRoute,
   interpretScannedGatewayQr,
   parseSavedCredentials,
   syncChannelFromLive,
@@ -35,9 +32,7 @@ import {
   whatsappLinkInstructions,
   type CredentialDraft,
   type ExtraCredential,
-  type FleetMember,
   type GatewayConnectionInfo,
-  type RouteDecision,
   type SavedGatewayCredential,
 } from "../kernel/messagingGateway";
 
@@ -47,7 +42,7 @@ export interface MessagingPlatformItem {
   badgeText: string;
   badgeColor: string; // kept for brand visual identity (icon bg)
   enabled: boolean;
-  status: "connected" | "pid_conflict" | "error" | "disconnected";
+  status: "connected" | "connecting" | "pid_conflict" | "error" | "disconnected";
   conflictPid?: number;
   conflictError?: string;
   botTokenMasked: string;
@@ -70,6 +65,11 @@ const STATUS_META: Record<
     label: "Connected",
     tone: "ok",
     dotClass: "bg-emerald-500",
+  },
+  connecting: {
+    label: "Connecting",
+    tone: "warn",
+    dotClass: "bg-sky-500 animate-pulse",
   },
   pid_conflict: {
     label: "PID conflict",
@@ -98,7 +98,7 @@ const INITIAL_CHANNELS: MessagingPlatformItem[] = [
     status: "disconnected",
     botTokenMasked: "",
     ownerUserId: "",
-    setupHint: "Bot API long-polling. Paste a @BotFather token, or scan a QR that contains it.",
+    setupHint: "Paste a @BotFather bot token. Connected means getMe succeeded and the listener is polling.",
     defaultBot: "",
     routableBots: [],
     extraCredentials: [],
@@ -112,7 +112,7 @@ const INITIAL_CHANNELS: MessagingPlatformItem[] = [
     status: "disconnected",
     botTokenMasked: "",
     ownerUserId: "",
-    setupHint: "Open WhatsApp, then Linked devices, then Link a device, and scan the code. A Cloud API token is optional.",
+    setupHint: "There is no WhatsApp bot to search for. Leave the token empty, scan the code from Linked devices, then send the task in the chat with yourself.",
     defaultBot: "",
     routableBots: [],
     extraCredentials: [],
@@ -126,7 +126,7 @@ const INITIAL_CHANNELS: MessagingPlatformItem[] = [
     status: "disconnected",
     botTokenMasked: "",
     ownerUserId: "",
-    setupHint: "Control Ronic OS squads from private Discord servers and threads.",
+    setupHint: "Paste the bot token from the Discord developer portal. Connected means the gateway sent READY.",
     defaultBot: "",
     routableBots: [],
     extraCredentials: [],
@@ -140,175 +140,7 @@ const INITIAL_CHANNELS: MessagingPlatformItem[] = [
     status: "disconnected",
     botTokenMasked: "",
     ownerUserId: "",
-    setupHint: "Socket Mode bridge. The app-level token is optional and can be added below.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "google_chat",
-    name: "Google Chat",
-    badgeText: "GC",
-    badgeColor: "bg-emerald-600 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "Google Chat app with service account key. Paste the JSON key below.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "mattermost",
-    name: "Mattermost",
-    badgeText: "MM",
-    badgeColor: "bg-blue-700 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "Self-hosted team ops bridge for Ronic OS.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "matrix",
-    name: "Matrix",
-    badgeText: "[m]",
-    badgeColor: "bg-slate-800 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "End-to-end encrypted federated Element/Matrix bot bridge.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "signal",
-    name: "Signal",
-    badgeText: "SG",
-    badgeColor: "bg-blue-600 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "Scan the QR this gateway shows, or paste its token. Save keeps it on this computer.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "bluebubbles",
-    name: "BlueBubbles (iMessage)",
-    badgeText: "iM",
-    badgeColor: "bg-green-500 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "Scan the QR this gateway shows, or paste its token. Save keeps it on this computer.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "email",
-    name: "Email",
-    badgeText: "EM",
-    badgeColor: "bg-rose-500 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "Trigger asynchronous research and reports by emailing your local Ronic inbox.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "webhook",
-    name: "Custom Webhook",
-    badgeText: "WH",
-    badgeColor: "bg-amber-600 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "Generic JSON HTTP POST endpoint with secret-header verification.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "nostr",
-    name: "Nostr",
-    badgeText: "NO",
-    badgeColor: "bg-violet-600 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "Decentralized relays and NIP-04 encrypted direct messages.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "lark",
-    name: "Lark / Feishu",
-    badgeText: "LK",
-    badgeColor: "bg-cyan-600 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "Lark Open Platform custom bot webhook and event listener.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "dingtalk",
-    name: "DingTalk",
-    badgeText: "DT",
-    badgeColor: "bg-blue-500 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "DingTalk group bot with sign verification.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "wechat",
-    name: "WeChat Official",
-    badgeText: "WX",
-    badgeColor: "bg-emerald-600 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "Scan the QR this gateway shows, or paste its token. Save keeps it on this computer.",
-    defaultBot: "",
-    routableBots: [],
-    extraCredentials: [],
-  },
-  {
-    id: "qq",
-    name: "QQ Bot",
-    badgeText: "QQ",
-    badgeColor: "bg-rose-600 text-white",
-    enabled: false,
-    status: "disconnected",
-    botTokenMasked: "",
-    ownerUserId: "",
-    setupHint: "Official QQ guild & group bot WebSocket gateway.",
+    setupHint: "Socket Mode. Paste the bot token and the app token as xoxb-.../xapp-..., or put the app token in the extra field.",
     defaultBot: "",
     routableBots: [],
     extraCredentials: [],
@@ -317,8 +149,7 @@ const INITIAL_CHANNELS: MessagingPlatformItem[] = [
 
 function extraPlaceholder(channelId: string): string {
   if (channelId === "slack") return "App token";
-  if (channelId === "whatsapp") return "Cloud API token";
-  if (channelId === "telegram") return "Allowlisted sender";
+  if (channelId === "telegram" || channelId === "whatsapp") return "Allowlisted sender";
   return "Credential name";
 }
 
@@ -397,14 +228,13 @@ function filterStatus(
   filter: "all" | "connected" | "attention"
 ): boolean {
   if (filter === "connected") return ch.status === "connected";
-  if (filter === "attention") return ch.status === "pid_conflict";
+  if (filter === "attention") return ch.status === "error" || ch.status === "pid_conflict";
   return true;
 }
 
 export default function RonicMessagingGateway() {
   const go = useRonic((s) => s.go);
   const snap = useRonic((s) => s.snap);
-  const run = useRonic((s) => s.run);
 
   const [channels, setChannels] = useState<MessagingPlatformItem[]>(() => {
     const routed = withStoredRoutes(INITIAL_CHANNELS);
@@ -429,6 +259,7 @@ export default function RonicMessagingGateway() {
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
   const [localQr, setLocalQr] = useState<Record<string, { uri: string; dataUrl: string }>>({});
   const [qrError, setQrError] = useState<string>("");
+  const [qrBusy, setQrBusy] = useState(false);
   const [showSecretToken, setShowSecretToken] = useState<boolean>(false);
   const [savingCredentials, setSavingCredentials] = useState<boolean>(false);
   const [scanning, setScanning] = useState(false);
@@ -441,22 +272,13 @@ export default function RonicMessagingGateway() {
   const reconnectPending = useRef<Set<string>>(new Set());
   const [connecting, setConnecting] = useState<boolean>(false);
   const [sendingPush, setSendingPush] = useState<boolean>(false);
-  const [simulating, setSimulating] = useState<boolean>(false);
-  const [delegating, setDelegating] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [allowDraft, setAllowDraft] = useState("");
   const [allowlistVersion, setAllowlistVersion] = useState(0);
   const pollRef = useRef<number>(0);
 
-  // Push alert builder
-  const [pushAlertTitle, setPushAlertTitle] = useState<string>("Wallet approval needed");
-  const [pushAlertEvent, setPushAlertEvent] = useState<string>("wallet_approval_gate");
-
-  // Remote simulator
-  const [remoteTestCmd, setRemoteTestCmd] = useState<string>("Say hello");
-  const [remoteLogs, setRemoteLogs] = useState<string[]>([
-    `${stamp()} [Security Firewall] Enforcing strict 'Only-If-Connected' & Owner-ID allowlist across all channels.`,
-  ]);
+  const [pushAlertTitle, setPushAlertTitle] = useState<string>("");
+  const [remoteLogs, setRemoteLogs] = useState<string[]>([]);
 
   // ── Live backend polling ────────────────────────────────────
 
@@ -472,7 +294,6 @@ export default function RonicMessagingGateway() {
   draftsRef.current = credentialDrafts;
   const selectedIdRef = useRef(selectedChannelId);
   selectedIdRef.current = selectedChannelId;
-  const deliverRef = useRef<(decision: Extract<RouteDecision, { ok: true }>, channelName: string) => Promise<void>>(async () => {});
 
   const pollBackend = useCallback(async () => {
     if (!isTauri()) return;
@@ -646,6 +467,11 @@ export default function RonicMessagingGateway() {
   );
 
   const activeLive = liveConnections[activeChannel.id];
+  const sessionOpen = activeChannel.status === "connected"
+    || activeChannel.status === "connecting"
+    || activeLive?.state === "Validating"
+    || activeLive?.state === "Connecting"
+    || activeLive?.state === "AwaitingQrScan";
   const activeDraft = draftFor(credentialDrafts, activeChannel);
   const liveOwnerId = (activeLive?.owner_id || activeChannel.ownerUserId || "").trim();
   const allowedOwners = useMemo(
@@ -666,7 +492,7 @@ export default function RonicMessagingGateway() {
   );
 
   const connectedCount = channels.filter((c) => c.status === "connected").length;
-  const attentionCount = channels.filter((c) => c.status === "pid_conflict").length;
+  const attentionCount = channels.filter((c) => c.status === "error" || c.status === "pid_conflict").length;
 
   const visibleChannels = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -736,13 +562,18 @@ export default function RonicMessagingGateway() {
     setShowQrPanel(true);
     setQrError("");
     if (!isTauri()) {
-      setQrError(
-        channelId === "whatsapp"
-          ? "WhatsApp linking runs in the desktop app. Open this channel there, then scan from WhatsApp → Linked devices → Link a device."
-          : "Pairing runs in the desktop app. Open this channel there, then scan from a phone on the same Wi-Fi.",
-      );
+      setQrError("WhatsApp linking runs in the desktop app. Open this channel there, then scan from WhatsApp, Linked devices, Link a device.");
       return;
     }
+    if (force) {
+      setLocalQr((prev) => {
+        if (!prev[channelId]) return prev;
+        const next = { ...prev };
+        delete next[channelId];
+        return next;
+      });
+    }
+    setQrBusy(true);
     try {
       const info = await invokeRaw<GatewayConnectionInfo>("gateway_pairing_qr", { channelId, force });
       setLiveConnections((prev) => ({ ...prev, [channelId]: info }));
@@ -754,21 +585,16 @@ export default function RonicMessagingGateway() {
             dataUrl: `data:image/png;base64,${info.qr_png_base64}`,
           },
         }));
-        return;
-      }
-      if (info.qr_uri) {
+      } else if (info.qr_uri) {
         const dataUrl = await pairingQrDataUrl(info.qr_uri);
         setLocalQr((prev) => ({ ...prev, [channelId]: { uri: info.qr_uri || "", dataUrl } }));
-        return;
+      } else if (info.state === "Error" && info.error) {
+        setQrError(info.error);
       }
-      setLocalQr((prev) => {
-        if (!prev[channelId]) return prev;
-        const next = { ...prev };
-        delete next[channelId];
-        return next;
-      });
     } catch (error) {
       setQrError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setQrBusy(false);
     }
   }, []);
 
@@ -780,47 +606,25 @@ export default function RonicMessagingGateway() {
     void openPairingQr("whatsapp");
   }, [selectedChannelId, openPairingQr]);
 
-  const deliverRouted = useCallback(async (
-    decision: Extract<RouteDecision, { ok: true }>,
-    channelName: string,
-  ) => {
-    const current = useRonic.getState().snap;
-    if (!current) {
-      pushLog("Workspace is still opening. The message was not routed.");
-      return;
-    }
-    const bot = current.profiles.find((profile) => profile.id === decision.botId);
-    if (!bot) {
-      pushLog(`${decision.handle} has no profile to receive this message.`);
-      return;
-    }
-    const title = `Gateway · ${channelName}`;
-    try {
-      const prompt = decision.kind === "group"
-        ? `[${channelName} → ${decision.handle}] ${decision.prompt}`
-        : `[${channelName}] ${decision.prompt}`;
-      await runGatewayTurn(run, () => useRonic.getState().snap, bot, channelName, prompt);
-      pushLog(`Routed to ${decision.handle}. The reply is in that bot's "${title}" task.`);
-    } catch (error) {
-      pushLog(`Route to ${decision.handle} failed: ${String(error)}`);
-    }
-  }, [pushLog, run]);
-  deliverRef.current = deliverRouted;
-
   const handleToggleConnect = async () => {
     const ch = activeChannel;
     if (connecting) return;
     setConnecting(true);
 
-    const isCurrentlyConnected = ch.status === "connected";
+    const liveState = liveConnections[ch.id]?.state;
+    const stopSession = ch.status === "connected"
+      || ch.status === "connecting"
+      || liveState === "Validating"
+      || liveState === "Connecting"
+      || liveState === "AwaitingQrScan";
 
-    if (isCurrentlyConnected) {
+    if (stopSession) {
       // Disconnect
       try {
         if (isTauri()) {
           await invokeRaw<string>("gateway_disconnect", { channelId: ch.id });
         }
-        pushLog(`[${ch.name}] Gateway stopped → remote commands blocked.`);
+        pushLog(`[${ch.name}] Listener stopped.`);
         showToast(`${ch.name} disconnected`);
       } catch (err) {
         pushLog(`[${ch.name}] Disconnect error: ${String(err)}`);
@@ -907,21 +711,20 @@ export default function RonicMessagingGateway() {
           try {
             await persistGatewayCredentials(ch.id, { token: savedToken, ownerId, extras }, info.state === "Connected");
           } catch (saveError) {
-            pushLog(`[${ch.name}] Connected, but the credentials were not saved: ${String(saveError)}`);
+            pushLog(`[${ch.name}] Credentials were not saved: ${String(saveError)}`);
           }
           if (info.state === "Connected") {
             reconnectSaved.current.add(ch.id);
             pushLog(
-              `[${ch.name}] ✓ Connected as ${info.platform_user ?? "unknown"} — real-time message listener active.`
+              `[${ch.name}] Connected as ${info.platform_user ?? "unknown"}. The listener is active.`
             );
             showToast(`${ch.name} connected`);
           } else if (info.state === "AwaitingQrScan" || (ch.id === "whatsapp" && info.state === "Connecting")) {
-            pushLog(
-              ch.id === "whatsapp"
-                ? `[${ch.name}] Linked-device QR is starting. On the phone: WhatsApp → Linked devices → Link a device.`
-                : `[${ch.name}] QR pairing is ready — scan the code with your phone.`,
-            );
+            pushLog(`[${ch.name}] Linked-device QR is starting. On the phone: WhatsApp, Linked devices, Link a device.`);
             showToast("Scan the pairing QR");
+          } else if (info.state === "Connecting" || info.state === "Validating") {
+            pushLog(`[${ch.name}] Waiting for the live session.${info.error ? ` ${info.error}` : ""}`);
+            showToast("Waiting for the live session");
           } else if (info.error) {
             pushLog(`[${ch.name}] ✗ Connection failed: ${info.error}`);
             showToast(`Connection failed: ${info.error}`);
@@ -1060,6 +863,8 @@ export default function RonicMessagingGateway() {
         await persistGatewayCredentials(result.channelId, draft, true);
         reconnectSaved.current.add(result.channelId);
         showToast("Gateway connected");
+      } else if (info.state === "Connecting" || info.state === "Validating") {
+        setScanNote(info.error || "Waiting for the live session.");
       } else if (info.error) {
         setScanNote(info.error);
       }
@@ -1129,107 +934,42 @@ export default function RonicMessagingGateway() {
 
   const handleSendPushAlert = async () => {
     if (sendingPush) return;
+    const text = pushAlertTitle.trim();
+    if (!text) {
+      showToast("Write the message first");
+      return;
+    }
     if (!canSendPush(activeChannel)) {
-      pushLog(
-        `[BLOCKED] Push alert to ${activeChannel.name} dropped — ${pushBlockReason(activeChannel)}.`
-      );
+      pushLog(`[BLOCKED] Message to ${activeChannel.name} was not sent — ${pushBlockReason(activeChannel)}.`);
       showToast(`${activeChannel.name} is not ready`);
       return;
     }
-
     const chatId = activeChannel.ownerUserId || activeDraft.ownerId;
     if (!chatId) {
-      pushLog(`[${activeChannel.name}] Cannot send push alert — no owner chat ID configured.`);
+      pushLog(`[${activeChannel.name}] Cannot send — no owner chat ID configured.`);
       showToast("Set an owner ID first");
       return;
     }
-
-    const buttons = pushButtonsForEvent(pushAlertEvent).map((b) => ({
-      label: b.label,
-      callback_action_id: b.callbackActionId,
-    }));
+    if (!isTauri()) {
+      pushLog(`[${activeChannel.name}] The desktop app sends this message.`);
+      showToast("Send from the desktop app");
+      return;
+    }
 
     setSendingPush(true);
     try {
-      const msg = await invokeRaw<string>("gateway_send_push_alert", {
+      const msg = await invokeRaw<string>("gateway_send_message", {
         channelId: activeChannel.id,
         chatId,
-        text: `**${pushAlertTitle}**\nTap an action below to resolve from your phone.`,
-        buttons: buttons.map((b) => [b.label, b.callback_action_id] as [string, string]),
+        text,
       });
-      pushLog(`[Push → ${activeChannel.name}] ${msg}`);
-      showToast(`Alert pushed to ${activeChannel.name}`);
+      pushLog(`[Send → ${activeChannel.name}] ${msg}`);
+      showToast(`Sent to ${activeChannel.name}`);
     } catch (err) {
-      pushLog(`[Push → ${activeChannel.name}] Failed: ${String(err)}`);
-      showToast("Push alert failed");
+      pushLog(`[Send → ${activeChannel.name}] Failed: ${String(err)}`);
+      showToast("Send failed");
     } finally {
       setSendingPush(false);
-    }
-  };
-
-  const handlePushButtonTap = async (callbackActionId: string) => {
-    if (callbackActionId.startsWith("approve_tx_")) {
-      pushLog(`[Callback ← Phone] ✅ Approved transaction ${callbackActionId.replace("approve_tx_", "")} — signed via Rust Policy Signer.`);
-    } else if (callbackActionId.startsWith("reject_tx_")) {
-      pushLog(`[Callback ← Phone] ❌ Rejected transaction ${callbackActionId.replace("reject_tx_", "")} — Fail-Closed gate stays locked.`);
-    } else if (callbackActionId === "view_pip_screenshot") {
-      pushLog(`[Callback ← Phone] 📸 Captured Set-of-Marks PNG from active Bot Mini-Computer and sent to chat.`);
-    } else {
-      pushLog(`[Callback ← Phone] Executed action: ${callbackActionId}`);
-    }
-  };
-
-  const handleSimulateRemoteCommand = async () => {
-    if (simulating) return;
-    const decision = resolveInboundRoute(remoteTestCmd, activeChannel, fleet);
-    if (!decision.ok) {
-      pushLog(`[${activeChannel.name}] ${decision.reason}`);
-      showToast("Message was not routed");
-      return;
-    }
-    if (!canSendPush(activeChannel)) {
-      pushLog(
-        `[BLOCKED] ${decision.handle} is routable, but ${activeChannel.name}: ${pushBlockReason(activeChannel)}.`
-      );
-      showToast(`${activeChannel.name} is not ready`);
-      return;
-    }
-    setSimulating(true);
-    try {
-      await deliverRouted(decision, activeChannel.name);
-    } finally {
-      setSimulating(false);
-    }
-  };
-
-  const handleDelegateToChief = async () => {
-    if (delegating) return;
-    const text = remoteTestCmd.trim();
-    if (!text) {
-      pushLog("[Chief] Write an objective first.");
-      return;
-    }
-    const senderId = (activeChannel.ownerUserId || activeDraft.ownerId || "").trim();
-    setDelegating(true);
-    try {
-      const res = await useRonic.getState().run("handle_mobile_chief_command", {
-        channelId: activeChannel.id,
-        senderId,
-        senderDisplay: "",
-        chatId: senderId,
-        text,
-        callback: "",
-      });
-      const payload = res?.payload as { card?: string; delivered?: boolean; deliveryError?: string | null } | undefined;
-      if (payload?.card) pushLog(payload.card);
-      else pushLog(res?.toast || useRonic.getState().toast || "Chief delegation did not run.");
-      if (payload && payload.delivered === false && payload.deliveryError) {
-        pushLog(`Phone delivery: ${payload.deliveryError}`);
-      }
-    } catch (err) {
-      pushLog(`[Chief] ${String(err)}`);
-    } finally {
-      setDelegating(false);
     }
   };
 
@@ -1388,7 +1128,7 @@ export default function RonicMessagingGateway() {
             <div className="p-3.5 border-t border-slate-100 bg-white/80 flex items-center gap-2">
               <ShieldCheck className="text-emerald-600 shrink-0" size={15} />
               <span className="text-[11px] text-slate-500 font-medium">
-                Hardware-gated: unauthenticated incoming events fail closed
+                Incoming messages are accepted only from a connected channel and an allowed sender.
               </span>
             </div>
           </aside>
@@ -1426,6 +1166,7 @@ export default function RonicMessagingGateway() {
               <div className="flex items-center gap-2.5 shrink-0">
                 <button
                   type="button"
+                  disabled={qrBusy && channelUsesQrPairing(activeChannel.id)}
                   onClick={() => {
                     if (channelUsesQrPairing(activeChannel.id)) {
                       void openPairingQr(activeChannel.id, true);
@@ -1438,7 +1179,9 @@ export default function RonicMessagingGateway() {
                   {channelUsesQrPairing(activeChannel.id) ? <RefreshCw size={13} /> : <QrCode size={13} />}
                   <span>
                     {channelUsesQrPairing(activeChannel.id)
-                      ? "Refresh QR"
+                      ? qrBusy
+                        ? "Getting a code…"
+                        : "Refresh QR"
                       : showQrPanel
                       ? "Hide"
                       : "How to connect"}
@@ -1449,7 +1192,7 @@ export default function RonicMessagingGateway() {
                   onClick={() => void handleToggleConnect()}
                   disabled={connecting}
                   className={`px-5 py-2 text-xs font-semibold rounded-full transition-all cursor-pointer shadow-xs active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed ${
-                    activeChannel.status === "connected"
+                    sessionOpen
                       ? "bg-rose-50 text-rose-700 border border-rose-200/90 hover:bg-rose-100"
                       : "bg-zinc-800 hover:bg-zinc-700 text-white border border-zinc-700/50"
                   }`}
@@ -1458,8 +1201,10 @@ export default function RonicMessagingGateway() {
                     ? activeLive?.state === "Validating"
                       ? "Validating…"
                       : "Connecting…"
-                    : activeChannel.status === "connected"
-                    ? "Disconnect gateway"
+                    : sessionOpen
+                    ? activeChannel.status === "connected"
+                      ? "Disconnect gateway"
+                      : "Stop"
                     : "Connect gateway"}
                 </button>
               </div>
@@ -1502,7 +1247,13 @@ export default function RonicMessagingGateway() {
                   </span>
                   {activeLive.platform_user && (
                     <span className="text-emerald-700">
-                      Bot: <span className="font-mono font-semibold">{activeLive.platform_user}</span>
+                      {activeChannel.id === "whatsapp" ? "Linked phone:" : "Bot:"}{" "}
+                      <span className="font-mono font-semibold">{activeLive.platform_user}</span>
+                    </span>
+                  )}
+                  {activeChannel.id === "whatsapp" && (
+                    <span className="basis-full text-emerald-800">
+                      Open the chat with yourself in WhatsApp and send the task. The answer comes back in that chat.
                     </span>
                   )}
                   <span className="text-emerald-700">
@@ -1543,14 +1294,15 @@ export default function RonicMessagingGateway() {
                     <div className="w-44 h-44 shrink-0 rounded-2xl border-2 border-dashed border-slate-300 bg-white flex flex-col items-center justify-center p-4 text-center">
                       <QrCode className="text-slate-300 mb-1" size={28} />
                       <span className="text-[11px] text-slate-400">
-                        {activeLive?.state === "Connected"
+                        {qrBusy
+                          ? "Getting a code from WhatsApp…"
+                          : activeLive?.state === "Connected"
                           ? "This channel is connected."
+                          : qrError
+                          ? qrError
                           : activeLive?.state === "Error" && activeLive.error
                           ? activeLive.error
-                          : qrError
-                          || (activeChannel.id === "whatsapp"
-                            ? "Asking WhatsApp for a link code…"
-                            : "Press New code for a same-Wi-Fi page, or scan the gateway QR below.")}
+                          : "Asking WhatsApp for a link code…"}
                       </span>
                     </div>
                   )}
@@ -1559,40 +1311,22 @@ export default function RonicMessagingGateway() {
                       Pairing QR for {activeChannel.name}
                     </div>
                     <p className="text-xs text-slate-600 leading-relaxed">
-                      {activeChannel.id === "whatsapp"
-                        ? whatsappLinkInstructions()
-                        : "Open the camera on a phone that is on the same Wi-Fi as this computer and tap the link. Confirm on the page that opens. This channel connects when that page says the phone is paired. The code pairs Ronic OS. It does not log in to Signal, WeChat, or iMessage."}
+                      {whatsappLinkInstructions()}
                     </p>
-                    {activeChannel.id !== "whatsapp" && activeQr?.uri?.includes("127.0.0.1") && (
-                      <p className="text-xs text-amber-800 leading-relaxed">
-                        This computer has no network address a phone can reach. Join Wi-Fi and press Refresh QR.
-                      </p>
-                    )}
-                    {activeChannel.id !== "whatsapp" && (
-                      <p className="text-xs text-slate-500 leading-relaxed">
-                        If the phone cannot open the page, allow Ronic OS on private networks when Windows asks.
-                      </p>
-                    )}
-                    {activeChannel.id !== "whatsapp" && activeQr?.uri && (
-                      <p className="text-xs text-slate-500 break-all font-mono bg-white p-2 rounded-xl border border-slate-200">
-                        {activeQr.uri}
-                      </p>
-                    )}
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        disabled={qrBusy}
                         onClick={() => void openPairingQr(activeChannel.id, true)}
-                        className="px-3.5 py-1.5 text-xs font-semibold bg-white border border-slate-200 text-slate-700 rounded-full hover:bg-slate-50 cursor-pointer"
+                        className="px-3.5 py-1.5 text-xs font-semibold bg-white border border-slate-200 text-slate-700 rounded-full hover:bg-slate-50 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
-                        New code
+                        {qrBusy ? "Getting a code…" : "New code"}
                       </button>
                       <p className="text-xs text-emerald-700 font-semibold flex items-center gap-1.5">
                         <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
                         {activeLive?.state === "AwaitingQrScan"
-                          ? activeChannel.id === "whatsapp"
-                            ? "Waiting for WhatsApp to accept the scan."
-                            : "Waiting for the phone to confirm."
-                          : activeLive?.state === "Connecting" && activeChannel.id === "whatsapp"
+                          ? "Waiting for WhatsApp to accept the scan."
+                          : activeLive?.state === "Connecting"
                           ? "Asking WhatsApp for a link code…"
                           : activeLive?.state === "Connected"
                           ? "This channel is already connected."
@@ -1610,7 +1344,7 @@ export default function RonicMessagingGateway() {
               <div>
                 <h3 className="text-sm font-bold text-slate-900">Scan a gateway QR</h3>
                 <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  Point the camera at the QR that Telegram, WhatsApp, or the other gateway shows. A bot token is saved and used to connect. A WhatsApp linked-device code is shown here so the phone can scan it from Linked devices.
+                  Point the camera at a QR that contains a Telegram, Discord, or Slack bot token. A WhatsApp linked-device code is shown here so the phone can scan it from Linked devices.
                 </p>
               </div>
               {scanning && (
@@ -1986,9 +1720,9 @@ export default function RonicMessagingGateway() {
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-3 border-t border-slate-100">
                 {[
                   { cmd: "@bot <task>", desc: "Route a prompt to a bot from your phone" },
-                  { cmd: "/screen", desc: "Live Set-of-Marks snapshot from mini-computer" },
-                  { cmd: "/approve <tx>", desc: "Sign a paused wallet payment or merge a PR" },
-                  { cmd: "/halt", desc: "<10ms emergency computer & bot halt" },
+                  { cmd: "/screen", desc: "Says whether the halt is on. Capture stays on the desktop" },
+                  { cmd: "/approve tx_id", desc: "Reviews one pending wallet transaction" },
+                  { cmd: "/halt", desc: "Stops computer-use until /resume" },
                 ].map((item) => (
                   <div
                     key={item.cmd}
@@ -2003,77 +1737,38 @@ export default function RonicMessagingGateway() {
               </div>
             </div>
 
-            {/* Push Alerts & Event Triggers */}
             <div className="rounded-2xl border border-slate-200/90 bg-white p-5 sm:p-6 shadow-xs space-y-4">
               <div className="border-b border-slate-100 pb-3">
-                <h3 className="text-sm font-bold text-slate-900">Bi-directional Push Alerts</h3>
+                <h3 className="text-sm font-bold text-slate-900">Send a message</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Send high-priority notifications with interactive buttons directly to your phone.
+                  Sends this text to the owner chat. On WhatsApp the owner id is the phone number.
                 </p>
               </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="md:col-span-2">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Alert Title / Payload
-                  </label>
-                  <input
-                    type="text"
-                    value={pushAlertTitle}
-                    onChange={(e) => setPushAlertTitle(e.target.value)}
-                    className="w-full px-3.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-200 transition-all"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Event Trigger
-                  </label>
-                  <select
-                    value={pushAlertEvent}
-                    onChange={(e) => setPushAlertEvent(e.target.value)}
-                    className="w-full px-3.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-200 transition-all"
-                  >
-                    <option value="wallet_approval_gate">Fail-Closed Wallet Gate</option>
-                    <option value="sentinel_incident">Sentinel Incident</option>
-                    <option value="task_completed">Task Completed</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 pt-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={pushAlertTitle}
+                  onChange={(e) => setPushAlertTitle(e.target.value)}
+                  placeholder="Message text"
+                  className="flex-1 min-w-[12rem] px-3.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-200 transition-all"
+                />
                 <button
                   type="button"
                   onClick={() => void handleSendPushAlert()}
                   disabled={sendingPush || activeChannel.status !== "connected"}
                   className="px-5 py-2 text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-white rounded-full transition-all cursor-pointer shadow-xs active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed border border-zinc-700/50"
                 >
-                  {sendingPush ? "Sending…" : `Push alert to ${activeChannel.name}`}
+                  {sendingPush ? "Sending…" : `Send to ${activeChannel.name}`}
                 </button>
-                <span className="text-xs text-slate-400 mx-1">Interactive callbacks:</span>
-                {[
-                  { label: "✅ Approve", action: "approve_tx_901" },
-                  { label: "❌ Reject", action: "reject_tx_901" },
-                  { label: "📸 View Screen", action: "view_pip_screenshot" },
-                ].map((b) => (
-                  <button
-                    key={b.action}
-                    type="button"
-                    onClick={() => void handlePushButtonTap(b.action)}
-                    className="px-3.5 py-1.5 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-full transition-all cursor-pointer active:scale-95 border border-slate-200/80"
-                  >
-                    {b.label}
-                  </button>
-                ))}
               </div>
             </div>
 
-            {/* Remote Simulator Card */}
             <div className="rounded-2xl border border-slate-200/90 bg-white p-5 sm:p-6 shadow-xs space-y-4">
               <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">Remote Command Simulator & Live Audit</h3>
+                  <h3 className="text-sm font-bold text-slate-900">Gateway log</h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Dispatch simulated incoming webhook messages and verify firewall handling.
+                    Connection notes and messages handled by the live listener.
                   </p>
                 </div>
                 <button
@@ -2085,39 +1780,10 @@ export default function RonicMessagingGateway() {
                 </button>
               </div>
 
-              <div className="flex flex-wrap gap-2">
-                <input
-                  type="text"
-                  value={remoteTestCmd}
-                  onChange={(e) => setRemoteTestCmd(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleSimulateRemoteCommand();
-                  }}
-                  className="flex-1 min-w-[12rem] px-3.5 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-200 transition-all"
-                  placeholder="/chief Patch the webhook bug"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleSimulateRemoteCommand()}
-                  disabled={simulating}
-                  className="px-5 py-2 text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-white rounded-full transition-all cursor-pointer shadow-xs active:scale-95 disabled:opacity-50 shrink-0 border border-zinc-700/50"
-                >
-                  {simulating ? "Routing…" : "Route this message"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDelegateToChief()}
-                  disabled={delegating}
-                  className="px-5 py-2 text-xs font-semibold bg-white hover:bg-slate-50 text-slate-800 rounded-full transition-all cursor-pointer shadow-xs active:scale-95 disabled:opacity-50 shrink-0 border border-slate-300"
-                >
-                  {delegating ? "Delegating…" : "Delegate to Chief"}
-                </button>
-              </div>
-
               <div className="rounded-2xl border border-slate-800 bg-[#1e2025] text-slate-100 font-mono text-xs leading-relaxed max-h-56 overflow-y-auto p-4 shadow-inner">
                 {remoteLogs.length === 0 ? (
                   <div className="py-6 text-center text-slate-500">
-                    No events logged yet — trigger an alert or simulated message above.
+                    No events yet.
                   </div>
                 ) : (
                   <ul className="space-y-1">
@@ -2154,7 +1820,7 @@ function StatusPill({ status, pid }: { status: ChannelStatus; pid?: number }) {
     return (
       <span className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/90 rounded-full shadow-xs">
         <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-        Connected · remote commands active
+        Connected
       </span>
     );
   }
@@ -2163,6 +1829,14 @@ function StatusPill({ status, pid }: { status: ChannelStatus; pid?: number }) {
       <span className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200/90 rounded-full shadow-xs">
         <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
         Startup blocked · PID {pid}
+      </span>
+    );
+  }
+  if (status === "connecting") {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold bg-sky-50 text-sky-800 border border-sky-200 rounded-full shadow-xs">
+        <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-pulse" />
+        Connecting
       </span>
     );
   }
@@ -2177,7 +1851,7 @@ function StatusPill({ status, pid }: { status: ChannelStatus; pid?: number }) {
   return (
     <span className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold bg-slate-100 text-slate-600 border border-slate-200 rounded-full shadow-xs">
       <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
-      Disconnected · remote access blocked
+      Not connected
     </span>
   );
 }

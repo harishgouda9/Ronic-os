@@ -15,6 +15,7 @@
   --msh-brand-soft: rgba(124, 58, 237, 0.12);
   --msh-green: #0d9d6b;
   --msh-red: #d64c4c;
+  position: relative;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -74,16 +75,120 @@ html.msh-window[data-msh-theme="dark"] body {
   min-height: 0;
 }
 
-.msh-appview {
+/* ---------- desktop + app windows ---------- */
+
+.msh-win {
   position: absolute;
-  inset: 0;
-  visibility: hidden;
+  display: flex;
+  flex-direction: column;
+  min-width: 300px;
+  min-height: 180px;
+  background: var(--msh-surface);
+  border: 1px solid var(--msh-border);
+  border-radius: 10px;
+  box-shadow: 0 16px 38px rgba(15, 15, 35, 0.24);
+  overflow: hidden;
 }
-.msh-appview.on {
-  visibility: visible;
+
+.msh-win.on {
+  border-color: rgba(139, 92, 246, 0.5);
+  box-shadow: 0 24px 56px rgba(76, 29, 149, 0.32);
 }
-.msh-appview:not(.on) {
-  pointer-events: none;
+
+.msh-win.max {
+  border-radius: 0;
+}
+
+/* Minimized keeps the component mounted — the terminal PTY and open files
+   survive — but takes no room on the desktop. */
+.msh-win.min {
+  display: none;
+}
+
+.msh-win-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  flex-shrink: 0;
+  padding: 0 5px 0 8px;
+  background: var(--msh-surface-2);
+  border-bottom: 1px solid var(--msh-border);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.msh-win-bar:active {
+  cursor: grabbing;
+}
+
+.msh-win-icon {
+  display: inline-flex;
+  color: var(--msh-brand);
+}
+
+.msh-win-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.msh-win-btns {
+  display: flex;
+  gap: 2px;
+}
+
+.msh-win-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 21px;
+  height: 18px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--msh-muted);
+  cursor: pointer;
+}
+
+.msh-win-btn:hover {
+  background: var(--msh-brand-soft);
+  color: var(--msh-ink);
+}
+
+.msh-win-btn.close:hover {
+  background: var(--msh-red);
+  color: #fff;
+}
+
+.msh-win-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.msh-win-body > * {
+  flex: 1;
+  min-height: 0;
+}
+
+.msh-win-grip {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 15px;
+  height: 15px;
+  cursor: nwse-resize;
+  touch-action: none;
+  background: linear-gradient(135deg, transparent 46%, var(--msh-border) 46%, var(--msh-border) 62%, transparent 62%);
 }
 
 .msh-boot-hint {
@@ -94,21 +199,38 @@ html.msh-window[data-msh-theme="dark"] body {
 /* ---------- desktop ---------- */
 
 .msh-desktop {
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  overflow-y: auto;
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  isolation: isolate;
+  background:
+    radial-gradient(900px 420px at 12% -8%, rgba(124, 58, 237, 0.16), transparent 60%),
+    radial-gradient(760px 380px at 105% 108%, rgba(13, 157, 107, 0.14), transparent 55%),
+    linear-gradient(180deg, var(--msh-bg-2), var(--msh-bg));
 }
 
-.msh-welcome-card {
-  width: min(560px, 92%);
-  background: linear-gradient(180deg, var(--msh-brand-soft), var(--msh-surface));
+/* The desktop's own panel — a system plaque, not a full-screen page. */
+/* The desktop layer sits under every window; its panel is a system plaque. */
+.msh-desktop-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+}
+
+.msh-desktop-layer > .msh-welcome-card {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  width: min(330px, calc(100% - 28px));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px 14px;
+  background: linear-gradient(180deg, rgba(124, 58, 237, 0.08), var(--msh-surface));
   border: 1px solid var(--msh-border);
-  border-radius: 16px;
-  padding: 26px 28px 22px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  border-radius: 14px;
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.18);
 }
 
 .msh-welcome-kicker {
@@ -121,22 +243,22 @@ html.msh-window[data-msh-theme="dark"] body {
 }
 
 .msh-welcome-card h1 {
-  margin: 6px 0 8px;
-  font-size: 22px;
+  margin: 4px 0 6px;
+  font-size: 17px;
   letter-spacing: -0.01em;
 }
 
 .msh-welcome-sub {
-  margin: 0 0 18px;
+  margin: 0;
   color: var(--msh-muted);
-  font-size: 12.5px;
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 
 .msh-shortcuts {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
-  margin-bottom: 18px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
 }
 
 .msh-tile {
@@ -212,17 +334,124 @@ html.msh-window[data-msh-theme="dark"] body {
 /* ---------- taskbar ---------- */
 
 .msh-taskbar {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 12px;
-  height: 44px;
-  padding: 0 12px;
-  background: var(--msh-surface);
+  gap: 8px;
+  height: 40px;
+  padding: 0 10px;
+  background: color-mix(in srgb, var(--msh-surface) 88%, transparent);
   border-top: 1px solid var(--msh-border);
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(12px);
   white-space: nowrap;
   overflow: hidden;
   flex-shrink: 0;
+}
+
+.msh-start {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 11px;
+  border: 1px solid var(--msh-border);
+  border-radius: 7px;
+  background: var(--msh-surface-2);
+  color: var(--msh-ink);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.msh-start:hover,
+.msh-start.on {
+  background: var(--msh-brand-soft);
+  border-color: rgba(139, 92, 246, 0.45);
+}
+
+.msh-start-menu {
+  position: absolute;
+  left: 10px;
+  bottom: 46px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  min-width: 190px;
+  padding: 6px;
+  background: var(--msh-surface);
+  border: 1px solid var(--msh-border);
+  border-radius: 10px;
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.28);
+}
+
+.msh-start-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--msh-ink);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.msh-start-row:hover {
+  background: var(--msh-brand-soft);
+}
+
+.msh-start-row span:first-of-type {
+  flex: 1;
+}
+
+.msh-start-hint {
+  color: var(--msh-muted);
+  font-size: 10px;
+}
+
+.msh-taskbar-apps {
+  display: flex;
+  gap: 3px;
+  flex: 0 1 auto;
+  min-width: 0;
+  justify-content: flex-start;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.msh-taskbar-app-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 74px;
+}
+
+.msh-taskbar-app.min {
+  opacity: 0.62;
+}
+
+.msh-clock {
+  margin-left: auto;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--msh-surface-2);
+  color: var(--msh-ink);
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.msh-taskbar-count {
+  min-width: 18px;
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: var(--msh-brand-soft);
+  color: var(--msh-ink);
+  font-size: 10px;
+  font-weight: 700;
+  text-align: center;
 }
 
 .msh-taskbar-bot {
@@ -240,13 +469,6 @@ html.msh-window[data-msh-theme="dark"] body {
   border-radius: 999px;
   background: var(--msh-green);
   box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
-}
-
-.msh-taskbar-apps {
-  display: flex;
-  gap: 4px;
-  flex: 1;
-  justify-content: center;
 }
 
 .msh-taskbar-app {
@@ -272,16 +494,6 @@ html.msh-window[data-msh-theme="dark"] body {
   border-color: rgba(139, 92, 246, 0.4);
 }
 
-.msh-tabcount {
-  background: var(--msh-brand);
-  color: #fff;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 700;
-  padding: 0 6px;
-  line-height: 15px;
-}
-
 .msh-taskbar-pill {
   color: var(--msh-muted);
   font-size: 10.5px;
@@ -300,20 +512,40 @@ html.msh-window[data-msh-theme="dark"] body {
   display: flex;
   align-items: flex-end;
   gap: 4px;
-  padding: 8px 10px 0;
+  padding: 6px 8px 0;
   background: var(--msh-bg-2);
-  min-height: 40px;
+  min-height: 34px;
+  min-width: 0;
+}
+.msh-tabs-scroll {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+.msh-tabs-scroll::-webkit-scrollbar {
+  height: 4px;
+}
+.msh-tabs-scroll::-webkit-scrollbar-thumb {
+  background: var(--msh-border);
+  border-radius: 999px;
 }
 .msh-root.msh-dark .msh-tabstrip {
   background: var(--msh-bg-2);
 }
 
 .msh-tab {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: 210px;
-  padding: 7px 10px;
+  min-width: 84px;
+  max-width: 190px;
+  padding: 6px 9px;
   border: 1px solid transparent;
   border-bottom: 0;
   border-radius: 9px 9px 0 0;
@@ -353,6 +585,7 @@ html.msh-window[data-msh-theme="dark"] body {
 }
 
 .msh-tab-new {
+  flex-shrink: 0;
   border: 0;
   background: transparent;
   color: var(--msh-muted);
@@ -437,6 +670,31 @@ html.msh-window[data-msh-theme="dark"] body {
   min-height: 0;
   position: relative;
   background: var(--msh-bg);
+}
+
+/* Shown in the dock while this computer is expanded to its own window. */
+.msh-page-note {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  text-align: center;
+  padding: 18px;
+  color: var(--msh-muted);
+}
+
+.msh-page-note p {
+  margin: 4px 0 0;
+  color: var(--msh-ink);
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+.msh-page-note span {
+  font-size: 11px;
 }
 
 .msh-page-empty {
@@ -930,6 +1188,38 @@ html.msh-window[data-msh-theme="dark"] body {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
 }
 
+/* Human takeover: the bot is paused, so say so where the work is happening. */
+.msh-takeover {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 10px 0;
+  padding: 7px 12px;
+  border: 1px solid #f59e0b;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #92600a;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.msh-root.msh-dark .msh-takeover {
+  color: #fcd34d;
+}
+
+/* Two-click delete: this WebView2 runtime shows no default confirm() dialog. */
+.msh-confirm-text {
+  flex: 1;
+  color: var(--msh-red);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.msh-tool.danger {
+  color: var(--msh-red);
+  border-color: var(--msh-red);
+}
+
 
 /* ---------- embedded panel (chat dock) ---------- */
 
@@ -1001,14 +1291,20 @@ html.msh-window[data-msh-theme="dark"] body {
   border-left: 0;
   background: var(--msh-surface);
 }
-.msh-compact .msh-desktop {
-  padding: 12px 10px;
-  align-items: flex-start;
+.msh-compact .msh-desktop-layer > .msh-welcome-card {
+  padding: 11px 12px 9px;
+  gap: 8px;
+  /* The dock is short: cap the plaque and let it scroll rather than spill
+     over the desktop it is supposed to sit on. */
+  max-height: calc(100% - 20px);
   overflow-y: auto;
+  scrollbar-width: thin;
 }
-.msh-compact .msh-welcome-card {
-  padding: 16px 14px 12px;
-  width: 100%;
+.msh-compact .msh-welcome-card h1 {
+  font-size: 15px;
+}
+.msh-compact .msh-welcome-sub {
+  font-size: 10.5px;
 }
 .msh-compact .msh-shortcuts {
   grid-template-columns: repeat(3, 1fr);
@@ -1027,10 +1323,31 @@ html.msh-window[data-msh-theme="dark"] body {
 .msh-compact .msh-tile-label {
   font-size: 11px;
 }
+.msh-compact .msh-panel-head {
+  padding: 5px 8px;
+  gap: 4px;
+}
+.msh-compact .msh-win-bar {
+  height: 24px;
+}
+.msh-compact .msh-tabstrip {
+  min-height: 28px;
+  padding: 4px 6px 0;
+}
+.msh-compact .msh-tab {
+  min-width: 72px;
+  max-width: 136px;
+  padding: 4px 7px;
+  font-size: 10.5px;
+}
+.msh-compact .msh-tab-new {
+  padding: 4px 6px;
+  margin-bottom: 2px;
+}
 .msh-compact .msh-taskbar {
   gap: 6px;
-  padding: 0 8px;
-  height: 38px;
+  padding: 0 6px;
+  height: 32px;
 }
 .msh-compact .msh-taskbar-pill {
   display: none;
@@ -1043,6 +1360,7 @@ html.msh-window[data-msh-theme="dark"] body {
   font-size: 11px;
 }
 .msh-compact .msh-taskbar-app {
+  flex-shrink: 0;
   padding: 4px 6px;
   font-size: 11px;
   gap: 4px;
@@ -1058,13 +1376,17 @@ html.msh-window[data-msh-theme="dark"] body {
   display: none;
 }
 .msh-compact .msh-toolbar {
-  gap: 3px;
-  padding-left: 6px;
-  padding-right: 6px;
+  gap: 2px;
+  padding: 4px 6px;
+}
+.msh-compact .msh-tool {
+  width: 24px;
+  height: 24px;
 }
 .msh-compact .msh-address {
-  padding-left: 9px;
-  padding-right: 9px;
+  height: 24px;
+  padding-left: 8px;
+  padding-right: 8px;
   font-size: 11px;
 }
 

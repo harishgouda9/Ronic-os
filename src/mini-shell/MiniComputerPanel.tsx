@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink, RefreshCw } from "lucide-react";
 import { ipc, errorMessage, isTauri } from "../mini-shell/ipc";
 import type { ShellBoot, ShellState } from "../mini-shell/types";
@@ -17,12 +17,19 @@ export function MiniComputerPanel({ botId, botHandle }: { botId: string; botHand
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [theme, toggleTheme] = useMiniTheme();
+  // A shell event that lands while boot is in flight is newer than boot's snapshot.
+  const seen = useRef(0);
+  const applyShell = useCallback((next: ShellState) => {
+    seen.current += 1;
+    setShell(next);
+  }, []);
 
   const refresh = () => {
     setBusy(true);
     ipc
       .boot(botId)
       .then((info) => {
+        seen.current += 1;
         setBoot({ ...info, botHandle });
         setShell(info.shell);
         setError(null);
@@ -35,16 +42,27 @@ export function MiniComputerPanel({ botId, botHandle }: { botId: string; botHand
     setBoot(null);
     setShell(null);
     setError(null);
+  }, [botId]);
+
+  useEffect(() => {
+    let alive = true;
+    const at = seen.current;
     ipc
       .boot(botId)
       .then((info) => {
+        if (!alive) return;
         setBoot({ ...info, botHandle });
-        setShell(info.shell);
+        setShell((current) => (seen.current !== at && current ? current : info.shell));
       })
-      .catch((e) => setError(errorMessage(e)));
+      .catch((e) => {
+        if (alive) setError(errorMessage(e));
+      });
+    return () => {
+      alive = false;
+    };
   }, [botId, botHandle]);
 
-  useShellEvents(botId, setShell);
+  useShellEvents(botId, applyShell);
 
   const spawnWindow = async () => {
     setBusy(true);
@@ -110,15 +128,7 @@ export function MiniComputerPanel({ botId, botHandle }: { botId: string; botHand
         </button>
       </div>
       <MiniShellErrorBoundary fallbackTitle={`${botHandle}’s desktop view could not render`}>
-        <ShellBody
-          boot={boot}
-          shell={shell}
-          setShell={setShell}
-          onSwitchApp={switchApp}
-          compact
-          theme={theme}
-          onToggleTheme={toggleTheme}
-        />
+        <ShellBody boot={boot} shell={shell} onSwitchApp={switchApp} compact theme={theme} onToggleTheme={toggleTheme} />
       </MiniShellErrorBoundary>
       {error ? (
         <div className="msh-toast" role="status" onClick={() => setError(null)}>

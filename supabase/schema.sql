@@ -189,13 +189,26 @@ as $$
 declare
   badge integer;
 begin
+  -- A second payment for the same user is a new charge, not a replay.
+  -- The webhook refunds it. Stripe retries of the original event never
+  -- reach this function again: billing_events already claimed that event id.
+  insert into public.profiles (id, referral_code)
+  values (p_user_id, 'f' || substr(md5(p_user_id::text), 1, 16))
+  on conflict (id) do nothing;
+
+  select founder_badge_number into badge from public.profiles where id = p_user_id;
+  if not found then
+    raise exception 'FOUNDER_PROFILE_MISSING';
+  end if;
+  if badge is not null then
+    raise exception 'FOUNDER_ALREADY_OWNED';
+  end if;
+
   insert into public.billing_events (provider, event_id)
     values ('stripe', 'founder:' || p_user_id::text)
     on conflict (provider, event_id) do nothing;
   if found = false then
-    -- Already claimed once by this user: idempotent replay.
-    select founder_badge_number into badge from public.profiles where id = p_user_id;
-    return coalesce(badge, 0);
+    raise exception 'FOUNDER_ALREADY_OWNED';
   end if;
 
   update public.founder_pass_pool
@@ -207,9 +220,16 @@ begin
   end if;
 
   update public.profiles set founder_badge_number = badge where id = p_user_id;
-  update public.licenses
-     set plan_tier = 'founder_lifetime', status = 'active', max_devices = 3, updated_at = now()
-   where user_id = p_user_id;
+  if not found then
+    raise exception 'FOUNDER_PROFILE_MISSING';
+  end if;
+  insert into public.licenses (user_id, plan_tier, max_devices, status, updated_at)
+  values (p_user_id, 'founder_lifetime', 3, 'active', now())
+  on conflict (user_id) do update
+    set plan_tier = 'founder_lifetime',
+        status = 'active',
+        max_devices = 3,
+        updated_at = now();
   return badge;
 end;
 $$;
@@ -253,6 +273,7 @@ as $$
 declare
   maxd integer;
   seats integer;
+  lic_status text;
 begin
   -- SECURITY DEFINER ignores RLS, so the caller identity is checked here.
   -- `<>` is unknown when auth.uid() is null, so a signed-out caller used to pass.
@@ -263,9 +284,14 @@ begin
   -- One user registering two laptops at once must not both pass the cap.
   perform pg_advisory_xact_lock(hashtext('devices:' || p_user_id::text));
 
-  select max_devices into maxd from public.licenses where user_id = p_user_id;
+  select max_devices, status into maxd, lic_status from public.licenses where user_id = p_user_id;
   if maxd is null then
     insert into public.licenses (user_id, plan_tier, max_devices) values (p_user_id, 'free', 1);
+    maxd := 1;
+    lic_status := 'active';
+  end if;
+  -- past_due is still the paid plan. canceled must not keep three seats.
+  if lic_status is distinct from 'active' and lic_status is distinct from 'past_due' then
     maxd := 1;
   end if;
 
@@ -358,6 +384,9 @@ as $$
 declare
   bal bigint;
 begin
+  if p_micro_usd is null or p_micro_usd <= 0 then
+    raise exception 'WALLET_AMOUNT';
+  end if;
   insert into public.compute_wallets (user_id, balance_micro_usd)
   values (p_user_id, p_micro_usd)
   on conflict (user_id) do update
@@ -377,6 +406,9 @@ as $$
 declare
   bal bigint;
 begin
+  if p_micro_usd is null or p_micro_usd <= 0 then
+    raise exception 'WALLET_AMOUNT';
+  end if;
   update public.compute_wallets
      set balance_micro_usd = balance_micro_usd - p_micro_usd,
          updated_at = now()
@@ -549,13 +581,18 @@ drop policy if exists "buyers read own purchases" on public.purchases;
 create policy "buyers read own purchases" on public.purchases
   for select to authenticated using (buyer_id = auth.uid());
 
--- Money and inventory RPCs are service-role only. The desktop never calls
--- them; the Vercel webhooks and the lease signer do.
-revoke execute on function public.claim_founder_pass(uuid) from anon, authenticated;
-revoke execute on function public.activate_subscription(uuid, text, integer, text) from anon, authenticated;
-revoke execute on function public.credit_wallet(uuid, bigint) from anon, authenticated;
-revoke execute on function public.debit_wallet(uuid, bigint, bigint) from anon, authenticated;
-revoke execute on function public.set_ghost_runner_status(uuid, text, text) from anon, authenticated;
+-- Money RPCs are service-role only. Postgres grants EXECUTE to PUBLIC, and
+-- Supabase also grants anon directly, so both have to go.
+revoke all on function public.claim_founder_pass(uuid) from public, anon, authenticated;
+revoke all on function public.activate_subscription(uuid, text, integer, text) from public, anon, authenticated;
+revoke all on function public.credit_wallet(uuid, bigint) from public, anon, authenticated;
+revoke all on function public.debit_wallet(uuid, bigint, bigint) from public, anon, authenticated;
+revoke all on function public.set_ghost_runner_status(uuid, text, text) from public, anon, authenticated;
+grant execute on function public.claim_founder_pass(uuid) to service_role;
+grant execute on function public.activate_subscription(uuid, text, integer, text) to service_role;
+grant execute on function public.credit_wallet(uuid, bigint) to service_role;
+grant execute on function public.debit_wallet(uuid, bigint, bigint) to service_role;
+grant execute on function public.set_ghost_runner_status(uuid, text, text) to service_role;
 -- register_device/revoke_device/ensure_user_rows run with the caller's JWT;
 -- each asserts p_user_id = auth.uid() inside the SECURITY DEFINER body.
 -- Supabase default privileges grant anon directly, so revoke from public is not enough.
@@ -569,8 +606,8 @@ revoke all on function public.delete_user() from public, anon;
 grant execute on function public.delete_user() to authenticated;
 
 -- One public MCP door. The desktop registers the current quick-tunnel origin.
--- The hash is not readable. A later call must send the same token; a different token cannot replace it.
--- shortcut: the row expires 6h after the last register, the desktop republishes while the tunnel is up.
+-- The hash is not readable. The same token can refresh the door. A different
+-- token can claim it only after the 6h read expiry, when the old desktop is gone.
 create table if not exists public.mcp_edge (
   id integer primary key check (id = 1),
   upstream text not null,
@@ -600,8 +637,10 @@ begin
   values (1, p_upstream, next_hash, now())
   on conflict (id) do update
     set upstream = excluded.upstream,
+        token_hash = excluded.token_hash,
         updated_at = excluded.updated_at
-    where public.mcp_edge.token_hash = excluded.token_hash;
+    where public.mcp_edge.token_hash = excluded.token_hash
+       or public.mcp_edge.updated_at <= now() - interval '6 hours';
   if not found then
     raise exception 'token mismatch' using errcode = '42501';
   end if;
@@ -623,3 +662,30 @@ revoke all on function public.set_mcp_edge(text, text) from public, anon, authen
 revoke all on function public.mcp_edge_upstream() from public, anon, authenticated;
 grant execute on function public.set_mcp_edge(text, text) to service_role;
 grant execute on function public.mcp_edge_upstream() to service_role;
+
+-- =====================================================================
+-- MCP CONNECTION GATEWAY
+-- A signed-in user registers an external MCP server once. The gateway keeps
+-- the upstream credential sealed and gives the user a private URL/token pair
+-- that any MCP client can use. Only the service role touches these rows.
+-- =====================================================================
+create table if not exists public.mcp_gateway_servers (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users (id) on delete cascade,
+  slug text not null unique check (slug ~ '^[a-z0-9-]{3,64}$'),
+  name text not null check (char_length(name) between 1 and 120),
+  upstream text not null check (upstream ~ '^https://' and char_length(upstream) <= 2048),
+  auth_kind text not null default 'none' check (auth_kind in ('none', 'bearer', 'header')),
+  auth_header text not null default '',
+  auth_secret text not null default '',
+  token_hash text not null unique check (token_hash ~ '^[0-9a-f]{64}$'),
+  tools jsonb not null default '[]'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.mcp_gateway_servers enable row level security;
+revoke all on table public.mcp_gateway_servers from public, anon, authenticated;
+grant all on table public.mcp_gateway_servers to service_role;
+create index if not exists mcp_gateway_servers_user_idx
+  on public.mcp_gateway_servers (user_id, created_at desc);

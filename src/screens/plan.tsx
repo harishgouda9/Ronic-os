@@ -6,6 +6,7 @@ import {
   Cloud,
   CreditCard,
   KeyRound,
+  Clock,
   Laptop,
   ShieldCheck,
   Sparkles,
@@ -160,6 +161,16 @@ export function PlanHub() {
     </div>
   );
 }
+
+const PRO_BENEFITS: { icon: typeof Zap; iconClass: string; title: string; detail: string }[] = [
+  { icon: Zap, iconClass: "text-violet-600", title: "Auto Supercharge (Harness²)", detail: "A hard task gets a checklist on this computer before the model replies. Keep the lesson, or promote it onto the bot. Starter stays on 3 manual runs a day." },
+  { icon: Clock, iconClass: "text-sky-600", title: "Scheduled routines", detail: "A chat or a workflow can run on a clock while you are away. The fleet log shows what ran." },
+  { icon: Zap, iconClass: "text-amber-500", title: "Quota handoff", detail: "When a provider cap hits mid-task, the turn continues on your fallback. Starter stops and shows the error." },
+  { icon: Sparkles, iconClass: "text-purple-500", title: "Bot squads", detail: "Several bots share one thread and pass work to each other. Starter stays on one-to-one chat." },
+  { icon: Sparkles, iconClass: "text-purple-500", title: "Extra memory engines", detail: "Zep, Cognee, and Letta. Mem0 and Obsidian stay free on Starter." },
+  { icon: CreditCard, iconClass: "text-blue-500", title: "Agentic Wallet", detail: "Live balance reads, a PIN, bot budgets, and the spend policy. No chain transfer is sent." },
+  { icon: Laptop, iconClass: "text-slate-500", title: "Three machines", detail: "The same Pro account on three computers." },
+];
 
 function PlansTab({ snap, signedIn, founder, pro }: { snap: Snapshot; signedIn: boolean; founder: boolean; pro: boolean }) {
   const run = useRonic((s) => s.run);
@@ -382,7 +393,7 @@ function PlansTab({ snap, signedIn, founder, pro }: { snap: Snapshot; signedIn: 
               <li className="flex items-start gap-1.5"><Check size={12} className="text-emerald-500 mt-0.5 shrink-0" /> 1-click MCP &amp; ACP mesh for IDEs, CLIs and web apps</li>
               <li className="flex items-start gap-1.5"><Check size={12} className="text-emerald-500 mt-0.5 shrink-0" /> Terminal, git diff viewer, skills &amp; plugins</li>
               <li className="flex items-start gap-1.5"><Check size={12} className="text-emerald-500 mt-0.5 shrink-0" /> Original bots on your subscriptions + 3 manual Supercharge runs/day</li>
-              <li className="flex items-start gap-1.5"><Check size={12} className="text-emerald-500 mt-0.5 shrink-0" /> Sandbox wallet ledger (no live charges)</li>
+              <li className="flex items-start gap-1.5"><Check size={12} className="text-emerald-500 mt-0.5 shrink-0" /> Spend rules for agent actions on this computer</li>
             </ul>
             <button
               type="button"
@@ -407,8 +418,8 @@ function PlansTab({ snap, signedIn, founder, pro }: { snap: Snapshot; signedIn: 
               {founder ? <Chip tone="emerald">★ included for life</Chip> : license?.planTier === "pro" ? <Chip tone="emerald">active</Chip> : null}
             </div>
             <div>
-              <p className="text-2xl font-bold text-slate-900 tracking-tight">{cycle === "year" ? "$120/yr" : "$14/mo"}</p>
-              <p className="text-[11px] text-slate-400">{cycle === "year" ? "₹9,990/yr UPI" : "₹999/mo UPI"}</p>
+              <p className="text-2xl font-bold text-slate-900 tracking-tight">{cycle === "year" ? "$120/yr" : "$10/mo"}</p>
+              <p className="text-[11px] text-slate-400">Card subscription. UPI is the Founder Pass.</p>
             </div>
             <div className="flex items-center gap-1.5" onClick={(event) => event.stopPropagation()}>
               <button
@@ -426,13 +437,16 @@ function PlansTab({ snap, signedIn, founder, pro }: { snap: Snapshot; signedIn: 
                 Yearly
               </button>
             </div>
-            <ul className="space-y-1.5 text-[11.5px] text-slate-600">
-              <li className="flex items-start gap-1.5"><Zap size={12} className="text-amber-500 mt-0.5 shrink-0" /> &lt;50ms auto-failover when a 5-hour cap hits mid-task</li>
-              <li className="flex items-start gap-1.5"><Sparkles size={12} className="text-purple-500 mt-0.5 shrink-0" /> Unlimited multi-bot squads &amp; unattended routines</li>
-              <li className="flex items-start gap-1.5"><Sparkles size={12} className="text-purple-500 mt-0.5 shrink-0" /> Unlimited Auto Supercharge (Harness²)</li>
-              <li className="flex items-start gap-1.5"><Sparkles size={12} className="text-purple-500 mt-0.5 shrink-0" /> All memory engines (Zep, Cognee, Letta + shadow sync)</li>
-              <li className="flex items-start gap-1.5"><CreditCard size={12} className="text-blue-500 mt-0.5 shrink-0" /> Live financial rails with the Rust policy guard</li>
-              <li className="flex items-start gap-1.5"><Laptop size={12} className="text-slate-500 mt-0.5 shrink-0" /> 3 concurrent machines</li>
+            <ul className="space-y-2.5">
+              {PRO_BENEFITS.map((item) => (
+                <li key={item.title} className="flex items-start gap-2">
+                  <item.icon size={13} className={`mt-0.5 shrink-0 ${item.iconClass}`} />
+                  <span className="min-w-0">
+                    <span className="block text-[11.5px] font-semibold text-slate-800">{item.title}</span>
+                    <span className="block text-[11px] text-slate-500 leading-snug">{item.detail}</span>
+                  </span>
+                </li>
+              ))}
             </ul>
             {!founder ? (
               <div className="flex items-center gap-2 pt-1" onClick={(event) => event.stopPropagation()}>
@@ -442,15 +456,7 @@ function PlansTab({ snap, signedIn, founder, pro }: { snap: Snapshot; signedIn: 
                   onClick={() => void choosePlan(proProduct, "stripe")}
                   className="text-xs font-semibold px-3.5 py-1.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-white border border-zinc-700/50 shadow-xs transition-all cursor-pointer active:scale-95 disabled:opacity-40"
                 >
-                  {cycle === "year" ? "$120/yr card" : "$14/mo card"}
-                </button>
-                <button
-                  type="button"
-                  disabled={authBusy}
-                  onClick={() => void choosePlan(proProduct, "razorpay")}
-                  className="text-xs font-semibold px-3.5 py-1.5 rounded-full border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-all cursor-pointer active:scale-95 disabled:opacity-40"
-                >
-                  {cycle === "year" ? "₹9,990 UPI" : "₹999 UPI"}
+                  {cycle === "year" ? "$120/yr card" : "$10/mo card"}
                 </button>
               </div>
             ) : null}
@@ -642,7 +648,8 @@ function VaultTab({ providers }: { providers: Provider[] }) {
                   disabled={busy || secret.trim().length === 0}
                   onClick={() => {
                     void run("set_provider_secret", { id: provider.id, secret }).then((res) => {
-                      if (res) setEditing(null);
+                      if (!res) return;
+                      setEditing(null);
                       setSecret("");
                     });
                   }}

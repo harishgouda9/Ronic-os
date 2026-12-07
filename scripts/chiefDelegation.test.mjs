@@ -69,6 +69,7 @@ test("complexity scores match the cost tiers", () => {
   assert.deepEqual(mod.routeAccount(5, writer), { endpoint: "prov_fast", tier: "lightweight" });
   assert.deepEqual(mod.routeAccount(35, writer), { endpoint: "prov_main", tier: "balanced" });
   assert.deepEqual(mod.routeAccount(70, writer), { endpoint: "prov_long", tier: "heavy" });
+  assert.equal(mod.routeAccount(5, { ...writer, engineKind: "subscription" }).endpoint, "prov_main");
   const empty = bot("bare", "@bare", "", "", { primaryAccountId: "", longContextAccountId: "", fallbackAccountId: "" });
   assert.equal(mod.routeAccount(5, empty).endpoint, "");
   const fallbackOnly = bot("bare", "@bare", "", "", { primaryAccountId: "none", longContextAccountId: "", fallbackAccountId: "prov_fast" });
@@ -154,6 +155,42 @@ test("only the chief can delegate across the workspace", () => {
   assert.match(missing.error, /Appoint a chief/);
 });
 
+test("a bot can be placed under another, and a loop is refused", () => {
+  const groups = [{ leadBotId: "writer", memberBotIds: ["writer", "auditor"] }];
+  const seeded = mod.viewReports(null, groups, ["chief", "writer", "auditor"]);
+  assert.equal(seeded.auditor, "writer");
+  assert.equal(seeded.chief, undefined);
+  const cleared = mod.viewReports({}, groups, ["chief", "writer", "auditor"]);
+  assert.deepEqual(cleared, {});
+  const underChief = mod.assignManager(seeded, "writer", "chief");
+  assert.equal(underChief.ok, true);
+  assert.equal(underChief.reports.writer, "chief");
+  assert.equal(underChief.reports.auditor, "writer");
+  const loop = mod.assignManager(underChief.reports, "chief", "auditor");
+  assert.equal(loop.ok, false);
+  assert.match(loop.error, /loop/);
+  const self = mod.assignManager(seeded, "writer", "writer");
+  assert.equal(self.ok, false);
+  const detached = mod.assignManager(underChief.reports, "writer", "");
+  assert.equal(detached.ok, true);
+  assert.equal(detached.reports.writer, undefined);
+  assert.equal(detached.reports.auditor, "writer");
+  const positions = mod.layoutTeam(["chief", "writer", "auditor"], underChief.reports, "chief");
+  assert.ok(positions.chief.y < positions.writer.y);
+  assert.ok(positions.writer.y < positions.auditor.y);
+});
+
+test("a named assignee gets the whole objective", () => {
+  const objective = "Patch the webhook bug and reformat the csv export";
+  const planned = mod.planDelegation(objective, "chief", "chief", null, bots, "writer");
+  assert.equal(planned.ok, true);
+  assert.equal(planned.plans.length, 1);
+  assert.equal(planned.plans[0].assigneeId, "writer");
+  assert.equal(planned.plans[0].subGoal, objective);
+  assert.equal(mod.clarifiedDelegationGoal("pay the $20 invoice today", "Check the invoice total"), "Check the invoice total");
+  assert.equal(mod.clarifiedDelegationGoal("Compare USD and INR totals", "Use the spot rate"), "Compare USD and INR totals Clarification: Use the spot rate");
+});
+
 test("an empty account label becomes unassigned", () => {
   const bare = bot("bare", "@bare", "reviews webhook bugs", "", {
     primaryAccountId: "",
@@ -207,6 +244,10 @@ test("phone routing, the owner allowlist, and callbacks stay closed", () => {
   assert.equal(literal.ok, true);
   assert.equal(literal.route.objective, "/chiefdom stays whole");
 
+  assert.equal(mod.inboundPhoneControl("hello from the phone"), null);
+  assert.deepEqual(mod.inboundPhoneControl("/halt"), { text: "/halt" });
+  assert.deepEqual(mod.inboundPhoneControl("[button_tap:approve_tx_tx_phone]"), { text: "[button_tap:approve_tx_tx_phone]" });
+  assert.deepEqual(mod.inboundPhoneControl("/approve"), { text: "/approve" });
   assert.equal(mod.inboundChiefAction("hello from the phone"), null);
   assert.deepEqual(mod.inboundChiefAction("#ops Patch the webhook bug"), {
     text: "#ops Patch the webhook bug",

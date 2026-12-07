@@ -2,13 +2,18 @@ import { useState } from "react";
 import { BotProfile } from "../types";
 import { useRonic } from "../store";
 
-type ApprovalMode = "auto" | "ask" | "manual";
+type ApprovalMode = "auto" | "ask" | "outcome" | "manual";
 
 const MODES: { value: ApprovalMode; label: string; description: string }[] = [
   {
     value: "auto",
     label: "Auto Approve",
     description: "Bot researches, plans, and executes autonomously. Only asks for critical decisions.",
+  },
+  {
+    value: "outcome",
+    label: "Outcome-Scoped",
+    description: "One yes covers steps of the named outcome. Sensitive actions (payments, subscriptions, new accounts) pause for approval.",
   },
   {
     value: "ask",

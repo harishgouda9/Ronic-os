@@ -1,0 +1,27 @@
+# Vercel only deploys the web frontend + api/. Exclude local build dirs.
+node_modules
+src-tauri/target
+src-tauri/gen
+src-tauri/src
+src-tauri/icons
+src-tauri/permissions
+src-tauri/windows
+src-tauri/capabilities
+src-tauri/Cargo.*
+src-tauri/*.toml
+src-tauri/*.json
+backend
+.git
+.agents
+.opencode
+.kilo
+.vite
+docs
+.blueprint
+.env*
+.env
+*.log
+*.exe
+*.dll
+*.test.mjs
+scripts

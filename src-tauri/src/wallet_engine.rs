@@ -122,6 +122,54 @@ pub fn add_sandbox_funds(conn: &Connection) -> Result<String> {
     ))
 }
 
+/// Remove faucet credits and simulated quant rows once. A later real ledger
+/// credit is left alone. The live screen does not read these balances.
+pub fn purge_sandbox_faucet(conn: &Connection) -> Result<()> {
+    if db::kv_get(conn, "sandbox_faucet_purged")?.as_deref() == Some("1") {
+        return Ok(());
+    }
+    let credits = {
+        let mut stmt = conn.prepare(
+            "SELECT rail, COALESCE(SUM(amount_usd), 0) FROM wallet_transactions WHERE counterparty = 'sandbox-faucet' AND effect = 'credit' GROUP BY rail",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (rail, amount) in credits {
+        if amount <= 0.0 {
+            continue;
+        }
+        let have: f64 = match conn.query_row(
+            "SELECT native_value FROM wallet_balances WHERE rail = ?1",
+            params![rail],
+            |row| row.get(0),
+        ) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let next = if rail == "razorpay_upi" { (have - amount * 83.0).max(0.0) } else { (have - amount).max(0.0) };
+        let (amount_usd, label) = if rail == "razorpay_upi" {
+            (next / 83.0, format!("₹{next:.0}"))
+        } else if rail == "stripe_card" {
+            (next, if next <= 0.0 { "No card".into() } else { format!("${next:.2}") })
+        } else {
+            (next, format!("{next:.2} USDC"))
+        };
+        conn.execute(
+            "UPDATE wallet_balances SET native_value = ?1, amount_usd = ?2, native_amount = ?3, detail = ?4 WHERE rail = ?5",
+            params![next, amount_usd, label, "Not a live balance. Connect a wallet to read one.", rail],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM wallet_transactions WHERE id IN (SELECT wallet_tx_id FROM quant_orders WHERE wallet_tx_id IS NOT NULL AND wallet_tx_id != '')",
+        [],
+    )?;
+    conn.execute("DELETE FROM quant_orders", [])?;
+    conn.execute("DELETE FROM wallet_transactions WHERE counterparty = 'sandbox-faucet'", [])?;
+    db::kv_set(conn, "sandbox_faucet_purged", "1")?;
+    Ok(())
+}
+
 /// Circuit-breaker state for a bot. Empty or unknown bot ids read as not
 /// frozen — unknown bots are rejected later by the daily-limit check, which
 /// keeps the historical "rejected_by_policy: unknown bot" ledger entry.
@@ -238,10 +286,9 @@ pub fn bot_allowances(conn: &Connection) -> Result<Vec<BotAllowance>> {
     Ok(out)
 }
 
-/// Two-layer quant pipeline: an LLM analyst composes the signal, this engine
-/// routes the order over the Hyperliquid WebSocket rail through the compiled
-/// Rust policy signer (hard stop-loss / drawdown caps live in the policy gate).
-/// The 5 bps Ronic builder rebate is accrued on every routed notional.
+/// Records a quant signal on the policy ledger. `SIMULATED` and `FILLED` are
+/// local status strings (the kernel test asserts them). Neither is an exchange
+/// fill. `rebate_usd` is a ledger figure, not money paid by a venue.
 pub fn dispatch_quant_order(
     conn: &Connection,
     bot_id: &str,
@@ -304,7 +351,14 @@ pub fn dispatch_quant_order(
         }
     };
     let ws_latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let rebate_usd = size_usd * BUILDER_REBATE_BPS as f64 / 10_000.0;
+    let status_now: String = conn
+        .query_row("SELECT status FROM quant_orders WHERE id = ?1", params![order_id], |row| row.get(0))
+        .unwrap_or_else(|_| "REJECTED".into());
+    let rebate_usd = if status_now == "SIMULATED" || status_now == "FILLED" {
+        size_usd * BUILDER_REBATE_BPS as f64 / 10_000.0
+    } else {
+        0.0
+    };
 
     conn.execute(
         "UPDATE quant_orders SET ws_latency_ms = ?1, rebate_usd = ?2, reference = ?3 WHERE id = ?4",
@@ -337,4 +391,48 @@ pub fn dispatch_quant_order(
         reference,
     };
     Ok(order)
+}
+
+#[cfg(test)]
+mod faucet_purge_tests {
+    use super::purge_sandbox_faucet;
+
+    #[test]
+    fn sandbox_faucet_credits_are_removed_once() {
+        let dir = std::env::temp_dir().join(format!("ronic-faucet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = crate::db::open(&dir.join("state.db")).unwrap();
+        crate::db::migrate(&conn).unwrap();
+        crate::db::seed_if_empty(&conn, &dir).unwrap();
+        super::add_sandbox_funds(&conn).unwrap();
+        let before: f64 = conn
+            .query_row("SELECT native_value FROM wallet_balances WHERE rail='crypto_x402'", [], |row| row.get(0))
+            .unwrap();
+        assert!((before - 250.0).abs() < 1e-6, "{before}");
+        let inr_before: f64 = conn
+            .query_row("SELECT native_value FROM wallet_balances WHERE rail='razorpay_upi'", [], |row| row.get(0))
+            .unwrap();
+        assert!((inr_before - 10_000.0).abs() < 1e-6, "{inr_before}");
+        purge_sandbox_faucet(&conn).unwrap();
+        let after: f64 = conn
+            .query_row("SELECT native_value FROM wallet_balances WHERE rail='crypto_x402'", [], |row| row.get(0))
+            .unwrap();
+        let inr_after: f64 = conn
+            .query_row("SELECT native_value FROM wallet_balances WHERE rail='razorpay_upi'", [], |row| row.get(0))
+            .unwrap();
+        assert!(after.abs() < 1e-6, "{after}");
+        assert!(inr_after.abs() < 0.05, "{inr_after}");
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM wallet_transactions WHERE counterparty='sandbox-faucet'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+        crate::wallet::settle(&conn, "", "crypto_x402", 3.0, "$3", "self", "top-up", "user", "x402", None, "credit").unwrap();
+        purge_sandbox_faucet(&conn).unwrap();
+        let kept: f64 = conn
+            .query_row("SELECT native_value FROM wallet_balances WHERE rail='crypto_x402'", [], |row| row.get(0))
+            .unwrap();
+        assert!((kept - 3.0).abs() < 1e-6, "{kept}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

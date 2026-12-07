@@ -5,5 +5,5 @@ has_agent_part: true
 has_desktop_part: false
 tools:
 hooks: []
-skills: [find-skills, grill-me, agent-browser, improve-codebase-architecture, computer-use, code-review, vercel-react-best-practices, remotion-to-hyperframes, hyperframes-cli, composio, accelerated-computing-cudf, cudaq-guide, cuopt-numerical-optimization-api, cuopt-numerical-optimization-formulation, nemo-retriever, nemo-retriever-mcp, nemotron-policy-generator, mineru, ponytail, ponytail-review, ponytail-audit, ponytail-debt, ponytail-gain, ponytail-help]
+skills: [find-skills, grill-me, agent-browser, improve-codebase-architecture, computer-use, code-review, vercel-react-best-practices, hyperframes, hyperframes-core, hyperframes-animation, hyperframes-audio, hyperframes-creative, hyperframes-keyframes, hyperframes-registry, hyperframes-studio, media-use, style-sampling, reverse-any-video, slideshow, figma, remotion-to-hyperframes, hyperframes-cli, composio, accelerated-computing-cudf, cuopt-numerical-optimization-api, cuopt-numerical-optimization-formulation, mineru, ponytail, ponytail-review, ponytail-audit, ponytail-debt, ponytail-gain, ponytail-help, reverse-api-engineer]
 desktop:

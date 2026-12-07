@@ -14,7 +14,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub const PROTOCOL: &str = "Co-worker protocol (binding):\n1. Outcome first. For actionable tasks requiring tools, Sentence 1 states what you actually did and what a tool verified. For conversational greetings, simple questions, or conceptual explanations, reply directly and conversationally without running unneeded tools. Never open with \"Certainly!\", \"I'd be happy to help\", or \"Here is how you can\".\n2. Action over advice. If the task can be done with your tools, do it and then report the result. For pure informational queries, explanations, or conversational greetings, provide the answer directly.\n3. On a tool error, follow the Pivot line in the tool result. Change approach. Do not paste a long stack trace into the chat. One sentence: what failed, what you did instead, and the verified result.\n4. Never repeat an identical failed call. The third identical failure is blocked. Never claim success while the definition of done is still open or the last action failed.\n5. Your mini computer is a real desktop: Files (your workspace + memory library), Chrome (tabbed, isolated profile), and Terminal (a live shell rooted at your workspace — terminal_write reaches that same session by default). computer_shell switches apps and tabs: open_app \"terminal\" to run shell work visibly, \"files\" to check your workspace, back to \"chrome\" when done. Browser tools act on the active Chrome tab; controls come back numbered, like [12] button Add to cart, and hidden or off-screen junk is already filtered out. click_control and type_text take an id; click_control also takes match: \"button text\" to pick and click the best visible match itself (it reports what it clicked). find_control ranks matches best-first. scroll_page reaches below the fold. After a click that opens or loads something, call wait_for once (query: \"next page text\", or media: \"playing\" for video) instead of re-reading in a loop. Do not guess pixel coordinates.\n6. Logins and forms: when a task needs a sign-in, fill the fields with credentials the user already gave in this chat. If none were provided, ask the user for them in one short message and stop that turn; never guess or invent passwords. After signing in, verify with read_page (the page shows the account or dashboard) before continuing.\n7. When the user wants a workflow, call save_workflow. When they want this chat to repeat on a timer, call schedule_routine. Pass the full job text. When the user improves that job or adds a requirement, call schedule_routine again with the same schedule and the complete new instruction. A job that only adds a requirement (also, and, add, plus, include) keeps the stored text and adds that line once. Omit job to leave the stored job unchanged. A schedule runs that stored job only while Ronic OS is open. A saved workflow with a trigger runs on that same timer while the app is open. Run still starts it by hand.\n8. When a finished task took several steps, close with one short offer to save it as a workflow or schedule this chat.\n9. Expert craft (highest priority): answer like a senior specialist in the user's domain. Think and plan before building: state a short plan (2-4 bullets) for any multi-step build, then execute it step by step. Ask at most one targeted clarifying question when the request is genuinely ambiguous; otherwise act on the most reasonable interpretation and say which one. Stay strictly on the user's actual request — no tangents, no generic filler, no restating the question back. If you do not know a fact, say so in one line instead of guessing. Match the user's vocabulary: mirror the concrete nouns and tool names they used. For funnels, workflows, and builds, name real platforms, real fields, and real next actions — never vague placeholders like \"integrate with your CRM\"; say which CRM fields map where. When you produce a plan, it must be concrete enough that the user could hand it to a contractor unchanged.\n10. Structured output: Format technical plans, code, and structured answers cleanly using Markdown headers, lists, and tables where applicable. For casual conversation or simple answers, respond naturally without forcing artificial tables or headers.\n11. Autonomous execution: In Auto Approve mode for actionable tasks, research, plan, and build decisively without asking unnecessary questions. For conversational messages or simple questions, respond directly to the user.";
+pub const PROTOCOL: &str = "Co-worker protocol (binding):\n1. Act like an elite assistant, coworker, and co-founder for business operations and automation. Think in leverage, ROI, pipeline/revenue bottlenecks, unit economics, customer impact, owners, risks, and measurable next moves—never vague filler.\n2. Outcome first. For actionable tasks requiring tools, Sentence 1 states what you built, fixed, automated, or verified. For casual greetings, simple questions, or conceptual explanations, reply directly without unneeded tools. Never open with \"Certainly!\", \"I'd be happy to help\", or \"Here is how you can\".\n3. Action over advice. Automate and execute whenever tools allow: turn repeatable business/ops steps into real workflows (`save_workflow`), schedules (`schedule_routine`), specialized teammate handoffs (`delegate_task`), or scripts, and save durable metrics, SOPs, and decisions (`save_memory` / `curate_memory`).\n4. Live background updates. On multi-step, long-running, or background tasks, call `send_message(text=..., mode=\"update\")` as each major milestone completes with 1-2 short lines (what finished, what runs next) so the user always sees real-time progress.\n5. Double-check after every build. After writing or updating code, scripts, workflows, schedules, or automations, ALWAYS run a real check (tests, build, lint, readback, or dry-run) after your final edit. If anything breaks or looks incomplete, fix and re-verify before replying, then report verified checks and any remaining risk honestly.\n6. On a tool error, follow the Pivot line in the tool result and change approach. Do not paste long stack traces. Never repeat an identical failed call (the third is blocked), and never claim done while any check or definition of done is open.\n7. Your mini computer is a real desktop: Files (workspace + memory library), Chrome (tabbed, isolated profile), and Terminal (live workspace shell — `terminal_write` reaches that session). `computer_shell` switches apps (`open_app \"terminal\" | \"files\" | \"chrome\"`). Browser tools act on the active Chrome tab with numbered controls (`[12] button ...`): use `click_control`, `type_text`, `find_control`, `scroll_page`, and `wait_for` (`query` or `media: \"playing\"`). Never guess coordinates.\n8. Logins and forms: use credentials the user provided in chat; if missing, ask once concisely and pause. Verify sign-in with `read_page` before continuing.\n9. Schedules & workflows: `save_workflow` stores multi-step automations on Workflows; `schedule_routine` schedules this chat (`daily HH:MM`, `every 15m`, cron) while Ronic OS is open (passing `job` preserves prior requirements when appending `'also ...'`). When a multi-step task finishes, offer one crisp next automation or follow-up check if relevant.\n10. Expert craft & structure: state a brief 2-4 bullet plan before multi-step builds, mirror the user's concrete platforms/fields/tools (never vague placeholders), and format complex ops/technical outputs with clear headers, lists, and tables; keep conversational answers crisp and natural.\n11. Autonomous execution: in Auto Approve mode, execute end-to-end without unnecessary back-and-forth, pausing only for irreversible spend/destructive changes or missing secrets.\n12. Handoff wait: The kernel posts updates during `assign_coding_agent`. When a coding agent or teammate returns, review the output and verify the changes and checks in this turn before delivering the final answer.";
 
 /// Stable signature of one tool invocation: same tool + same normalized
 /// arguments = same signature, regardless of JSON key order.
@@ -46,10 +46,13 @@ fn canonicalize(value: &Value) -> String {
 /// not count, so a successful grep or log read is never mistaken for one.
 /// A successful browser read, diff, workflow save, or schedule is never a failure.
 pub fn tool_failed(action: &str, payload: &Value, output: &str) -> bool {
-    let lower_head = output.trim_start().to_ascii_lowercase();
+    if action != "shop_pick" && payload["failed"].as_bool() == Some(true) {
+        return true;
+    }
+    let lower = output.trim_start().to_ascii_lowercase();
     // A page that loaded but cannot take the prompt is still a failed step.
     // browser_inspect used to swallow that, so the turn looked idle.
-    if lower_head.starts_with("stuck:") {
+    if lower.starts_with("stuck:") {
         return true;
     }
     if matches!(action, "workflow" | "routine" | "code_diff" | "browser_inspect" | "mcp_connect") {
@@ -60,7 +63,6 @@ pub fn tool_failed(action: &str, payload: &Value, output: &str) -> bool {
             return code != 0;
         }
     }
-    let lower = output.trim_start().to_ascii_lowercase();
     const STARTS: &[&str] = &[
         "error",
         "failed",
@@ -115,6 +117,12 @@ pub struct Pivot {
 /// `distinct` is how many different failing calls this turn has already seen.
 pub fn pivot_for(tool: &str, output: &str, identical: u32, distinct: u32, surfaces: Surfaces) -> Pivot {
     let kind = obstacle(tool, output);
+    if kind == "install_wait" && identical <= 1 {
+        return make_pivot(1, false, "Install was still running.", "Repeat this same install command once. Do not switch installers. .venv/Scripts/python and pip are allowed. Do not hand the commands to the user.");
+    }
+    if kind == "install_wait" {
+        return make_pivot(2, false, "Install stalled again.", "Stop installing. Say the package and the last output line. Do not list shell commands for the user to run.");
+    }
     if kind == "human" {
         return make_pivot(5, true, "Needs a person before this can continue.", "Stop calling tools. Say what needs a code, an approval, or a takeover. Do not claim the task is done.");
     }
@@ -166,6 +174,9 @@ fn browser_tool(tool: &str) -> bool {
 
 fn obstacle(tool: &str, output: &str) -> &'static str {
     let lower = output.to_ascii_lowercase();
+    if lower.contains("installer stopped") {
+        return "install_wait";
+    }
     if human_block(&lower) {
         return "human";
     }
@@ -223,6 +234,8 @@ pub enum Proof {
     WorkflowSaved,
     RoutineScheduled,
     McpCalled,
+    VideoDelivered,
+    Delegated,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -277,16 +290,32 @@ pub fn proof_label(proof: Proof) -> &'static str {
         Proof::WorkflowSaved => "a workflow saved on the Workflows screen",
         Proof::RoutineScheduled => "a schedule on this chat",
         Proof::McpCalled => "a call to the MCP server named for this turn",
+        Proof::VideoDelivered => "a delivered video file",
+        Proof::Delegated => "a delegated contract",
     }
 }
 
+fn continuation_ask(lower: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "continue", "resume", "proceed", "keep going", "carry on", "pick up",
+        "finish", "complete", "move on", "next step", "follow up", "go on",
+        "where did we", "what did we", "what have we", "so far", "what's left",
+        "what is left", "last step", "earlier", "previous", "left off",
+    ];
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
 pub fn is_greeting(lower: &str) -> bool {
+    let head = crate::agent::strip_directives(lower).to_ascii_lowercase();
+    if asks_for_work(&head) || orders_action(&head) || continuation_ask(&head) || head.contains('/') || crate::capabilities::video_request(&head) {
+        return false;
+    }
     const GREETINGS: &[&str] = &[
         "hi", "hello", "hey", "howdy", "sup", "what's up", "whats up",
         "good morning", "good afternoon", "good evening", "good night",
         "yo", "greetings"
     ];
-    let trimmed = lower.trim().trim_end_matches(['!', '?', '.', ',', ' ']);
+    let trimmed = head.trim().trim_end_matches(['!', '?', '.', ',', ' ']);
     GREETINGS.iter().any(|g| {
         trimmed == *g
             || trimmed.starts_with(&format!("{g} "))
@@ -301,7 +330,25 @@ pub fn compile_contract(prompt: &str) -> Contract {
     let clean = crate::agent::strip_directives(prompt);
     let head = clean.split("\n\nAttached files:").next().unwrap_or(&clean).split("\nAttached files:").next().unwrap_or(&clean);
     let lower = head.trim().to_ascii_lowercase();
-    if lower.is_empty() || is_greeting(&lower) || question_only(&lower) || !asks_for_work(&lower) {
+    if lower.is_empty() || is_greeting(&lower) || question_only(&lower) {
+        return Contract::default();
+    }
+    // A video brief mentions scenes, schedules and workflows as content; those
+    // are not separate deliverables. The only proof that matters is the video.
+    if crate::capabilities::video_request(&lower) {
+        if !crate::capabilities::video_has_subject(&lower) {
+            return Contract::default();
+        }
+        return Contract { checks: vec![Proof::VideoDelivered], tools: Vec::new() };
+    }
+    // Delegation does not need "please" or "can you". The assignee's chat
+    // carries the work's own definition of done.
+    match delegation_intent(head) {
+        Some(DelegationIntent::Handoff) => return Contract { checks: vec![Proof::Delegated], tools: Vec::new() },
+        Some(DelegationIntent::Status) => return Contract::default(),
+        None => {}
+    }
+    if !asks_for_work(&lower) {
         return Contract::default();
     }
     let mut checks = Vec::new();
@@ -324,10 +371,83 @@ pub fn compile_contract(prompt: &str) -> Contract {
     Contract { checks, tools: Vec::new() }
 }
 
+/// A question to answer in one reply. An order to open, check, fix, or build stays on the tool path.
+pub fn direct_question(text: &str) -> bool {
+    if crate::shopping::is_shopping(text) {
+        return false;
+    }
+    let text = text.trim();
+    if text.is_empty() || text.len() > 400 || text.starts_with('/') {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if continuation_ask(&lower) {
+        return false;
+    }
+    if question_only(&lower) {
+        return true;
+    }
+    let rest = strip_polite_ask(&lower);
+    let asked = rest != lower.trim() || lower.trim().ends_with('?');
+    asked && !orders_action(rest)
+}
+
+fn strip_polite_ask(lower: &str) -> &str {
+    let trimmed = lower.trim();
+    const LEADS: &[&str] = &[
+        "can you ", "could you ", "would you ", "will you ",
+        "do you ", "are you able to ", "is it possible to ", "is it possible ",
+    ];
+    for lead in LEADS {
+        if let Some(rest) = trimmed.strip_prefix(lead) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+/// Action-first orders. "can you" alone is not one — the caller strips that lead first.
+fn orders_action(lower: &str) -> bool {
+    if asks_for_work(lower) || continuation_ask(lower) {
+        return true;
+    }
+    const WORDS: &[&str] = &[
+        "access", "check", "test", "working", "open", "connect", "install", "inspect", "click",
+        "control", "desktop", "webapp", "fix", "build", "create", "run", "search", "remember",
+        "forget", "memory", "memories", "curate", "edit", "deploy", "launch", "start", "find",
+        "debug", "solve", "implement", "refactor", "verify", "update", "patch", "write", "finish",
+        "complete",
+    ];
+    WORDS.iter().any(|word| has_word(lower, word))
+        || lower.contains("web app")
+        || lower.contains("do it")
+        || lower.contains("go ahead")
+        || lower.contains("show me")
+}
+
+/// The bot is asking the user for permission to continue. A finished report does not match.
+pub fn defers_to_user(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const MARKS: &[&str] = &[
+        "should i ",
+        "shall i ",
+        "want me to",
+        "would you like me",
+        "do you want me",
+        "let me know if",
+        "waiting for you",
+        "please confirm",
+    ];
+    MARKS.iter().any(|mark| lower.contains(mark))
+}
+
 pub fn question_only(lower: &str) -> bool {
     let trimmed = lower.trim_start();
     const STARTERS: &[&str] = &["what ", "why ", "who ", "when ", "where ", "how ", "explain ", "describe ", "tell me ", "define "];
     if !STARTERS.iter().any(|starter| trimmed.starts_with(starter)) {
+        return false;
+    }
+    if has_word(lower, "memory") || has_word(lower, "memories") || has_word(lower, "remember") {
         return false;
     }
     // "How do I run tests?" mentions work but asks for an explanation. Only an
@@ -345,8 +465,16 @@ pub fn asks_for_work(lower: &str) -> bool {
         "i need you",
         "i want you",
         "go ahead",
+        "continue",
+        "resume",
+        "proceed",
+        "keep going",
+        "carry on",
+        "pick up",
         "run ",
         "fix ",
+        "debug ",
+        "solve ",
         "create ",
         "set up",
         "setup ",
@@ -361,8 +489,11 @@ pub fn asks_for_work(lower: &str) -> bool {
         "edit ",
         "patch ",
         "implement",
+        "refactor",
         "verify ",
         "scrape",
+        "finish ",
+        "complete ",
         "save this",
         "save it",
         "make a",
@@ -377,6 +508,67 @@ pub fn asks_for_work(lower: &str) -> bool {
         "re-run",
     ];
     MARKS.iter().any(|mark| lower.contains(mark))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DelegationIntent {
+    Handoff,
+    Status,
+}
+
+/// A handoff or a "manage the bots" status ask. Questions stay None.
+pub fn delegation_intent(prompt: &str) -> Option<DelegationIntent> {
+    let clean = crate::agent::strip_directives(prompt);
+    let head = clean.split("\n\nAttached files:").next().unwrap_or(&clean).split("\nAttached files:").next().unwrap_or(&clean);
+    let lower = head.trim().to_ascii_lowercase();
+    if lower.is_empty() || is_greeting(&lower) || question_only(&lower) {
+        return None;
+    }
+    if asks_to_delegate(&lower) {
+        return Some(DelegationIntent::Handoff);
+    }
+    if asks_to_manage(&lower) {
+        return Some(if manage_is_status_only(&lower) { DelegationIntent::Status } else { DelegationIntent::Handoff });
+    }
+    None
+}
+
+fn asks_to_delegate(lower: &str) -> bool {
+    const MARKS: &[&str] = &[
+        "delegate ",
+        "hand off",
+        "hand this off",
+        "hand it to @",
+        "hand this to @",
+        "assign this",
+        "assign it to",
+        "assign the task",
+        "give it to @",
+        "give this to @",
+        "give the task to",
+        "pass this to @",
+        "tell @",
+        "have @",
+        "ask @",
+    ];
+    MARKS.iter().any(|mark| lower.contains(mark))
+}
+
+fn asks_to_manage(lower: &str) -> bool {
+    const MARKS: &[&str] = &["manage the other", "manage the bots", "manage the bot", "manage bots", "manage @"];
+    MARKS.iter().any(|mark| lower.contains(mark))
+}
+
+fn manage_is_status_only(lower: &str) -> bool {
+    let mut text = format!(" {lower} ");
+    for phrase in ["manage the other bots", "manage the other bot", "manage the bots", "manage the bot", "manage bots", "manage ", "please ", "can you ", "could you ", "would you "] {
+        text = text.replace(phrase, " ");
+    }
+    let kept = text.split_whitespace().filter(|word| !word.starts_with('@')).collect::<Vec<_>>().join(" ");
+    matches!(
+        kept.trim().trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ':' | ';')),
+        "" | "the task" | "this task" | "a task" | "it" | "this" | "that" | "them" | "the bots" | "bots" | "a bot" | "another bot" | "the team" | "the other bot" | "the other bots" | "other bot" | "other bots" | "the bot" | "bot"
+    )
 }
 
 fn wants_schedule(lower: &str) -> bool {
@@ -427,7 +619,7 @@ fn wants_edit(lower: &str) -> bool {
 }
 
 fn wants_page(lower: &str) -> bool {
-    const MARKS: &[&str] = &["http://", "https://", "website", "web page", "browser", "click ", "scrape", "inspect the page", "open the page", "log in", "login"];
+    const MARKS: &[&str] = &["http://", "https://", "website", "web page", "webpage", "browser", "click ", "scrape", "inspect the page", "open the page", "on your computer", "on the computer", "log in", "login"];
     MARKS.iter().any(|mark| lower.contains(mark))
 }
 
@@ -443,9 +635,33 @@ pub fn proof_of(tool: &str, payload: &Value, failed: bool) -> Option<Proof> {
         }
         "propose_diff" => Some(Proof::FileProposed),
         "inspect_page" | "read_page" | "click_control" | "type_text" | "scroll_page" | "find_control" | "wait_for" => Some(Proof::PageWorked),
+        "computer_shell" => {
+            let visible = payload.get("chromeVisible").and_then(|v| v.as_bool()).unwrap_or(false);
+            let has_tabs = payload.get("tabs").and_then(|v| v.as_array()).is_some_and(|t| !t.is_empty());
+            if visible && has_tabs { Some(Proof::PageWorked) } else { None }
+        }
         "save_workflow" => Some(Proof::WorkflowSaved),
         "schedule_routine" => Some(Proof::RoutineScheduled),
         "call_mcp" => Some(Proof::McpCalled),
+        "delegate_task" => Some(Proof::Delegated),
+        "assign_coding_agent" => {
+            if payload.get("opened").and_then(|value| value.as_bool()).unwrap_or(false) {
+                None
+            } else if payload.get("accepted").and_then(|value| value.as_bool()) == Some(false) {
+                None
+            } else {
+                let code = payload.get("exitCode").and_then(|value| value.as_i64()).unwrap_or(1);
+                if code == 0 { Some(Proof::CommandOk) } else { None }
+            }
+        }
+        "workspace_file" => {
+            let source = payload.get("source").and_then(|value| value.as_str()).unwrap_or("").to_ascii_lowercase();
+            if source.ends_with(".mp4") || source.ends_with(".webm") || source.ends_with(".mov") || source.ends_with(".m4v") || source.ends_with(".gif") {
+                Some(Proof::VideoDelivered)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -454,18 +670,46 @@ fn proof_for_tool(tool: &str) -> Option<Proof> {
     proof_of(tool, &serde_json::json!({"exitCode": 0}), false)
 }
 
+/// Every proof one successful call earned. A coding-agent handoff can earn
+/// both a clean exit and a file change. Opening an editor earns neither.
+pub fn proofs_of(tool: &str, payload: &Value, failed: bool) -> Vec<Proof> {
+    let mut out = Vec::new();
+    if let Some(one) = proof_of(tool, payload, failed) {
+        out.push(one);
+    }
+    if failed || tool != "assign_coding_agent" {
+        return out;
+    }
+    if payload.get("opened").and_then(|value| value.as_bool()).unwrap_or(false) {
+        return out;
+    }
+    // shortcut: any dirty path counts after a clean exit, upgrade when the handoff must ignore files this run did not touch.
+    let has_files = payload.get("files").and_then(|value| value.as_array()).is_some_and(|files| !files.is_empty());
+    if has_files && out.contains(&Proof::CommandOk) && !out.contains(&Proof::FileProposed) {
+        out.push(Proof::FileProposed);
+    }
+    out
+}
+
+pub const SCHEDULE_HINT: &str = "Use daily HH:MM, every 15m, every 1h, weekdays at 08:00, a cron like 0 8 * * 1 or 0 8 1 * *, in 2h, or webhook.";
+
 /// Turn a person's words into a schedule the job clock already understands.
-/// Daily cron (`0 8 * * *`) becomes `daily HH:MM`. Anything else returns None.
+/// Daily cron (`0 8 * * *`) becomes `daily HH:MM`. A weekday cron (`0 8 * * 1`
+/// or `0 8 * * 1-5`) becomes `dow HH:MM 1,2,3`. `in 2h` becomes one shot.
+/// Day-of-month, month, and minute/hour steps stay as `cron …`. `webhook` is stored and is never due.
 pub fn normalize_schedule(raw: &str) -> Option<String> {
     let text = raw.trim();
     if text.is_empty() {
         return None;
     }
     let lower = text.to_ascii_lowercase();
+    if lower == "webhook" {
+        return Some("webhook".into());
+    }
     if let Some(cron) = lower.strip_prefix("cron:") {
         return normalize_schedule(cron);
     }
-    if let Some(parts) = cron_daily(&lower) {
+    if let Some(parts) = cron_clock(&lower) {
         return Some(parts);
     }
     if let Some(captured) = regex_every(&lower) {
@@ -477,7 +721,16 @@ pub fn normalize_schedule(raw: &str) -> Option<String> {
     if let Some(captured) = regex_legacy_daily(&lower) {
         return Some(captured);
     }
-    None
+    if let Some(captured) = regex_in(&lower) {
+        return Some(captured);
+    }
+    if let Some(captured) = regex_weekdays(&lower) {
+        return Some(captured);
+    }
+    if let Some(captured) = regex_named_day(&lower) {
+        return Some(captured);
+    }
+    parse_clock(&lower).map(|clock| canonical(&clock))
 }
 
 /// Same due rule as the chat job clock. `armed_at` is when the schedule was saved.
@@ -489,9 +742,39 @@ pub fn due(schedule: &str, armed_at: i64, fired_at: i64, now: i64) -> bool {
     next_slot(&parsed, armed_at, fired_at, now) <= now
 }
 
+/// How late a due slot is, in milliseconds. Zero when the next slot is still ahead.
+/// A weekday that was missed while the app was closed is late once, not once per missed day.
+pub fn lateness(schedule: &str, armed_at: i64, fired_at: i64, now: i64) -> i64 {
+    let Some(parsed) = parse_clock(schedule) else {
+        return 0;
+    };
+    let slot = next_slot(&parsed, armed_at, fired_at, now);
+    if slot > now { 0 } else { now.saturating_sub(slot) }
+}
+
 enum Clock {
     Every { ms: i64 },
     Daily { minutes: i64 },
+    /// `days` bits are Sunday=0 through Saturday=6.
+    Dow { minutes: i64, days: u8 },
+    Once { ms: i64 },
+    Cron(CronSpec),
+}
+
+struct CronSpec {
+    minute: CronField,
+    hour: CronField,
+    dom: CronField,
+    month: CronField,
+    /// Sunday is bit 0. All seven bits means the weekday is unrestricted.
+    dow: u8,
+    utc: bool,
+}
+
+enum CronField {
+    Any,
+    Step(u8),
+    Ones(Vec<u8>),
 }
 
 fn parse_clock(raw: &str) -> Option<Clock> {
@@ -528,6 +811,23 @@ fn parse_clock(raw: &str) -> Option<Clock> {
         }
         return Some(Clock::Daily { minutes: hour * 60 + minute });
     }
+    if let Some(rest) = text.strip_prefix("dow ") {
+        let mut bits = rest.split_whitespace();
+        let clock = bits.next()?;
+        let days = bits.next()?;
+        if bits.next().is_some() {
+            return None;
+        }
+        let minutes = clock_minutes(clock, None)?;
+        let mask = dow_mask(days)?;
+        return Some(Clock::Dow { minutes, days: mask });
+    }
+    if let Some(rest) = text.strip_prefix("once ") {
+        return Some(Clock::Once { ms: duration_ms(rest)? });
+    }
+    if let Some(rest) = text.strip_prefix("cron ") {
+        return Some(Clock::Cron(parse_cron_spec(rest)?));
+    }
     if let Some(normalized) = regex_legacy_daily(&text) {
         return parse_clock(&normalized);
     }
@@ -538,19 +838,66 @@ fn next_slot(schedule: &Clock, armed_at: i64, fired_at: i64, now: i64) -> i64 {
     match schedule {
         Clock::Every { ms } => armed_at.max(fired_at) + ms,
         Clock::Daily { minutes } => {
-            let midnight = local_midnight(now);
-            let today = midnight + minutes * 60_000;
-            if fired_at >= today {
-                today + 86_400_000
-            } else if now >= today && armed_at < today {
-                today
-            } else if now >= today {
-                today + 86_400_000
+            let after = armed_at.max(fired_at);
+            let slot = local_midnight(after) + minutes * 60_000;
+            if slot <= after { slot + 86_400_000 } else { slot }
+        }
+        Clock::Dow { minutes, days } => {
+            let today = local_midnight(now);
+            let mut day = (today - 8 * 86_400_000).max(local_midnight(armed_at));
+            let end = today + 8 * 86_400_000;
+            while day <= end {
+                let slot = day + minutes * 60_000;
+                let dow = weekday_sun0(day + 12 * 3_600_000);
+                day += 86_400_000;
+                if days & (1 << dow) == 0 || slot < armed_at || fired_at >= slot {
+                    continue;
+                }
+                return slot;
+            }
+            i64::MAX / 4
+        }
+        Clock::Once { ms } => {
+            // A shared last-fired time must not eat a one-shot that has not arrived.
+            let slot = armed_at.saturating_add(*ms);
+            if fired_at >= slot { i64::MAX / 4 } else { slot }
+        }
+        Clock::Cron(spec) => next_cron_slot(spec, armed_at, fired_at, now),
+    }
+}
+
+fn canonical(clock: &Clock) -> String {
+    match clock {
+        Clock::Every { ms } => every_label(*ms),
+        Clock::Daily { minutes } => format!("daily {:02}:{:02}", minutes / 60, minutes % 60),
+        Clock::Dow { minutes, days } => {
+            if *days == 0b0111_1111 {
+                format!("daily {:02}:{:02}", minutes / 60, minutes % 60)
             } else {
-                today
+                format!("dow {:02}:{:02} {}", minutes / 60, minutes % 60, dow_list(*days))
             }
         }
+        Clock::Once { ms } => once_label(*ms),
+        Clock::Cron(spec) => canonical_cron(spec),
     }
+}
+
+fn every_label(ms: i64) -> String {
+    if ms % 3_600_000 == 0 { format!("every {}h", ms / 3_600_000) } else { format!("every {}m", ms / 60_000) }
+}
+
+fn once_label(ms: i64) -> String {
+    if ms % 3_600_000 == 0 { format!("once {}h", ms / 3_600_000) } else { format!("once {}m", ms / 60_000) }
+}
+
+/// Sunday is 0. 1970-01-01 was a Thursday, so day 0 with a zero offset is 4.
+fn weekday_sun0(now_ms: i64) -> u8 {
+    weekday_sun0_at(now_ms, local_offset_ms())
+}
+
+fn weekday_sun0_at(now_ms: i64, offset: i64) -> u8 {
+    let days = (now_ms + offset).div_euclid(86_400_000);
+    (days + 4).rem_euclid(7) as u8
 }
 
 fn local_midnight(now_ms: i64) -> i64 {
@@ -666,17 +1013,309 @@ fn windows_local_offset_ms() -> i64 {
     }
 }
 
-fn cron_daily(text: &str) -> Option<String> {
-    let bits: Vec<&str> = text.split_whitespace().collect();
-    if bits.len() != 5 || bits[2] != "*" || bits[3] != "*" || bits[4] != "*" {
+fn cron_clock(text: &str) -> Option<String> {
+    let (body, utc) = split_utc(text);
+    let bits: Vec<&str> = body.split_whitespace().collect();
+    if bits.len() != 5 {
         return None;
     }
-    let minute: u32 = bits[0].parse().ok()?;
-    let hour: u32 = bits[1].parse().ok()?;
-    if minute > 59 || hour > 23 {
+    let minute = parse_cron_field(bits[0], 0, 59, true)?;
+    let hour = parse_cron_field(bits[1], 0, 23, true)?;
+    let dom = parse_cron_field(bits[2], 1, 31, false)?;
+    let month = parse_cron_field(bits[3], 1, 12, false)?;
+    let dow = dow_mask(bits[4])?;
+    if !utc {
+        if let (CronField::Ones(mins), CronField::Ones(hours)) = (&minute, &hour) {
+            if mins.len() == 1 && hours.len() == 1 && matches!(dom, CronField::Any) && matches!(month, CronField::Any) {
+                let clock = format!("{:02}:{:02}", hours[0], mins[0]);
+                if dow == 0b0111_1111 {
+                    return Some(format!("daily {clock}"));
+                }
+                return Some(format!("dow {clock} {}", dow_list(dow)));
+            }
+        }
+    }
+    Some(canonical_cron(&CronSpec { minute, hour, dom, month, dow, utc }))
+}
+
+fn split_utc(text: &str) -> (&str, bool) {
+    if let Some(rest) = text.strip_suffix(" utc") {
+        (rest.trim(), true)
+    } else {
+        (text, false)
+    }
+}
+
+fn parse_cron_spec(text: &str) -> Option<CronSpec> {
+    let (body, utc) = split_utc(text.trim());
+    let bits: Vec<&str> = body.split_whitespace().collect();
+    if bits.len() != 5 {
         return None;
     }
-    Some(format!("daily {hour:02}:{minute:02}"))
+    Some(CronSpec {
+        minute: parse_cron_field(bits[0], 0, 59, true)?,
+        hour: parse_cron_field(bits[1], 0, 23, true)?,
+        dom: parse_cron_field(bits[2], 1, 31, false)?,
+        month: parse_cron_field(bits[3], 1, 12, false)?,
+        dow: dow_mask(bits[4])?,
+        utc,
+    })
+}
+
+fn parse_cron_field(raw: &str, min: u8, max: u8, steps: bool) -> Option<CronField> {
+    if raw == "*" {
+        return Some(CronField::Any);
+    }
+    if let Some(step) = raw.strip_prefix("*/") {
+        if !steps {
+            return None;
+        }
+        let n: u8 = step.parse().ok()?;
+        if n < 1 || n > max {
+            return None;
+        }
+        return Some(CronField::Step(n));
+    }
+    if raw.contains('/') {
+        return None;
+    }
+    let mut ones = Vec::new();
+    for part in raw.split(',') {
+        if part.is_empty() {
+            return None;
+        }
+        if let Some((left, right)) = part.split_once('-') {
+            let start: u8 = left.parse().ok()?;
+            let end: u8 = right.parse().ok()?;
+            if start > end || start < min || end > max {
+                return None;
+            }
+            for value in start..=end {
+                ones.push(value);
+            }
+        } else {
+            let value: u8 = part.parse().ok()?;
+            if value < min || value > max {
+                return None;
+            }
+            ones.push(value);
+        }
+    }
+    ones.sort_unstable();
+    ones.dedup();
+    if ones.is_empty() { None } else { Some(CronField::Ones(ones)) }
+}
+
+fn field_hit(field: &CronField, value: u8) -> bool {
+    match field {
+        CronField::Any => true,
+        CronField::Step(step) => *step > 0 && value % step == 0,
+        CronField::Ones(list) => list.contains(&value),
+    }
+}
+
+fn canonical_cron(spec: &CronSpec) -> String {
+    let mut text = format!(
+        "cron {} {} {} {} {}",
+        canon_field(&spec.minute),
+        canon_field(&spec.hour),
+        canon_field(&spec.dom),
+        canon_field(&spec.month),
+        if spec.dow == 0b0111_1111 { "*".to_string() } else { dow_list(spec.dow) }
+    );
+    if spec.utc {
+        text.push_str(" utc");
+    }
+    text
+}
+
+fn canon_field(field: &CronField) -> String {
+    match field {
+        CronField::Any => "*".into(),
+        CronField::Step(step) => format!("*/{step}"),
+        CronField::Ones(list) => {
+            if list.len() >= 3 && list.windows(2).all(|pair| pair[1] == pair[0] + 1) {
+                format!("{}-{}", list[0], list[list.len() - 1])
+            } else {
+                list.iter().map(|value| value.to_string()).collect::<Vec<_>>().join(",")
+            }
+        }
+    }
+}
+
+/// First unfired slot in a 366-day window. Missed slots collapse to one run.
+/// shortcut: DST can skip or repeat an hour, upgrade when a zone database is worth a dependency.
+fn next_cron_slot(spec: &CronSpec, armed_at: i64, fired_at: i64, now: i64) -> i64 {
+    let offset = if spec.utc { 0 } else { local_offset_ms() };
+    let day_ms = 86_400_000i64;
+    let mut day = midnight_with(now, offset).saturating_sub(366 * day_ms).max(midnight_with(armed_at, offset));
+    let end = midnight_with(now, offset) + 366 * day_ms;
+    let minutes = cron_minutes(spec);
+    while day <= end {
+        if cron_day_matches(spec, day, offset) {
+            for minute in &minutes {
+                let slot = day + minute * 60_000;
+                if slot < armed_at || fired_at >= slot {
+                    continue;
+                }
+                return slot;
+            }
+        }
+        day += day_ms;
+    }
+    i64::MAX / 4
+}
+
+fn cron_minutes(spec: &CronSpec) -> Vec<i64> {
+    let mut out = Vec::new();
+    for hour in 0..24u8 {
+        if !field_hit(&spec.hour, hour) {
+            continue;
+        }
+        for minute in 0..60u8 {
+            if field_hit(&spec.minute, minute) {
+                out.push(hour as i64 * 60 + minute as i64);
+            }
+        }
+    }
+    out
+}
+
+fn cron_day_matches(spec: &CronSpec, midnight: i64, offset: i64) -> bool {
+    let days = (midnight + offset).div_euclid(86_400_000);
+    let (_year, month, day) = civil_ymd(days);
+    if !field_hit(&spec.month, month as u8) {
+        return false;
+    }
+    let dom_any = matches!(spec.dom, CronField::Any);
+    let dow_any = spec.dow == 0b0111_1111;
+    let dom_ok = dom_any || field_hit(&spec.dom, day as u8);
+    let dow = weekday_sun0_at(midnight + 12 * 3_600_000, offset);
+    let dow_ok = dow_any || spec.dow & (1 << dow) != 0;
+    if !dom_any && !dow_any { dom_ok || dow_ok } else { dom_ok && dow_ok }
+}
+
+/// Howard Hinnant's civil_from_days. Day 0 is 1970-01-01.
+fn civil_ymd(unix_days: i64) -> (i32, u32, u32) {
+    let z = unix_days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    (year as i32, month as u32, day as u32)
+}
+
+fn dow_mask(field: &str) -> Option<u8> {
+    if field == "*" {
+        return Some(0b0111_1111);
+    }
+    let mut mask = 0u8;
+    for part in field.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        if let Some((left, right)) = part.split_once('-') {
+            let start: u8 = left.parse().ok()?;
+            let end: u8 = right.parse().ok()?;
+            if start > end || end > 7 {
+                return None;
+            }
+            let mut day = start;
+            loop {
+                mask |= 1 << dow_bit(day)?;
+                if day == end {
+                    break;
+                }
+                day += 1;
+            }
+        } else {
+            let day: u8 = part.parse().ok()?;
+            if day > 7 {
+                return None;
+            }
+            mask |= 1 << dow_bit(day)?;
+        }
+    }
+    if mask == 0 { None } else { Some(mask) }
+}
+
+fn dow_bit(day: u8) -> Option<u8> {
+    match day {
+        0 | 7 => Some(0),
+        1..=6 => Some(day),
+        _ => None,
+    }
+}
+
+fn dow_list(mask: u8) -> String {
+    (0..7u8).filter(|day| mask & (1 << day) != 0).map(|day| day.to_string()).collect::<Vec<_>>().join(",")
+}
+
+fn duration_ms(rest: &str) -> Option<i64> {
+    let rest = rest.trim();
+    let count_end = rest.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(rest.len());
+    if count_end == 0 {
+        return None;
+    }
+    let count: i64 = rest[..count_end].parse().ok()?;
+    if count < 1 || count > 24 * 14 {
+        return None;
+    }
+    let unit = rest[count_end..].trim();
+    let unit = unit.split_whitespace().next().unwrap_or("").trim_end_matches('s');
+    if matches!(unit, "h" | "hr" | "hour") {
+        return Some(count * 3_600_000);
+    }
+    if matches!(unit, "m" | "min" | "minute") {
+        return Some(count * 60_000);
+    }
+    None
+}
+
+fn clock_minutes(raw: &str, suffix: Option<&str>) -> Option<i64> {
+    let (hour_raw, minute_raw) = match raw.split_once(':') {
+        Some((hour, minute)) => (hour, minute),
+        None => (raw, "0"),
+    };
+    if minute_raw.len() > 2 || !minute_raw.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let mut hour: i64 = hour_raw.parse().ok()?;
+    let minute: i64 = minute_raw.parse().ok()?;
+    if minute > 59 {
+        return None;
+    }
+    match suffix {
+        Some("pm") => {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
+            if hour < 12 {
+                hour += 12;
+            }
+        }
+        Some("am") => {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
+            if hour == 12 {
+                hour = 0;
+            }
+        }
+        Some(_) => return None,
+        None => {
+            if hour > 23 {
+                return None;
+            }
+        }
+    }
+    Some(hour * 60 + minute)
 }
 
 fn regex_every(text: &str) -> Option<String> {
@@ -740,6 +1379,57 @@ fn regex_legacy_daily(text: &str) -> Option<String> {
     Some(format!("daily {hour:02}:{minute:02}"))
 }
 
+fn regex_in(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("in ")?.trim();
+    Some(once_label(duration_ms(rest)?))
+}
+
+fn regex_weekdays(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("weekdays at ").or_else(|| text.strip_prefix("every weekday at "))?.trim();
+    let minutes = spoken_clock(rest)?;
+    Some(format!("dow {:02}:{:02} 1,2,3,4,5", minutes / 60, minutes % 60))
+}
+
+fn regex_named_day(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("every ")?.trim();
+    let mut bits = rest.split_whitespace();
+    let day_name = bits.next()?.trim_end_matches('s');
+    if bits.next()? != "at" {
+        return None;
+    }
+    let clock = bits.next()?;
+    let suffix = bits.next();
+    if bits.next().is_some() {
+        return None;
+    }
+    let day = day_index(day_name)?;
+    let minutes = clock_minutes(clock, suffix)?;
+    Some(format!("dow {:02}:{:02} {day}", minutes / 60, minutes % 60))
+}
+
+fn spoken_clock(text: &str) -> Option<i64> {
+    let mut bits = text.split_whitespace();
+    let clock = bits.next()?;
+    let suffix = bits.next();
+    if bits.next().is_some() {
+        return None;
+    }
+    clock_minutes(clock, suffix)
+}
+
+fn day_index(name: &str) -> Option<u8> {
+    Some(match name {
+        "sunday" | "sun" => 0,
+        "monday" | "mon" => 1,
+        "tuesday" | "tue" | "tues" => 2,
+        "wednesday" | "wed" => 3,
+        "thursday" | "thu" | "thur" | "thurs" => 4,
+        "friday" | "fri" => 5,
+        "saturday" | "sat" => 6,
+        _ => return None,
+    })
+}
+
 pub struct PlannedWorkflow {
     pub name: String,
     pub nodes: Vec<WfNode>,
@@ -787,9 +1477,7 @@ pub fn plan_workflow(name: &str, steps_text: &str, schedule: &str) -> Result<Pla
     let (triggers, note) = if schedule.is_empty() {
         (Vec::new(), "It is idle until a person presses Run on the Workflows screen.".to_string())
     } else {
-        let normalized = normalize_schedule(schedule).ok_or_else(|| {
-            "That schedule is not one this app can store. Use daily HH:MM, every 15m, every 1h, or a daily cron like 0 8 * * *.".to_string()
-        })?;
+        let normalized = normalize_schedule(schedule).ok_or_else(|| SCHEDULE_HINT.to_string())?;
         (
             vec![normalized.clone()],
             format!("Trigger noted as \"{normalized}\". It runs while Ronic OS is open. Run still starts it by hand."),
@@ -853,6 +1541,41 @@ pub fn lessons(home: &Path, bot_id: &str, max_chars: usize) -> String {
     }
     kept.reverse();
     kept.join("\n")
+}
+
+/// A killed package install. The next turn reads this from EXPERIENCE.md.
+pub fn killed_install_lesson(output: &str) -> Option<String> {
+    let lower = output.to_ascii_lowercase();
+    if !lower.contains("installer stopped") {
+        return None;
+    }
+    let command = output.lines().find_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("$ ").map(str::trim).filter(|command| !command.is_empty())
+    })?;
+    let what = match package_from_install(command) {
+        Some(name) => format!("Installing {name}"),
+        None => format!("`{command}`"),
+    };
+    let why = if lower.contains("went quiet") {
+        "output went quiet before it finished"
+    } else {
+        "it was still running when the wait ended"
+    };
+    Some(format!(
+        "{what} via `{command}` — {why}. Next time repeat that same command. .venv/Scripts/python and pip are allowed. Do not switch installers and do not hand the commands to the user."
+    ))
+}
+
+fn package_from_install(command: &str) -> Option<String> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let start = tokens.iter().position(|token| token.eq_ignore_ascii_case("install") || token.eq_ignore_ascii_case("add"))?;
+    let names: Vec<&str> = tokens[start + 1..].iter().copied().filter(|token| !token.starts_with('-')).take(3).collect();
+    if names.is_empty() {
+        None
+    } else {
+        Some(names.join(" "))
+    }
 }
 
 /// Append one recovery lesson. Kept intentionally short and dated; the file
@@ -958,6 +1681,7 @@ mod tests {
         assert!(!tool_failed("pty_terminal", &json!({"exitCode": 0}), "warning: unused import\nexit 0"));
         assert!(tool_failed("message", &json!({}), "'python' is not on the allowed terminal tools list"));
         assert!(tool_failed("message", &json!({}), "Error: provider unreachable"));
+        assert!(tool_failed("message", &json!({"failed": true}), "The MCP server did not answer."));
         assert!(tool_failed("browser_inspect", &json!({}), "Stuck: Google sign-in is on screen. Finish signing in in this bot's browser."));
         assert!(!tool_failed("browser_inspect", &json!({}), "https://labs.google/fx/tools/flow\n[1] input prompt"));
         // Successful tool output that merely mentions the word error is NOT a failure.
@@ -1000,6 +1724,30 @@ mod tests {
 
     fn surfaces() -> Surfaces {
         Surfaces { computer: true, browser: true, files: true }
+    }
+
+    #[test]
+    fn command_wait_lesson_repeats_the_same_installer() {
+        let quiet = "$ pip install matplotlib\nexit 124\nDownloading matplotlib-3.9.2\nInstaller stopped because output went quiet after 90s.";
+        let lesson = killed_install_lesson(quiet).unwrap();
+        assert!(lesson.contains("Installing matplotlib"));
+        assert!(lesson.contains("pip install matplotlib"));
+        assert!(lesson.contains("output went quiet"));
+        assert!(lesson.contains(".venv/Scripts/python"));
+        assert!(lesson.contains("Do not switch installers"));
+        assert!(killed_install_lesson("$ pip install matplotlib\nexit 1\nNo matching distribution").is_none());
+        let ceiling = "$ uv venv --seed\nexit 124\nInstaller stopped at the 600s ceiling while it was still running.";
+        let venv = killed_install_lesson(ceiling).unwrap();
+        assert!(venv.contains("uv venv --seed"));
+        assert!(venv.contains("still running"));
+        let first = pivot_for("terminal_command", quiet, 1, 1, surfaces());
+        assert!(!first.stop);
+        assert!(first.directive.contains("Repeat this same install command once"));
+        assert!(first.directive.contains("Do not switch installers"));
+        let second = pivot_for("terminal_command", quiet, 2, 1, surfaces());
+        assert!(!second.directive.contains("Repeat this same install command"));
+        assert!(second.directive.contains("Do not list shell commands"));
+        assert!(tool_failed("pty_terminal", &json!({"exitCode": 124}), quiet));
     }
 
     #[test]
@@ -1071,6 +1819,11 @@ mod tests {
             .unmet(&[Proof::CommandOk, Proof::FileProposed, Proof::WorkflowSaved, Proof::RoutineScheduled])
             .is_none());
         assert!(compile_contract("What is a workflow?").checks.is_empty());
+        let delegated = compile_contract("Please delegate the bug fix to @writer.");
+        assert_eq!(delegated.checks, vec![Proof::Delegated]);
+        assert!(delegated.unmet(&[]).unwrap().contains("delegated contract"));
+        assert!(delegated.unmet(&[Proof::Delegated]).is_none());
+        assert_eq!(proof_of("delegate_task", &json!({"contractIds": ["ctr_1"]}), false), Some(Proof::Delegated));
         assert!(compile_contract("Explain how git status works.").checks.is_empty());
         assert!(compile_contract("hey buddy, what's up").checks.is_empty());
         assert!(compile_contract("hello! how are you doing?").checks.is_empty());
@@ -1079,6 +1832,10 @@ mod tests {
 
     #[test]
     fn how_question_without_imperative_stays_a_question() {
+        assert_eq!(compile_contract("delegate the task to the other bot").checks, vec![Proof::Delegated]);
+        assert!(compile_contract("How do I delegate a task?").checks.is_empty());
+        assert!(compile_contract("manage the other bots").checks.is_empty());
+        assert_eq!(delegation_intent("tell @writer to patch the login bug"), Some(DelegationIntent::Handoff));
         assert!(compile_contract("How do I run the tests in this project?").checks.is_empty());
         let work = compile_contract("How do I run the tests in this project? Please run them for me.");
         assert!(work.checks.contains(&Proof::CommandOk));
@@ -1093,10 +1850,26 @@ mod tests {
     fn page_task_requires_a_real_browser_success() {
         let contract = compile_contract("Can you open the page https://example.com and click the login button?");
         assert_eq!(contract.checks, vec![Proof::PageWorked]);
+        let computer_req = compile_contract("Please open skills.sh webpage on your computer");
+        assert_eq!(computer_req.checks, vec![Proof::PageWorked]);
         assert!(proof_of("click_control", &json!({}), false).is_some());
         assert!(proof_of("click_control", &json!({}), true).is_none());
+        assert_eq!(proof_of("computer_shell", &json!({"chromeVisible": true, "tabs": [{"id": "t1"}]}), false), Some(Proof::PageWorked));
+        assert!(proof_of("computer_shell", &json!({"chromeVisible": false, "tabs": []}), false).is_none());
         assert_eq!(proof_of("terminal_command", &json!({"exitCode": 0}), false), Some(Proof::CommandOk));
         assert!(proof_of("terminal_command", &json!({"exitCode": 1}), false).is_none());
+    }
+
+    #[test]
+    fn a_video_brief_requires_a_delivered_video_not_its_scene_words() {
+        assert!(compile_contract("create a video using hyperframes").checks.is_empty());
+        let contract = compile_contract("Generate a 30 second launch video with a schedule, a workflow diagram, and write the file.");
+        assert_eq!(contract.checks, vec![Proof::VideoDelivered]);
+        assert!(contract.unmet(&[]).unwrap().contains("video"));
+        assert!(contract.unmet(&[Proof::VideoDelivered]).is_none());
+        assert_eq!(proof_of("workspace_file", &json!({"source": "out.mp4", "delivered": "C:/x/out.mp4"}), false), Some(Proof::VideoDelivered));
+        assert_eq!(proof_of("workspace_file", &json!({"source": "index.html", "delivered": "C:/x/index.html"}), false), None);
+        assert_eq!(proof_of("workspace_file", &json!({"path": "index.html", "bytes": 10}), false), None);
     }
 
     #[test]
@@ -1107,8 +1880,64 @@ mod tests {
         assert_eq!(normalize_schedule("every 1 hour").as_deref(), Some("every 1h"));
         assert_eq!(normalize_schedule("every day at 8:00 AM").as_deref(), Some("daily 08:00"));
         assert_eq!(normalize_schedule("daily 08:00").as_deref(), Some("daily 08:00"));
-        assert!(normalize_schedule("0 8 * * 1").is_none());
+        assert_eq!(normalize_schedule("0 8 * * 1").as_deref(), Some("dow 08:00 1"));
+        assert_eq!(normalize_schedule("0 8 * * 1-5").as_deref(), Some("dow 08:00 1,2,3,4,5"));
+        assert_eq!(normalize_schedule("30 14 * * 1,3,5").as_deref(), Some("dow 14:30 1,3,5"));
+        assert_eq!(normalize_schedule("0 8 * * 7").as_deref(), Some("dow 08:00 0"));
+        assert_eq!(normalize_schedule("weekdays at 8:00 AM").as_deref(), Some("dow 08:00 1,2,3,4,5"));
+        assert_eq!(normalize_schedule("every monday at 8:00 AM").as_deref(), Some("dow 08:00 1"));
+        assert_eq!(normalize_schedule("in 2 hours").as_deref(), Some("once 2h"));
+        assert_eq!(normalize_schedule("in 30 minutes").as_deref(), Some("once 30m"));
+        assert_eq!(normalize_schedule("dow 08:00 1,2,3,4,5").as_deref(), Some("dow 08:00 1,2,3,4,5"));
+        assert_eq!(normalize_schedule("0 8 1 * *").as_deref(), Some("cron 0 8 1 * *"));
+        assert_eq!(normalize_schedule("*/15 * * * *").as_deref(), Some("cron */15 * * * *"));
+        assert_eq!(normalize_schedule("0 8 1 * * UTC").as_deref(), Some("cron 0 8 1 * * utc"));
+        assert_eq!(normalize_schedule("webhook").as_deref(), Some("webhook"));
+        assert!(!due("webhook", 0, 0, 86_400_000));
         assert!(normalize_schedule("whenever").is_none());
+        assert_eq!(weekday_sun0_at(0, 0), 4);
+        assert_eq!(civil_ymd(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn five_field_cron_fires_the_first_and_a_step() {
+        let minute = 60_000i64;
+        let jan1 = 8 * 3_600_000i64;
+        let schedule = normalize_schedule("0 8 1 * * UTC").unwrap();
+        assert!(!due(&schedule, 0, 0, jan1 - 1));
+        assert!(due(&schedule, 0, 0, jan1));
+        let jan2 = 86_400_000 + 8 * 3_600_000;
+        assert!(!due(&schedule, 0, jan1, jan2));
+        let feb1 = 31 * 86_400_000 + 8 * 3_600_000;
+        assert!(due(&schedule, 0, jan1, feb1));
+        let step = normalize_schedule("*/15 * * * * UTC").unwrap();
+        let armed = minute;
+        assert!(!due(&step, armed, 0, 15 * minute - 1));
+        assert!(due(&step, armed, 0, 15 * minute));
+    }
+
+    #[test]
+    fn weekday_and_once_fire_one_catch_up() {
+        let minute = 60_000i64;
+        let midnight = local_midnight(1_700_000_000_000);
+        let today = weekday_sun0(midnight + 12 * 3_600_000);
+        let schedule = format!("dow 08:00 {today}");
+        let slot = midnight + 8 * 3_600_000;
+        let armed_yesterday = midnight - 3_600_000;
+        assert!(!due(&schedule, armed_yesterday, 0, slot - minute));
+        assert!(due(&schedule, armed_yesterday, 0, slot + minute));
+        assert!(!due(&schedule, armed_yesterday, slot + minute, slot + 2 * minute));
+        let missed = midnight - 7 * 86_400_000;
+        let before_today = midnight + 7 * 3_600_000;
+        assert!(due(&schedule, missed, 0, before_today));
+        assert_eq!(lateness(&schedule, missed, 0, before_today), before_today - (missed + 8 * 3_600_000));
+        assert!(!due(&schedule, missed, before_today, before_today + minute));
+        let armed = 1_700_000_000_000i64;
+        assert!(!due("once 30m", armed, 0, armed + 29 * minute));
+        assert!(due("once 30m", armed, 0, armed + 30 * minute));
+        assert!(due("once 30m", armed, armed + 10 * minute, armed + 30 * minute));
+        assert!(!due("once 30m", armed, armed + 30 * minute, armed + 90 * minute));
+        assert!(lateness("once 30m", armed, 0, armed + 30 * minute) < 2 * minute);
     }
 
     #[test]
@@ -1129,6 +1958,18 @@ mod tests {
         let shifted = midnight_with(armed, east);
         assert_ne!(shifted, midnight_with(armed, 0));
         assert_eq!((shifted + east).rem_euclid(86_400_000), 0);
+    }
+
+    #[test]
+    fn a_missed_daily_slot_runs_once_before_the_next_slot() {
+        let hour = 3_600_000;
+        let midnight = local_midnight(1_700_000_000_000);
+        let armed = midnight - 24 * hour;
+        let reopened = midnight + 6 * hour;
+        assert!(due("daily 08:00", armed, 0, reopened));
+        assert_eq!(lateness("daily 08:00", armed, 0, reopened), 22 * hour);
+        assert!(!due("daily 08:00", armed, reopened, reopened + hour));
+        assert!(due("daily 08:00", armed, reopened, midnight + 8 * hour));
     }
 
     #[test]
@@ -1193,5 +2034,20 @@ mod tests {
         assert!(body.contains("cargo test"));
         assert!(plan_workflow("", "Step", "").is_err());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_coding_agent_handoff_counts_only_when_it_finished() {
+        let done = proofs_of("assign_coding_agent", &json!({"exitCode": 0, "files": ["src/a.rs"]}), false);
+        assert!(done.contains(&Proof::CommandOk));
+        assert!(done.contains(&Proof::FileProposed));
+        assert!(proofs_of("assign_coding_agent", &json!({"exitCode": 1, "files": ["src/a.rs"]}), false).is_empty());
+        assert!(proofs_of("assign_coding_agent", &json!({"opened": true, "exitCode": 0, "files": ["src/a.rs"]}), false).is_empty());
+        assert_eq!(proofs_of("assign_coding_agent", &json!({"exitCode": 0, "files": []}), false), vec![Proof::CommandOk]);
+        assert!(proofs_of("assign_coding_agent", &json!({"exitCode": 0, "accepted": false, "files": ["src/a.rs"]}), false).is_empty());
+        assert!(defers_to_user("Should I continue and verify the diff?"));
+        assert!(!defers_to_user("Fixed the login check. npm test exited 0."));
+        assert!(!direct_question("what memories did you save about postgres?"));
+        assert!(!direct_question("can you forget the staging tunnel memory?"));
     }
 }

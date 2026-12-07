@@ -21,14 +21,37 @@ import {
   mcpEnabledFor,
   estimateTokens,
   inIndex,
+  pluginAgentOn,
   proposedDiff,
+  skillEquipChange,
   skillTemplate,
 } from "../kernel/skillIndex";
 import type { McpServer, PluginPackage, Skill } from "../types";
 import { useRonic } from "../store";
 import { Pill } from "../ui/bits";
 import { AppLogo } from "../ui/appLogos";
+import { GatewayMcpPanel } from "../ui/GatewayMcpPanel";
 import { pickPaths } from "../api";
+
+function EquipSwitch({ on, disabled, label, onClick }: { on: boolean; disabled?: boolean; label: string; onClick: () => void }) {
+  return (
+    <span className="inline-flex items-center gap-1.5 shrink-0">
+      <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">{on ? "On" : "Off"}</span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={on}
+        aria-label={label}
+        title={label}
+        disabled={disabled}
+        onClick={onClick}
+        className="inline-flex border-0 bg-transparent p-0 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        <span className={on ? "switch on" : "switch"} />
+      </button>
+    </span>
+  );
+}
 
 export function Skills() {
   const snap = useRonic((s) => s.snap)!;
@@ -62,6 +85,7 @@ export function Skills() {
   const [newSkillTools, setNewSkillTools] = useState<string>("");
   const [newSkillBody, setNewSkillBody] = useState<string>("");
   const [authorNotice, setAuthorNotice] = useState<string>("");
+  const [equipNote, setEquipNote] = useState<string>("");
 
   // MCP Author Form State
   const [mcpName, setMcpName] = useState<string>("");
@@ -81,7 +105,71 @@ export function Skills() {
   const [plugLabel, setPlugLabel] = useState<string>("");
 
   const profile = snap.profiles.find((p) => p.id === profileId) ?? snap.profiles[0];
+  const viewedSkill = viewingSkill ? (snap.skills.find((item) => item.id === viewingSkill.id) ?? viewingSkill) : null;
   const proposals = snap.skillProposals.filter((p) => p.profileId === profile?.id && p.status === "pending");
+  const scopeHandle = profile?.handle ?? "this bot";
+
+  const equipSkill = async (skill: Skill, enabled: boolean) => {
+    const change = skillEquipChange(skill, snap.plugins, profile?.id ?? "", enabled);
+    if ("reason" in change) {
+      setEquipNote(change.reason);
+      return;
+    }
+    setEquipNote("");
+    for (const step of change.steps) {
+      const saved = await run(step.command, { id: step.id, profileId: step.profileId, enabled: step.enabled });
+      if (!saved) {
+        setEquipNote("That switch did not save. The toast has the reason.");
+        return;
+      }
+    }
+  };
+
+  const equipPluginAgent = async (plugin: PluginPackage, enabled: boolean) => {
+    if (!profile?.id) {
+      setEquipNote("Create a bot before turning a plugin on.");
+      return;
+    }
+    if (!plugin.hasAgent) {
+      setEquipNote(`${plugin.name} has no agent part.`);
+      return;
+    }
+    if (enabled && plugin.trust !== "trusted") {
+      setEquipNote(`Trust ${plugin.name} before equipping it.`);
+      return;
+    }
+    setEquipNote("");
+    const saved = await run("toggle_plugin_agent", { id: plugin.id, profileId: profile.id, enabled });
+    if (!saved) setEquipNote("That switch did not save. The toast has the reason.");
+  };
+
+  const equipPluginDesktop = async (plugin: PluginPackage, enabled: boolean) => {
+    if (enabled && plugin.trust !== "trusted") {
+      setEquipNote(`Trust ${plugin.name} before turning its desktop part on.`);
+      return;
+    }
+    if (enabled && !plugin.hasDesktop) {
+      setEquipNote(`${plugin.name} has no desktop part.`);
+      return;
+    }
+    setEquipNote("");
+    const saved = await run("toggle_plugin_desktop", { id: plugin.id, enabled });
+    if (!saved) setEquipNote("That switch did not save. The toast has the reason.");
+  };
+
+  const equipMcp = async (server: McpServer, enabled: boolean) => {
+    if (!profile?.id) {
+      setEquipNote("Create a bot before turning an MCP server on.");
+      return;
+    }
+    if (enabled && server.trust !== "trusted") {
+      setEquipNote(`Trust ${server.name} before equipping it.`);
+      return;
+    }
+    setEquipNote("");
+    const saved = await run("toggle_mcp", { id: server.id, profileId: profile.id, enabled });
+    if (!saved) setEquipNote("That switch did not save. The toast has the reason.");
+  };
 
   // Filtered Skills
   const filteredSkills = useMemo(() => {
@@ -193,7 +281,7 @@ export function Skills() {
                 </span>
               </div>
               <p className="text-xs text-[#64748B]">
-                Unified agent intelligence studio: Playbook skills, MCP tool servers, and extensible plugins with scoped permissions.
+                Unified agent intelligence studio: Playbook skills, MCP tool servers, and extensible plugins with scoped permissions. The switch on each one equips it for the bot in Active Scope.
               </p>
             </div>
 
@@ -309,6 +397,15 @@ export function Skills() {
         </div>
       </div>
 
+      {equipNote && (
+        <div className="p-3 bg-amber-50 border border-amber-200 text-amber-900 text-xs rounded-[8px] flex items-center justify-between gap-3">
+          <span>{equipNote}</span>
+          <button type="button" onClick={() => setEquipNote("")} className="text-amber-800 hover:text-amber-950" aria-label="Dismiss">
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {authorNotice && (
         <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-[8px] flex items-center justify-between">
           <span>{authorNotice}</span>
@@ -410,7 +507,15 @@ export function Skills() {
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
               {filteredSkills.map((skill) => {
-                const isOn = enabledFor(skill.enables, profile?.id ?? "");
+                const isOn = inIndex(skill, snap.plugins, profile?.id ?? "");
+                const skillName = skill.slashCommand || `/${skill.slug}`;
+                const blockingPlugin = skill.origin === "plugin" ? snap.plugins.find((item) => item.id === skill.pluginId) : undefined;
+                const pluginOff = Boolean(blockingPlugin && !pluginAgentOn(snap.plugins, blockingPlugin.id, profile?.id ?? ""));
+                const switchLabel = skill.hiddenReason
+                  ? skill.hiddenReason
+                  : pluginOff
+                    ? `Equip ${skillName} for ${scopeHandle}. This also turns on ${blockingPlugin?.name}.`
+                    : `${isOn ? "Unequip" : "Equip"} ${skillName} for ${scopeHandle}`;
                 return (
                   <div
                     key={skill.id}
@@ -429,27 +534,12 @@ export function Skills() {
                           </span>
                         </div>
 
-                        {/* Profile Active Switch */}
-                        <button
-                          type="button"
+                        <EquipSwitch
+                          on={isOn}
                           disabled={busy || !profile?.id}
-                          title={profile?.id ? undefined : "Create a bot before turning a skill on"}
-                          onClick={() => {
-                            if (!profile?.id) return;
-                            void run("toggle_skill", {
-                              id: skill.id,
-                              profileId: profile.id,
-                              enabled: !isOn,
-                            });
-                          }}
-                          className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] transition border ${
-                            isOn
-                              ? "bg-emerald-50 text-emerald-700 border-emerald-300"
-                              : "bg-slate-100 text-slate-500 border-slate-200 hover:text-slate-800"
-                          }`}
-                        >
-                          {isOn ? "Active" : "Disabled"}
-                        </button>
+                          label={profile?.id ? switchLabel : "Create a bot before turning a skill on"}
+                          onClick={() => void equipSkill(skill, !isOn)}
+                        />
                       </div>
 
                       {/* Truncated 2-3 Line Description */}
@@ -465,6 +555,7 @@ export function Skills() {
                       >
                         {skill.description || "No description provided."}
                       </p>
+                      {skill.hiddenReason ? <p className="text-[11px] text-amber-800">{skill.hiddenReason}</p> : null}
 
                       {/* Required Tools Pills */}
                       {skill.requiresTools.length > 0 && (
@@ -577,7 +668,7 @@ export function Skills() {
                   </tr>
                 ) : (
                   (pluginSubTab === "project" ? projectPlugins : installedPlugins).map((plugin) => {
-                    const agentOn = enabledFor(plugin.agentEnables, profile?.id ?? "");
+                    const agentOn = plugin.hasAgent && plugin.trust === "trusted" && enabledFor(plugin.agentEnables, profile?.id ?? "");
                     return (
                       <tr key={plugin.id} className="hover:bg-slate-50/60 transition">
                         <td className="py-3 px-4">
@@ -620,46 +711,24 @@ export function Skills() {
                         </td>
                         <td className="py-3 px-4">
                           {plugin.hasAgent ? (
-                            <button
+                            <EquipSwitch
+                              on={agentOn}
                               disabled={busy || !profile?.id}
-                              onClick={() =>
-                                void run("toggle_plugin_agent", {
-                                  id: plugin.id,
-                                  profileId: profile?.id,
-                                  enabled: !agentOn,
-                                })
-                              }
-                              className={`px-2 py-0.5 text-[11px] font-semibold rounded border transition ${
-                                agentOn
-                                  ? "bg-emerald-50 text-emerald-700 border-emerald-300"
-                                  : "bg-slate-100 text-slate-600 border-slate-200"
-                              }`}
-                            >
-                              {agentOn ? "Active" : "Off"}
-                            </button>
+                              label={profile?.id ? `${agentOn ? "Unequip" : "Equip"} ${plugin.name} for ${scopeHandle}` : "Create a bot before turning a plugin on"}
+                              onClick={() => void equipPluginAgent(plugin, !agentOn)}
+                            />
                           ) : (
                             <span className="text-slate-400 text-[11px]">No agent part</span>
                           )}
                         </td>
                         <td className="py-3 px-4">
                           {plugin.hasDesktop ? (
-                            <button
+                            <EquipSwitch
+                              on={plugin.desktopEnabled}
                               disabled={busy}
-                              aria-label={`${plugin.desktopEnabled ? "Turn off" : "Turn on"} desktop for ${plugin.name}`}
-                              onClick={() =>
-                                void run("toggle_plugin_desktop", {
-                                  id: plugin.id,
-                                  enabled: !plugin.desktopEnabled,
-                                })
-                              }
-                              className={`px-2 py-0.5 text-[11px] font-semibold rounded border transition ${
-                                plugin.desktopEnabled
-                                  ? "bg-emerald-50 text-emerald-700 border-emerald-300"
-                                  : "bg-slate-100 text-slate-600 border-slate-200"
-                              }`}
-                            >
-                              {plugin.desktopEnabled ? "Active" : "Off"}
-                            </button>
+                              label={`${plugin.desktopEnabled ? "Turn off" : "Turn on"} the desktop part of ${plugin.name}`}
+                              onClick={() => void equipPluginDesktop(plugin, !plugin.desktopEnabled)}
+                            />
                           ) : (
                             <span className="text-slate-400 text-[11px]">No desktop part</span>
                           )}
@@ -700,6 +769,7 @@ export function Skills() {
          ===================================================================== */}
       {activeTab === "mcp" && (
         <div className="space-y-4">
+          <GatewayMcpPanel />
           <div className="bg-white border border-[#E5E5E5] rounded-[10px] overflow-hidden shadow-2xs">
             <table className="w-full text-left text-xs border-collapse">
               <thead>
@@ -737,23 +807,18 @@ export function Skills() {
                           {server.transport === "sse" ? server.url || "—" : server.command || "—"}
                         </td>
                         <td className="py-3 px-4">
-                          <button
+                          <EquipSwitch
+                            on={on}
                             disabled={busy || !profile?.id}
-                            onClick={() =>
-                              void run("toggle_mcp", {
-                                id: server.id,
-                                profileId: profile?.id,
-                                enabled: !on,
-                              })
+                            label={
+                              !profile?.id
+                                ? "Create a bot before turning an MCP server on"
+                                : server.trust !== "trusted" && on
+                                  ? `${server.name} is equipped for ${scopeHandle}. Trust it before a bot can call it.`
+                                  : `${on ? "Unequip" : "Equip"} ${server.name} for ${scopeHandle}`
                             }
-                            className={`px-2 py-0.5 text-[11px] font-semibold rounded border transition ${
-                              on
-                                ? "bg-emerald-50 text-emerald-700 border-emerald-300"
-                                : "bg-slate-100 text-slate-600 border-slate-200"
-                            }`}
-                          >
-                            {on ? "Active" : "Off"}
-                          </button>
+                            onClick={() => void equipMcp(server, !on)}
+                          />
                         </td>
                         <td className="py-3 px-4 text-right">
                           <div className="flex items-center justify-end gap-1.5">
@@ -1276,41 +1341,14 @@ export function Skills() {
             {/* Modal Footer */}
             <div className="px-5 py-3 border-t border-[#E5E5E5] flex items-center justify-between bg-[#F8FAFC]">
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={busy || !profile?.id}
-                  title={profile?.id ? undefined : "Create a bot before turning a skill on"}
-                  onClick={() => {
-                    const profileId = profile?.id;
-                    if (!profileId) return;
-                    const currentOn = enabledFor(viewingSkill.enables, profileId);
-                    void run("toggle_skill", {
-                      id: viewingSkill.id,
-                      profileId,
-                      enabled: !currentOn,
-                    }).then((saved) => {
-                      if (!saved) return;
-                      setViewingSkill((prev) =>
-                        prev
-                          ? {
-                              ...prev,
-                              enables: [
-                                ...prev.enables.filter((f) => f.profileId !== profileId),
-                                { profileId, enabled: !currentOn },
-                              ],
-                            }
-                          : null
-                      );
-                    });
-                  }}
-                  className={`px-3 py-1.5 text-xs font-semibold rounded-[5px] border transition ${
-                    enabledFor(viewingSkill.enables, profile?.id ?? "")
-                      ? "bg-emerald-50 text-emerald-700 border-emerald-300"
-                      : "bg-white text-slate-700 border-slate-300 hover:bg-slate-100"
-                  }`}
-                >
-                  {enabledFor(viewingSkill.enables, profile?.id ?? "") ? "Active for Profile" : "Disabled for Profile"}
-                </button>
+                {viewedSkill ? (
+                  <EquipSwitch
+                    on={inIndex(viewedSkill, snap.plugins, profile?.id ?? "")}
+                    disabled={busy || !profile?.id}
+                    label={`${inIndex(viewedSkill, snap.plugins, profile?.id ?? "") ? "Unequip" : "Equip"} ${viewedSkill.slashCommand || `/${viewedSkill.slug}`} for ${scopeHandle}`}
+                    onClick={() => void equipSkill(viewedSkill, !inIndex(viewedSkill, snap.plugins, profile?.id ?? ""))}
+                  />
+                ) : null}
               </div>
 
               <div className="flex items-center gap-2">

@@ -3,6 +3,7 @@ use crate::models::*;
 use crate::util::{nid, now_ms};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -98,22 +99,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             params![id, name, t],
         )?;
     }
-    for (id, name, endpoint, detail) in [
-        ("prov_anthropic", "Anthropic", "https://api.anthropic.com", "Needs an API key. Claude.ai opens from the icon dock."),
-        ("prov_tokenrouter", "TokenRouter", "https://api.tokenrouter.io/v1", "Needs an API key."),
-        ("prov_bedrock", "Bedrock", "https://bedrock-runtime.us-east-1.amazonaws.com", "Needs a Bedrock API key."),
-        ("prov_nvidia", "NVIDIA NIM", "https://integrate.api.nvidia.com/v1", "Needs an NVIDIA API key."),
-        ("prov_mistral", "Mistral", "https://api.mistral.ai/v1", "Needs a Mistral API key. Le Chat opens from the model menu."),
-        ("prov_groq", "Groq", "https://api.groq.com/openai/v1", "Needs a Groq API key."),
-        ("prov_perplexity", "Perplexity", "https://api.perplexity.ai", "Needs a Perplexity API key. The site sign-in stays on perplexity.ai."),
-        ("prov_together", "Together", "https://api.together.xyz/v1", "Needs a Together API key."),
-        ("prov_cohere", "Cohere", "https://api.cohere.com/compatibility/v1", "Needs a Cohere API key."),
-    ] {
-        conn.execute(
-            "INSERT OR IGNORE INTO provider_accounts (id, name, provider_type, binary_or_endpoint, has_secret, quota_window_hours, quota_used_percent, quota_resets_at, fallback_account_id, is_active, allow_cli_dispatch, health_detail, created_at) VALUES (?1,?2,'byok_api',?3,0,5,0,'','',1,0,?4,?5)",
-            params![id, name, endpoint, detail, t],
-        )?;
-    }
+    seed_providers(conn)?;
     conn.execute(
         "UPDATE provider_accounts SET health_detail = 'Not signed in. Open the site, or paste an API key to chat here.' WHERE provider_type IN ('isolated_webview', 'official_oauth') AND (health_detail LIKE 'Connected%' OR health_detail LIKE 'Web Session%')",
         [],
@@ -136,6 +122,58 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     clear_factory_model_lanes(conn)?;
     crate::remediation_core::sentinels_ensure(conn)?;
     prune(conn)?;
+    Ok(())
+}
+
+/// Every provider the UI can save a key for must have a row, including on
+/// workspaces seeded before that provider existed. A missing row used to make
+/// the key save fail with no visible change in the model menu.
+fn seed_providers(conn: &Connection) -> Result<()> {
+    let t = now_ms();
+    let providers: [(&str, &str, &str, &str, Option<&str>, &str); 17] = [
+        ("prov_claude", "Claude Code", "cli_subprocess", "", Some("prov_anthropic"), "Not installed. Download Claude Code, or use an Anthropic key."),
+        ("prov_chatgpt", "ChatGPT", "official_oauth", "https://chatgpt.com", None, "Not signed in. Open the site, or paste an OpenAI API key to chat here."),
+        ("prov_anthropic", "Anthropic", "byok_api", "https://api.anthropic.com", None, "Needs an API key."),
+        ("prov_gemini", "Gemini", "cli_subprocess", "", None, "Not signed in. Open Gemini, or paste a Google AI key."),
+        ("prov_grok", "Grok", "isolated_webview", "https://grok.com", None, "Not signed in. Open grok.com, or paste an xAI API key."),
+        ("prov_openrouter", "OpenRouter", "byok_api", "https://openrouter.ai/api/v1", None, "Needs an API key."),
+        ("prov_deepseek", "DeepSeek", "byok_api", "https://api.deepseek.com/v1", None, "Needs an API key."),
+        ("prov_qwen", "Qwen", "byok_api", "https://dashscope.aliyuncs.com/compatible-mode/v1", None, "Needs an API key."),
+        ("prov_tokenrouter", "TokenRouter", "byok_api", "https://api.tokenrouter.io/v1", None, "Needs an API key."),
+        ("prov_bedrock", "Bedrock", "byok_api", "https://bedrock-runtime.us-east-1.amazonaws.com", None, "Needs a Bedrock API key."),
+        ("prov_nvidia", "NVIDIA NIM", "byok_api", "https://integrate.api.nvidia.com/v1", None, "Needs an NVIDIA API key."),
+        ("prov_mistral", "Mistral", "byok_api", "https://api.mistral.ai/v1", None, "Needs a Mistral API key. Le Chat opens from the model menu."),
+        ("prov_groq", "Groq", "byok_api", "https://api.groq.com/openai/v1", None, "Needs a Groq API key."),
+        ("prov_perplexity", "Perplexity", "byok_api", "https://api.perplexity.ai", None, "Needs a Perplexity API key. The site sign-in stays on perplexity.ai."),
+        ("prov_together", "Together", "byok_api", "https://api.together.xyz/v1", None, "Needs a Together API key."),
+        ("prov_cohere", "Cohere", "byok_api", "https://api.cohere.com/compatibility/v1", None, "Needs a Cohere API key."),
+        ("prov_ollama", "Ollama", "local_ollama", "http://127.0.0.1:11434", None, "Not running. Download Ollama, then test the lane."),
+    ];
+    for (id, name, kind, endpoint, fallback, detail) in providers {
+        conn.execute(
+            "INSERT OR IGNORE INTO provider_accounts (id, name, provider_type, binary_or_endpoint, has_secret, quota_window_hours, quota_used_percent, quota_resets_at, fallback_account_id, is_active, allow_cli_dispatch, health_detail, created_at)
+             VALUES (?1,?2,?3,?4,0,5,0,'',?5,1,0,?6,?7)",
+            params![id, name, kind, endpoint, fallback, detail, t],
+        )?;
+    }
+    Ok(())
+}
+
+/// `has_secret` must match the vault the app actually loaded. A key copied in
+/// with the workspace, or a flag left behind by a failed save, otherwise makes
+/// the chat filter out every model for that provider.
+pub fn reconcile_provider_secrets(conn: &Connection, secrets: &HashMap<String, String>) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT id FROM provider_accounts")?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for id in ids {
+        let desired = if secrets.get(&id).is_some_and(|secret| !secret.trim().is_empty()) { 1 } else { 0 };
+        conn.execute(
+            "UPDATE provider_accounts SET has_secret = ?1 WHERE id = ?2 AND has_secret <> ?1",
+            params![desired, id],
+        )?;
+    }
     Ok(())
 }
 
@@ -307,6 +345,30 @@ CREATE TABLE IF NOT EXISTS chat_threads (
   compacted_context_capsule TEXT NOT NULL DEFAULT '',
   is_pinned INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mesh_tasks (
+  ordinal INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  conversation_id TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  source_app TEXT,
+  target TEXT NOT NULL,
+  target_kind TEXT NOT NULL CHECK(target_kind IN ('internal','external')),
+  request_id TEXT,
+  reply_to TEXT,
+  message TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled')),
+  reply TEXT,
+  error TEXT,
+  expires_at INTEGER NOT NULL,
+  UNIQUE(sender, request_id)
+);
+CREATE INDEX IF NOT EXISTS mesh_tasks_conversation ON mesh_tasks(conversation_id, ordinal);
+CREATE INDEX IF NOT EXISTS mesh_tasks_queue ON mesh_tasks(status, target_kind, target, ordinal);
+CREATE TABLE IF NOT EXISTS mesh_receivers (
+  id TEXT PRIMARY KEY,
+  app_id TEXT,
+  seen_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS execution_steps (
   id TEXT PRIMARY KEY,
@@ -711,8 +773,7 @@ pub fn drop_reference_fixture(conn: &Connection, home: &Path) -> Result<()> {
             (SELECT COUNT(*) FROM chat_threads WHERE id = 'thread_auth')
           + (SELECT COUNT(*) FROM workflows WHERE id = 'wf_market')
           + (SELECT COUNT(*) FROM wallet_transactions WHERE id LIKE 'tx_seed_%')
-          + (SELECT COUNT(*) FROM bot_profiles WHERE id IN ('bot_fullstack','bot_quant','bot_grok','bot_muse','bot_dots'))
-          + (SELECT COUNT(*) FROM wallet_balances WHERE rail = 'crypto_x402' AND ABS(native_value - 1240.50) < 0.02)",
+          + (SELECT COUNT(*) FROM bot_profiles WHERE id IN ('bot_fullstack','bot_quant','bot_grok','bot_muse','bot_dots'))",
         [],
         |r| r.get(0),
     )?;
@@ -737,7 +798,10 @@ pub fn drop_reference_fixture(conn: &Connection, home: &Path) -> Result<()> {
         "# /security-audit\nScan the project root. Never print a raw secret.\n",
     );
     delete_if_exact(&home.join("workflows").join("market.workflow.yaml"), &reference_market_yaml());
-    clear_workspace_rows(conn)?;
+    let tx = conn.unchecked_transaction()?;
+    clear_workspace_rows(&tx)?;
+    kv_set(&tx, "fixture_cleared", "1")?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -799,32 +863,7 @@ pub fn seed_if_empty(conn: &Connection, home: &Path) -> Result<()> {
         return Ok(());
     }
     let t = now_ms();
-    let providers: [(&str, &str, &str, &str, Option<&str>, &str); 17] = [
-        ("prov_claude", "Claude Code", "cli_subprocess", "", Some("prov_anthropic"), "Not installed. Download Claude Code, or use an Anthropic key."),
-        ("prov_chatgpt", "ChatGPT", "official_oauth", "https://chatgpt.com", None, "Not signed in. Open the site, or paste an OpenAI API key to chat here."),
-        ("prov_anthropic", "Anthropic", "byok_api", "https://api.anthropic.com", None, "Needs an API key."),
-        ("prov_gemini", "Gemini", "cli_subprocess", "", None, "Not signed in. Open Gemini, or paste a Google AI key."),
-        ("prov_grok", "Grok", "isolated_webview", "https://grok.com", None, "Not signed in. Open grok.com, or paste an xAI API key."),
-        ("prov_openrouter", "OpenRouter", "byok_api", "https://openrouter.ai/api/v1", None, "Needs an API key."),
-        ("prov_deepseek", "DeepSeek", "byok_api", "https://api.deepseek.com/v1", None, "Needs an API key."),
-        ("prov_qwen", "Qwen", "byok_api", "https://dashscope.aliyuncs.com/compatible-mode/v1", None, "Needs an API key."),
-        ("prov_tokenrouter", "TokenRouter", "byok_api", "https://api.tokenrouter.io/v1", None, "Needs an API key."),
-        ("prov_bedrock", "Bedrock", "byok_api", "https://bedrock-runtime.us-east-1.amazonaws.com", None, "Needs a Bedrock API key."),
-        ("prov_nvidia", "NVIDIA NIM", "byok_api", "https://integrate.api.nvidia.com/v1", None, "Needs an NVIDIA API key."),
-        ("prov_mistral", "Mistral", "byok_api", "https://api.mistral.ai/v1", None, "Needs a Mistral API key. Le Chat opens from the model menu."),
-        ("prov_groq", "Groq", "byok_api", "https://api.groq.com/openai/v1", None, "Needs a Groq API key."),
-        ("prov_perplexity", "Perplexity", "byok_api", "https://api.perplexity.ai", None, "Needs a Perplexity API key. The site sign-in stays on perplexity.ai."),
-        ("prov_together", "Together", "byok_api", "https://api.together.xyz/v1", None, "Needs a Together API key."),
-        ("prov_cohere", "Cohere", "byok_api", "https://api.cohere.com/compatibility/v1", None, "Needs a Cohere API key."),
-        ("prov_ollama", "Ollama", "local_ollama", "http://127.0.0.1:11434", None, "Not running. Download Ollama, then test the lane."),
-    ];
-    for (id, name, kind, endpoint, fallback, detail) in providers {
-        conn.execute(
-            "INSERT OR IGNORE INTO provider_accounts (id, name, provider_type, binary_or_endpoint, has_secret, quota_window_hours, quota_used_percent, quota_resets_at, fallback_account_id, is_active, allow_cli_dispatch, health_detail, created_at)
-             VALUES (?1,?2,?3,?4,0,5,0,'',?5,1,0,?6,?7)",
-            params![id, name, kind, endpoint, fallback, detail, t],
-        )?;
-    }
+    seed_providers(conn)?;
 
     let apps = [
         ("app_cursor", "Cursor", "ide_bridge", "ws_companion"),
@@ -857,10 +896,10 @@ pub fn seed_if_empty(conn: &Connection, home: &Path) -> Result<()> {
         [],
     )?;
     for (rail, label, native, detail) in [
-        ("crypto_x402", "Crypto & x402", "0.00 USDC", "Sandbox ledger. No exchange is connected."),
-        ("razorpay_upi", "Razorpay India", "₹0", "Sandbox ledger. No payout account is connected."),
-        ("stripe_card", "Stripe virtual card", "No card", "Sandbox ledger. No card is connected."),
-        ("hyperliquid_ws", "Hyperliquid L1 margin", "0.00 USDC", "Sandbox ledger. Quant rail over wss://api.hyperliquid.xyz/ws."),
+        ("crypto_x402", "Crypto & x402", "0.00 USDC", "Not a live balance. Connect a wallet to read one."),
+        ("razorpay_upi", "Razorpay India", "₹0", "Not a live balance. Connect a wallet to read one."),
+        ("stripe_card", "Stripe virtual card", "No card", "Not a live balance. Connect a wallet to read one."),
+        ("hyperliquid_ws", "Hyperliquid L1 margin", "0.00 USDC", "Not a live balance. Connect a wallet to read one."),
     ] {
         conn.execute(
             "INSERT OR IGNORE INTO wallet_balances (rail, label, amount_usd, native_amount, native_value, detail) VALUES (?1,?2,0,?3,0,?4)",
@@ -925,6 +964,15 @@ pub fn kv_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
         params![key, value],
     )?;
     Ok(())
+}
+
+/// Every `app_kv` row whose key starts with `prefix`. The prefix is matched
+/// literally, so a bot id cannot widen the query with `%`.
+pub fn kv_prefix(conn: &Connection, prefix: &str) -> Result<Vec<(String, String)>> {
+    let pattern = format!("{}%", prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let mut stmt = conn.prepare("SELECT key, value FROM app_kv WHERE key LIKE ?1 ESCAPE '\\'")?;
+    let rows = stmt.query_map(params![pattern], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
 }
 
 pub fn settings_of(conn: &Connection) -> Result<Settings> {
@@ -1044,5 +1092,32 @@ pub fn require_thread(conn: &Connection, id: &str) -> Result<()> {
         Err(err("thread not found"))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod provider_ledger {
+    use super::*;
+
+    #[test]
+    fn migrate_seeds_every_provider_and_flags_follow_the_vault() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let known: i64 = conn
+            .query_row("SELECT COUNT(*) FROM provider_accounts WHERE id IN ('prov_chatgpt','prov_anthropic','prov_gemini','prov_grok','prov_openrouter','prov_deepseek','prov_qwen','prov_nvidia','prov_ollama')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(known, 9);
+
+        conn.execute("UPDATE provider_accounts SET has_secret = 1 WHERE id = 'prov_grok'", []).unwrap();
+        let mut secrets = HashMap::new();
+        secrets.insert("prov_nvidia".to_string(), "sk-test".to_string());
+        secrets.insert("prov_grok".to_string(), "   ".to_string());
+        reconcile_provider_secrets(&conn, &secrets).unwrap();
+        let flag = |id: &str| -> i64 {
+            conn.query_row("SELECT has_secret FROM provider_accounts WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(flag("prov_nvidia"), 1);
+        assert_eq!(flag("prov_grok"), 0);
+        assert_eq!(flag("prov_openrouter"), 0);
     }
 }

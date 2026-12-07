@@ -9,7 +9,7 @@
 //   Architecture-specific *_AARCH64_URL / *_AARCH64_SIG values can be used
 //   when a release publishes separate ARM installers.
 
-export default async function handler(): Promise<Response> {
+export async function GET(): Promise<Response> {
   const version = process.env.RELEASE_VERSION?.trim();
   if (!version) {
     return new Response(JSON.stringify({ error: "no release configured" }), {
@@ -48,8 +48,13 @@ function addPlatform(
   fallbackUrlKey?: string,
   fallbackSignatureKey?: string,
 ) {
-  const url = process.env[urlKey]?.trim() || (fallbackUrlKey ? process.env[fallbackUrlKey]?.trim() : "");
+  const specificUrl = process.env[urlKey]?.trim() || "";
+  if (specificUrl) {
+    platforms[target] = { signature: process.env[signatureKey]?.trim() || "", url: specificUrl };
+    return;
+  }
+  const url = fallbackUrlKey ? process.env[fallbackUrlKey]?.trim() || "" : "";
   if (!url) return;
-  const signature = process.env[signatureKey]?.trim() || (fallbackSignatureKey ? process.env[fallbackSignatureKey]?.trim() : "") || "";
+  const signature = fallbackSignatureKey ? process.env[fallbackSignatureKey]?.trim() || "" : "";
   platforms[target] = { signature, url };
 }

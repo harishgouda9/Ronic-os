@@ -81,7 +81,7 @@ export function DesktopView({ boot, onOpen }: { boot: ShellBoot; onOpen: (app: S
   const memoryPath = boot?.memoryPath || "";
 
   return (
-    <div className="msh-desktop">
+    <div className="msh-desktop-layer">
       <div className="msh-welcome-card">
         <p className="msh-welcome-kicker">{botHandle}&rsquo;s own computer</p>
         <h1>Ronic Mini Computer</h1>

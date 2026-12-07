@@ -8,6 +8,7 @@ import {
   passwordRecoveryPending,
   refreshLicense,
   registerThisDevice,
+  resendConfirmationEmail,
   revokeDevice,
   saveDisplayName,
   signIn,
@@ -150,7 +151,7 @@ export function AccountPanel() {
               setBusy(true);
               void signUp(email, password, name).then((result) => {
                 if (result.status === "error") setNote(result.message);
-                else if (result.status === "confirm_email") setNote("Account created. Open the confirmation link in that email. It comes back into Ronic OS.");
+                else if (result.status === "confirm_email") setNote("Check your inbox for confirmation: We sent a verification link to your email. Click it to activate your account and return to Ronic OS.");
                 else setNote("Account created. You are signed in.");
                 setBusy(false);
               }).catch((error) => {
@@ -161,6 +162,22 @@ export function AccountPanel() {
           >Create account</button>
         </div>
         {note ? <p className="muted">{note}</p> : null}
+        {note.includes("Check your inbox for confirmation") && (
+          <button
+            type="button"
+            className="btn small ghost"
+            disabled={busy || !email.trim().includes("@")}
+            onClick={() => {
+              setBusy(true);
+              void resendConfirmationEmail(email)
+                .then((msg) => setNote(msg))
+                .catch((err) => setNote(err instanceof Error ? err.message : String(err)))
+                .finally(() => setBusy(false));
+            }}
+          >
+            Resend confirmation email
+          </button>
+        )}
         {cloudAuthNotice() ? <p className="muted">{cloudAuthNotice()}</p> : null}
       </form>
     );

@@ -19,8 +19,15 @@ pub fn load(conn: &Connection, meta: &Meta) -> Result<Snapshot> {
     let settings = db::settings_of(conn)?;
     crate::capabilities::reconcile_if_due(conn, Path::new(&meta.home), &settings.project_root)?;
     let mut profiles = profiles(conn)?;
+    let active_bots = active_bot_activities(conn);
     for profile in &mut profiles {
         crate::bots::ensure_computer(conn, Path::new(&meta.home), profile)?;
+        if !profile.takeover {
+            if let Some(detail) = active_bots.get(&profile.id) {
+                profile.run_status = "running".into();
+                profile.status_line = format!("Working · {}", clip_status(detail, 72));
+            }
+        }
     }
     let threads = threads(conn)?;
     let active_profile = db::kv_get(conn, "active_profile")?.unwrap_or_else(|| profiles.first().map(|p| p.id.clone()).unwrap_or_default());
@@ -70,6 +77,7 @@ pub fn load(conn: &Connection, meta: &Meta) -> Result<Snapshot> {
         steps,
         bot_groups: bot_groups(conn)?,
         chief_bot_id: delegation.0,
+        team_reports: crate::chief_delegation::load_team_reports(conn)?,
         delegation_contracts: delegation.1,
         delegation_reports: delegation.2,
         gateway_audits: gateway_audits(conn)?,
@@ -86,7 +94,7 @@ pub fn load(conn: &Connection, meta: &Meta) -> Result<Snapshot> {
         skill_proposals: caps.proposals,
         registry: caps.registry,
         skill_index_delta: caps.skill_index_delta,
-        workflows: workflows(conn)?,
+        workflows: workflows(conn, meta.proxy_port)?,
         workflow_runs: workflow_runs(conn)?,
         policy: db::load_policy(conn)?,
         balances: balances(conn)?,
@@ -122,6 +130,39 @@ pub fn load(conn: &Connection, meta: &Meta) -> Result<Snapshot> {
         bug_preview: db::kv_get(conn, "bug_preview")?.unwrap_or_default(),
         license: crate::licensing::load_snapshot(conn),
     })
+}
+
+fn active_bot_activities(conn: &Connection) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT t.bot_profile_id, e.content_markdown FROM execution_steps e \
+         JOIN chat_threads t ON t.id = e.thread_id \
+         WHERE e.action_type = 'turn_activity' AND e.created_at >= ?1 \
+         ORDER BY e.created_at ASC",
+    ) else {
+        return map;
+    };
+    if let Ok(rows) = stmt.query_map(params![now_ms() - 60_000], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+        for (bot_id, detail) in rows.flatten() {
+            if !detail.trim().is_empty() {
+                map.insert(bot_id, detail);
+            }
+        }
+    }
+    map
+}
+
+fn clip_status(text: &str, max_chars: usize) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for ch in one_line.chars() {
+        if out.chars().count() >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn flag(v: i64) -> bool {
@@ -299,7 +340,7 @@ fn apps(conn: &Connection) -> Result<Vec<LinkedApp>> {
 
 fn memories(conn: &Connection) -> Result<Vec<MemoryItem>> {
     let relations = memory_relations(conn)?;
-    let mut stmt = conn.prepare("SELECT id, source_type, scoped_bot_id, file_path_or_uri, title, content_markdown, wikilinks_json, updated_at, engine_origin, sync_json, valid_from, invalid_at FROM memory_items ORDER BY updated_at DESC")?;
+    let mut stmt = conn.prepare("SELECT id, source_type, scoped_bot_id, file_path_or_uri, title, content_markdown, wikilinks_json, updated_at, engine_origin, sync_json, valid_from, invalid_at FROM memory_items WHERE invalid_at IS NULL ORDER BY updated_at DESC")?;
     let rows = stmt.query_map([], |r| {
         let raw: String = r.get(6)?;
         let id: String = r.get(0)?;
@@ -385,7 +426,8 @@ fn memory_route(conn: &Connection) -> Result<MemoryRoute> {
     }))
 }
 
-fn workflows(conn: &Connection) -> Result<Vec<Workflow>> {
+fn workflows(conn: &Connection, port: u16) -> Result<Vec<Workflow>> {
+    let mut rows = {
     let mut stmt = conn.prepare("SELECT id, name, yaml_source, nodes_json, triggers_json, current_status, paused_at_node_id, checkpoint_json, updated_at, schedule_enabled, last_fired_at FROM workflows ORDER BY updated_at DESC")?;
     let rows = stmt.query_map([], |r| {
         let nodes_raw: String = r.get(3)?;
@@ -404,13 +446,31 @@ fn workflows(conn: &Connection) -> Result<Vec<Workflow>> {
             updated_at: r.get(8)?,
             schedule_enabled: r.get::<_, i64>(9)? != 0,
             last_fired_at: r.get(10)?,
+            hook_secret: String::new(),
+            hook_url: String::new(),
         })
     })?;
-    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for workflow in &mut rows {
+        if !workflow.triggers.iter().any(|trigger| trigger == "webhook") {
+            continue;
+        }
+        let Some(secret) = db::kv_get(conn, &format!("workflow_hook:{}", workflow.id)).ok().flatten() else { continue };
+        if secret.is_empty() || port == 0 {
+            continue;
+        }
+        workflow.hook_url = format!("http://127.0.0.1:{port}/hooks/{}", workflow.id);
+        workflow.hook_secret = secret;
+    }
+    Ok(rows)
 }
 
 fn workflow_runs(conn: &Connection) -> Result<Vec<WorkflowRun>> {
-    let mut stmt = conn.prepare("SELECT id, workflow_id, trigger_kind, status, current_node_id, error, nodes_json, checkpoint_json, started_at, finished_at FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY workflow_id ORDER BY started_at DESC) AS recent_rank FROM workflow_runs) WHERE recent_rank <= 20 ORDER BY started_at DESC LIMIT 1000")?;
+    let mut stmt = conn.prepare("SELECT id, workflow_id, trigger_kind, status, current_node_id, error, nodes_json, checkpoint_json, started_at, finished_at
+        FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY workflow_id, status IN ('queued','running') ORDER BY started_at DESC, rowid DESC) AS recent_rank FROM workflow_runs)
+        WHERE status IN ('queued','running') OR recent_rank <= 20
+        ORDER BY status IN ('queued','running') DESC, started_at DESC LIMIT 1000")?;
     let rows = stmt.query_map([], |r| {
         let checkpoint_raw: String = r.get(7)?;
         Ok(WorkflowRun {

@@ -38,6 +38,11 @@ pub fn settle_ext(
     effect: &str,
     order_id: Option<&str>,
 ) -> Result<String> {
+    let bot_id = resolve_bot_id(conn, bot_id)?;
+    let bot_id = bot_id.as_str();
+    if actor != "user" && effect != "credit" && bot_id.is_empty() {
+        return Err(err("a bot is required for this spend"));
+    }
     let tx = conn.unchecked_transaction().map_err(|error| err(format!("wallet transaction could not start: {error}")))?;
     let policy_row = db::load_policy(&tx).map_err(|error| err(format!("wallet policy could not load: {error}")))?;
     let spent = db::spent_today(&tx).map_err(|error| err(format!("wallet spending history could not load: {error}")))?;
@@ -101,7 +106,27 @@ pub fn settle_ext(
         tx.commit()?;
         return Ok(format!("{label}: no funds moved"));
     }
+    if effect != "credit" {
+        if let Some(block) = rail_cap_block(&tx, rail, amount_usd)? {
+            insert_tx(&tx, bot_id, rail, amount_usd, native_amount, counterparty, purpose, "rejected_by_policy", actor, "", effect)?;
+            if let Some(order_id) = order_id {
+                tx.execute("UPDATE quant_orders SET status = 'REJECTED' WHERE id = ?1", params![order_id])?;
+            }
+            tx.commit()?;
+            return Ok(block);
+        }
+    }
     if decision == Decision::Pending {
+        // A hold that the ledger cannot pay stays pending forever: approve
+        // fails and the row never leaves the queue. Reject it now.
+        if let Some(block) = spend_shortfall(&tx, rail, amount_usd, effect)? {
+            insert_tx(&tx, bot_id, rail, amount_usd, native_amount, counterparty, purpose, "rejected_by_policy", actor, "", effect)?;
+            if let Some(order_id) = order_id {
+                tx.execute("UPDATE quant_orders SET status = 'REJECTED' WHERE id = ?1", params![order_id])?;
+            }
+            tx.commit()?;
+            return Ok(block.into());
+        }
         let tx_id = nid("tx");
         insert_tx_with_id(&tx, &tx_id, bot_id, rail, amount_usd, native_amount, counterparty, purpose, decision.as_str(), actor, "", effect)?;
         if let Some(order_id) = order_id {
@@ -159,6 +184,9 @@ pub fn review(conn: &Connection, tx_id: &str, approve: bool) -> Result<String> {
         return Err(err("this bot's wallet is frozen by the operator; unfreeze it before approving"));
     }
     if effect == "spend" {
+        if let Some(block) = rail_cap_block(&tx, &row.2, row.1)? {
+            return Err(err(block));
+        }
         let spent = db::spent_today(&tx)?;
         if spent + row.1 > policy_row.daily_cap_usd + 1e-9 {
             return Err(err("this approval would exceed the daily cap"));
@@ -191,6 +219,55 @@ pub fn review(conn: &Connection, tx_id: &str, approve: bool) -> Result<String> {
     Ok(format!("approved_by_user · {reference}"))
 }
 
+fn resolve_bot_id(conn: &Connection, raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let handle = raw.trim_start_matches('@');
+    conn.query_row(
+        "SELECT id FROM bot_profiles WHERE id = ?1 OR handle = ?1 OR handle = ?2 LIMIT 1",
+        params![raw, handle],
+        |row| row.get(0),
+    )
+    .map_err(|_| err("unknown bot"))
+}
+
+fn rail_cap_block(conn: &Connection, rail: &str, amount_usd: f64) -> Result<Option<String>> {
+    let chains: &[&str] = match rail {
+        "hyperliquid_ws" => &["hyperliquid"],
+        "stripe_card" => &["stripe", "card"],
+        "razorpay_upi" => &["razorpay"],
+        "crypto_x402" => &["base", "ethereum", "arbitrum", "polygon", "solana", "optimism", "avalanche", "bsc"],
+        _ => return Ok(None),
+    };
+    let mut cap = 0.0;
+    let mut wallets = 0i64;
+    for chain in chains {
+        let row: (f64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN status = 'active' THEN daily_limit_usd ELSE 0 END), 0), COUNT(*) FROM connected_wallets WHERE chain = ?1",
+            params![chain],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        cap += row.0;
+        wallets += row.1;
+    }
+    if wallets == 0 {
+        return Ok(None);
+    }
+    let start = crate::util::now_ms() - 86_400_000;
+    let used: f64 = conn.query_row(
+        "SELECT COALESCE(SUM(amount_usd),0) FROM wallet_transactions WHERE effect = 'spend' AND rail = ?1 AND policy_decision IN ('auto_signed_by_rust','approved_by_user') AND created_at >= ?2",
+        params![rail, start],
+        |row| row.get(0),
+    )?;
+    if used + amount_usd > cap + 1e-9 {
+        Ok(Some("rejected_by_policy: wallet daily spend cap".into()))
+    } else {
+        Ok(None)
+    }
+}
+
 fn bot_daily_limit(conn: &Connection, bot_id: &str) -> Result<Option<f64>> {
     let bot_id = bot_id.trim();
     if bot_id.is_empty() {
@@ -202,7 +279,36 @@ fn bot_daily_limit(conn: &Connection, bot_id: &str) -> Result<Option<f64>> {
     Ok(Some(limit))
 }
 
+fn spend_shortfall(conn: &Connection, rail: &str, amount_usd: f64, effect: &str) -> Result<Option<&'static str>> {
+    if effect == "credit" {
+        return Ok(None);
+    }
+    if effect != "spend" {
+        return Err(err("Unknown ledger effect."));
+    }
+    if rail == "razorpay_upi" {
+        let have: f64 = conn.query_row("SELECT native_value FROM wallet_balances WHERE rail = ?1", params![rail], |r| r.get(0))?;
+        let cost = amount_usd * 83.0;
+        return Ok(if have + 1e-6 < cost { Some("sandbox INR balance is too low") } else { None });
+    }
+    if rail == "crypto_x402" || rail == "stripe_card" || rail == "hyperliquid_ws" {
+        let have: f64 = conn.query_row("SELECT native_value FROM wallet_balances WHERE rail = ?1", params![rail], |r| r.get(0))?;
+        if have + 1e-9 < amount_usd {
+            return Ok(Some(match rail {
+                "stripe_card" => "sandbox card balance is too low",
+                "hyperliquid_ws" => "sandbox Hyperliquid margin is too low",
+                _ => "sandbox USDC balance is too low",
+            }));
+        }
+        return Ok(None);
+    }
+    Err(err("That rail cannot move funds on this ledger."))
+}
+
 fn apply_effect(conn: &Connection, rail: &str, amount_usd: f64, effect: &str) -> Result<()> {
+    if let Some(message) = spend_shortfall(conn, rail, amount_usd, effect)? {
+        return Err(err(message));
+    }
     if effect == "credit" {
         if rail == "razorpay_upi" {
             let have: f64 = conn.query_row("SELECT native_value FROM wallet_balances WHERE rail = 'razorpay_upi'", [], |r| r.get(0))?;
@@ -228,9 +334,6 @@ fn apply_effect(conn: &Connection, rail: &str, amount_usd: f64, effect: &str) ->
     if rail == "razorpay_upi" {
         let have: f64 = conn.query_row("SELECT native_value FROM wallet_balances WHERE rail = ?1", params![rail], |r| r.get(0))?;
         let cost = amount_usd * 83.0;
-        if have + 1e-6 < cost {
-            return Err(err("sandbox INR balance is too low"));
-        }
         let next = have - cost;
         conn.execute(
             "UPDATE wallet_balances SET native_value = ?1, amount_usd = ?2, native_amount = ?3 WHERE rail = ?4",
@@ -240,13 +343,6 @@ fn apply_effect(conn: &Connection, rail: &str, amount_usd: f64, effect: &str) ->
     }
     if rail == "crypto_x402" || rail == "stripe_card" || rail == "hyperliquid_ws" {
         let have: f64 = conn.query_row("SELECT native_value FROM wallet_balances WHERE rail = ?1", params![rail], |r| r.get(0))?;
-        if have + 1e-9 < amount_usd {
-            return Err(err(match rail {
-                "stripe_card" => "sandbox card balance is too low",
-                "hyperliquid_ws" => "sandbox Hyperliquid margin is too low",
-                _ => "sandbox USDC balance is too low",
-            }));
-        }
         let next = have - amount_usd;
         let label = if rail == "stripe_card" { format!("${next:.2}") } else { format!("{next:.2} USDC") };
         conn.execute(
@@ -275,6 +371,64 @@ fn insert_tx(
     insert_tx_with_id(conn, &tx_id, bot_id, rail, amount_usd, native_amount, counterparty, purpose, decision, actor, reference, effect)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_wallet_cap_stops_the_next_spend() {
+        let home = std::env::temp_dir().join(format!("ronic-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let conn = db::open(&home.join("state.db")).unwrap();
+        db::migrate(&conn).unwrap();
+        db::drop_reference_fixture(&conn, &home).unwrap();
+        db::seed_if_empty(&conn, &home).unwrap();
+        set_policy(&conn, 250.0, 5000.0, 250.0, 35, false).unwrap();
+        settle(&conn, "", "hyperliquid_ws", 100.0, "100", "faucet", "margin", "user", "topup", None, "credit").unwrap();
+        conn.execute(
+            "INSERT INTO connected_wallets (id, chain, label, address, connection_type, status, daily_limit_usd, added_at) VALUES ('w1','hyperliquid','HL','0xabc','read','active',10,1)",
+            [],
+        )
+        .unwrap();
+        let first = settle(&conn, "", "hyperliquid_ws", 6.0, "6", "desk", "one", "user", "transfer", None, "spend").unwrap();
+        assert!(first.contains("auto_signed_by_rust"), "{first}");
+        let second = settle(&conn, "", "hyperliquid_ws", 6.0, "6", "desk", "two", "user", "transfer", None, "spend").unwrap();
+        assert!(second.contains("wallet daily spend cap"), "{second}");
+        let missing = settle(&conn, "@missing", "hyperliquid_ws", 1.0, "1", "desk", "who", "user", "transfer", None, "spend").unwrap_err();
+        assert!(missing.to_string().contains("unknown bot"), "{missing}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_unfunded_over_cap_spend_is_rejected_not_queued() {
+        let home = std::env::temp_dir().join(format!("ronic-unfunded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let conn = db::open(&home.join("state.db")).unwrap();
+        db::migrate(&conn).unwrap();
+        db::drop_reference_fixture(&conn, &home).unwrap();
+        db::seed_if_empty(&conn, &home).unwrap();
+        set_policy(&conn, 250.0, 5000.0, 5.0, 35, false).unwrap();
+        db::ensure_default_profile(&conn).unwrap();
+        conn.execute("UPDATE bot_profiles SET daily_wallet_limit_usd = 10000 WHERE id = 'bot_default'", []).unwrap();
+        let missing_bot = settle(&conn, "", "hyperliquid_ws", 25.0, "$25", "BTC-USD", "signal", "agent", "trade", None, "spend").unwrap_err();
+        assert!(missing_bot.to_string().contains("a bot is required"), "{missing_bot}");
+        let note = settle(&conn, "bot_default", "hyperliquid_ws", 25.0, "$25", "BTC-USD", "signal", "agent", "trade", None, "spend").unwrap();
+        assert!(note.contains("margin is too low"), "{note}");
+        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM wallet_transactions WHERE policy_decision = 'pending_approval'", [], |row| row.get(0)).unwrap();
+        assert_eq!(pending, 0);
+        let rejected: i64 = conn.query_row("SELECT COUNT(*) FROM wallet_transactions WHERE policy_decision = 'rejected_by_policy'", [], |row| row.get(0)).unwrap();
+        assert_eq!(rejected, 1);
+        let missing_pin = crate::wallet_live::check_pin(&conn, "1234").unwrap_err();
+        assert!(missing_pin.to_string().contains("Set a wallet PIN"), "{missing_pin}");
+        crate::wallet_live::set_pin(&conn, "1234", "").unwrap();
+        assert!(crate::wallet_live::check_pin(&conn, "0000").unwrap_err().to_string().contains("Incorrect"));
+        crate::wallet_live::check_pin(&conn, "1234").unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
 fn insert_tx_with_id(
     conn: &Connection,
     tx_id: &str,
@@ -301,7 +455,7 @@ fn insert_tx_with_id(
 }
 
 pub fn set_policy(conn: &Connection, max_tx: f64, daily: f64, approval: f64, slippage: i64, kill: bool) -> Result<()> {
-    if max_tx < 0.0 || daily < 0.0 || approval < 0.0 || slippage < 0 {
+    if !max_tx.is_finite() || !daily.is_finite() || !approval.is_finite() || max_tx < 0.0 || daily < 0.0 || approval < 0.0 || slippage < 0 {
         return Err(err("policy numbers cannot be negative"));
     }
     conn.execute(

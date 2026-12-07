@@ -1274,7 +1274,7 @@ mod tests {
     fn dock_connector_url_stays_on_the_app_host() {
         assert!(checked_landing("https://chatgpt.com", "https://chatgpt.com/#settings/apps").unwrap().contains("chatgpt.com"));
         assert!(checked_landing("https://claude.ai", "https://claude.ai/settings/connectors").is_ok());
-        assert!(checked_landing("https://grok.com", "https://grok.com/settings").is_ok());
+        assert!(checked_landing("https://grok.com", "https://grok.com/connectors").is_ok());
         assert!(checked_landing("https://chatgpt.com", "https://evil.example/settings").is_err());
         assert!(checked_landing("https://chatgpt.com", "http://chatgpt.com/#settings/apps").is_err());
     }

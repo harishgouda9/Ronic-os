@@ -54,7 +54,7 @@ pub struct LicenseSnapshot {
 /// only other way in — Starter (free, locally registered or not) is not.
 pub fn pro_entitled(conn: &Connection) -> bool {
     if public_key().is_none() {
-        return true;
+        return cfg!(debug_assertions);
     }
     let lease = kv_get(conn, "license_lease").ok().flatten().unwrap_or_default();
     let sig = kv_get(conn, "license_sig").ok().flatten().unwrap_or_default();
@@ -108,6 +108,18 @@ pub async fn unregister_local_machine(state: State<'_, AppState>) -> Result<Comm
     finish_result(&state, Some("Machine registration cleared.".into()))
 }
 
+fn lease_url_allowed(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else { return false };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+    host == "www.ronicos.com"
+        || host == "ronicos.com"
+        || host == "ronicos.vercel.app"
+        || host.ends_with(".supabase.co")
+}
+
 fn public_key() -> Option<&'static VerifyingKey> {
     static KEY: OnceLock<Option<VerifyingKey>> = OnceLock::new();
     KEY.get_or_init(|| {
@@ -123,13 +135,85 @@ fn public_key() -> Option<&'static VerifyingKey> {
     .as_ref()
 }
 
-/// Salted SHA-256 hardware fingerprint (COMPUTERNAME + OS + ARCH). The salt
-/// keeps the hash from being a trivially replayable dictionary of hostnames.
+/// Salted SHA-256 of the OS machine id. A shared hostname is not a machine.
 pub fn hardware_hash() -> String {
-    let computer = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown-host".into());
-    let raw = format!("ronic-workstation|{computer}|{}|{}", std::env::consts::OS, std::env::consts::ARCH);
+    hash_material(&machine_seed())
+}
+
+pub(crate) fn hash_material(seed: &str) -> String {
+    let raw = format!("ronic-workstation|{seed}|{}|{}", std::env::consts::OS, std::env::consts::ARCH);
     let digest = Sha256::digest(raw.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn machine_seed() -> String {
+    static SEED: OnceLock<String> = OnceLock::new();
+    SEED.get_or_init(|| read_machine_seed().unwrap_or_default()).clone()
+}
+
+fn read_machine_seed() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("reg")
+            .args(["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let line = line.trim();
+            let Some(rest) = line.split("REG_SZ").nth(1) else { continue };
+            let value = rest.trim();
+            let ok = !value.is_empty()
+                && value.len() <= 80
+                && value.contains('-')
+                && value.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-');
+            if ok {
+                return Some(value.to_string());
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("ioreg")
+            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let Some(rest) = line.split("IOPlatformUUID").nth(1) else { continue };
+            let value = rest.trim().trim_matches(|ch: char| ch == '=' || ch == '"' || ch.is_whitespace());
+            if !value.is_empty() && value.len() <= 80 {
+                return Some(value.to_string());
+            }
+        }
+        None
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let text = std::fs::read_to_string("/etc/machine-id").ok()?;
+        let value = text.trim();
+        if value.is_empty() || value.len() > 80 { None } else { Some(value.to_string()) }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
+/// https with a host, or http only for this machine. Other schemes stay closed.
+pub(crate) fn system_url_allowed(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else { return false };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+    match parsed.scheme() {
+        "https" => !host.is_empty(),
+        "http" => loopback,
+        _ => false,
+    }
 }
 
 fn device_name() -> String {
@@ -270,12 +354,16 @@ pub async fn refresh_license(state: State<'_, AppState>, lease_url: String, toke
     if url.is_empty() {
         return Err(err("no lease endpoint is configured (VITE_LEASE_URL)"));
     }
+    if !lease_url_allowed(&url) {
+        return Err(err("the lease endpoint is not a Ronic OS host"));
+    }
     let hash = hardware_hash();
     let full = if url.contains('?') { format!("{url}&hardware_hash={hash}") } else { format!("{url}?hardware_hash={hash}") };
 
     let fetch = tauri::async_runtime::spawn_blocking(move || {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| err(e.to_string()))?;
         let res = client
@@ -310,8 +398,9 @@ pub async fn refresh_license(state: State<'_, AppState>, lease_url: String, toke
         (parsed.tier, parsed.max_devices, parsed.exp_unix)
     };
 
-    let badge = fetch.get("founderBadge").and_then(|v| v.as_i64());
-    let wallet = fetch.get("walletMicroUsd").and_then(|v| v.as_i64()).unwrap_or(0);
+    let signed = public_key().is_some();
+    let badge = if signed { None } else { fetch.get("founderBadge").and_then(|v| v.as_i64()) };
+    let wallet = if signed { None } else { fetch.get("walletMicroUsd").and_then(|v| v.as_i64()) };
     {
         let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
         kv_set(&conn, "license_lease", &lease)?;
@@ -319,7 +408,9 @@ pub async fn refresh_license(state: State<'_, AppState>, lease_url: String, toke
         kv_set(&conn, "license_tier", &tier)?;
         kv_set(&conn, "license_max_devices", &max_devices.to_string())?;
         kv_set(&conn, "license_exp", &exp.to_string())?;
-        kv_set(&conn, "license_wallet", &wallet.to_string())?;
+        if let Some(wallet) = wallet {
+            kv_set(&conn, "license_wallet", &wallet.to_string())?;
+        }
         if let Some(badge) = badge {
             kv_set(&conn, "license_badge", &badge.to_string())?;
         }
@@ -400,15 +491,13 @@ pub async fn cloud_keychain_clear() -> std::result::Result<(), String> {
 #[tauri::command]
 pub async fn open_system_url(url: String) -> std::result::Result<(), String> {
     let parsed = url::Url::parse(&url).map_err(|_| "not a valid URL".to_string())?;
-    if parsed.scheme() != "https" && parsed.host_str() != Some("127.0.0.1") && parsed.host_str() != Some("localhost") {
+    if !system_url_allowed(&url) {
         return Err("only https or loopback URLs can be opened".into());
     }
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(parsed.to_string())
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        // The authorize address contains `&`. explorer.exe splits that and opens a folder.
+        crate::site_window::open_url_shortcut(&parsed.to_string())?;
     }
     #[cfg(not(windows))]
     {
@@ -434,6 +523,16 @@ mod tests {
         let computer = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown-host".into());
         let plain = Sha256::digest(computer.as_bytes());
         assert_ne!(a, digest_hex(&plain));
+        assert_ne!(hash_material("a"), hash_material("b"));
+        assert_ne!(machine_seed(), "unknown-host");
+        let authorize = "https://example.supabase.co/auth/v1/authorize?provider=github&redirect_to=https%3A%2F%2Fwww.ronicos.com%2Fauth%2Fbounce&code_challenge=abc&code_challenge_method=s256";
+        assert!(system_url_allowed(authorize));
+        assert!(url::Url::parse(authorize).unwrap().query().unwrap().contains('&'));
+        assert!(system_url_allowed("https://example.com"));
+        assert!(system_url_allowed("http://127.0.0.1"));
+        assert!(!system_url_allowed("http://evil.com"));
+        assert!(!system_url_allowed("file://127.0.0.1/C:/Windows/System32/cmd.exe"));
+        assert!(!system_url_allowed("https://user:pass@example.com"));
     }
 
     fn digest_hex(bytes: &[u8]) -> String {

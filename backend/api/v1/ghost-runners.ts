@@ -5,10 +5,18 @@
 //        deployment; until GHOST_CLUSTER_URL is configured this answers 501
 //        honestly instead of queueing work nothing will execute.
 
-import { bad, json } from "../_lib/http";
-import { serviceConfigured, userIdFromToken } from "../_lib/supabase";
+import { bad, json } from "../_lib/http.js";
+import { rpc, serviceConfigured, userIdFromToken } from "../_lib/supabase.js";
 
-export default async function handler(request: Request): Promise<Response> {
+export function GET(request: Request): Promise<Response> {
+  return handle(request);
+}
+
+export function POST(request: Request): Promise<Response> {
+  return handle(request);
+}
+
+async function handle(request: Request): Promise<Response> {
   if (!serviceConfigured()) return bad("supabase service role not configured", 503);
 
   const token = (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
@@ -38,8 +46,15 @@ export default async function handler(request: Request): Promise<Response> {
     }
     const body = (await request.json().catch(() => ({}))) as { botHandle?: string; region?: string };
     if (!body.botHandle?.trim()) return bad("botHandle is required");
-    // Dispatch contract with the worker cluster (signed job envelope) — the
-    // worker inserts the ghost_runners row and streams logs via Realtime.
+    // One hour at ghost_runners.hourly_rate_micro_usd's default ($0.008).
+    // The row does not exist until the worker accepts the job.
+    const hourMicro = 8000;
+    try {
+      await rpc("debit_wallet", { p_user_id: userId, p_micro_usd: hourMicro, p_min_balance: 0 });
+    } catch (error) {
+      console.error("ghost runner debit failed:", error);
+      return json(402, { error: "WALLET_INSUFFICIENT" });
+    }
     const res = await fetch(`${cluster.replace(/\/$/, "")}/runners`, {
       method: "POST",
       headers: {
@@ -47,8 +62,15 @@ export default async function handler(request: Request): Promise<Response> {
         "x-cluster-secret": process.env.GHOST_CLUSTER_SECRET ?? "",
       },
       body: JSON.stringify({ userId, botHandle: body.botHandle.trim(), region: body.region ?? "eu-central" }),
-    });
-    if (!res.ok) return bad(`cluster refused the job (${res.status})`, 502);
+    }).catch(() => null);
+    if (!res || !res.ok) {
+      try {
+        await rpc("credit_wallet", { p_user_id: userId, p_micro_usd: hourMicro });
+      } catch (error) {
+        console.error("ghost runner refund failed:", error, { userId, hourMicro });
+      }
+      return bad(`cluster refused the job (${res?.status ?? 0})`, 502);
+    }
     const created = (await res.json()) as Record<string, unknown>;
     return json(200, created);
   }

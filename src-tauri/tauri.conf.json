@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Ronic OS",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "identifier": "os.ronicos.desktop",
   "build": {
     "beforeDevCommand": "node ./node_modules/vite/bin/vite.js",
@@ -34,7 +34,7 @@
     "active": true,
     "targets": "all",
     "publisher": "Ronic OS",
-    "homepage": "https://ronic.os",
+    "homepage": "https://www.ronicos.com",
     "category": "Productivity",
     "shortDescription": "A local-first agent workstation",
     "longDescription": "Ronic OS is a native desktop workspace for local agents, coding tools, skills, memory, workflows, and secure local automation.",
