@@ -13,9 +13,15 @@ test("the download button matches the visitor's computer", () => {
   assert.equal(primaryDownload("Mozilla/5.0 (Macintosh; Intel Mac OS X)").id, "mac");
   assert.equal(primaryDownload("Mozilla/5.0 (X11; Linux x86_64)").id, "linux");
   assert.equal(primaryDownload("Mozilla/5.0 (Linux; Android 14)").id, "windows");
-  assert.match(primaryDownload("").href, /Ronic\.OS_2\.2\.0_x64-setup\.exe$/);
+  assert.match(primaryDownload("").href, /Ronic\.OS_\d+\.\d+\.\d+_x64-setup\.exe$/);
   assert.equal(downloads.length, 5);
   assert.equal(CHECKSUMS_URL, "/SHA256SUMS.txt");
+  const checksums = fs.readFileSync(path.join(root, "public", "SHA256SUMS.txt"), "utf8");
+  const checkedFiles = checksums.split(/\r?\n/).map((line) => line.match(/^[a-f0-9]{64}  (.+)$/)?.[1]);
+  for (const { href } of downloads) {
+    const file = new URL(href).pathname.split("/").at(-1);
+    assert.ok(checkedFiles.includes(file), `Missing checksum for ${file}`);
+  }
 });
 
 test("site sign-in returns to this website", () => {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from "react";
 import { siteRecovery, siteResendConfirmation, siteResetPassword, siteSession, siteSignIn, siteSignOut, siteSignUp, siteUpdatePassword, startSiteAccount, subscribeSiteAccount } from "./account";
 import { doorStatus, MCP_URL, toolNames } from "./door";
-import { CHECKSUMS_URL, downloads, primaryDownload, type Download } from "./downloads";
+import { CHECKSUMS_URL, DOWNLOAD_VERSION, downloads, primaryDownload, type Download } from "./downloads";
 import "./download.css";
 
 const SCREENS: { name: string; why: string; features: { name: string; detail: string }[]; benefit: string }[] = [
@@ -315,7 +315,7 @@ export function DownloadPage() {
       </header>
 
       <section className="site-hero" id="top">
-        <p className="site-kicker">Desktop app · version 2.2.0</p>
+        <p className="site-kicker">Desktop app · version {DOWNLOAD_VERSION}</p>
         <h1>One <span>local workstation</span> for the bots and apps you already use.</h1>
         <p className="site-lead">
           Ronic OS installs on your computer. Chat, memory, computer use, and the messaging gateway run there. Model accounts stay in the providers you connect.
@@ -466,7 +466,7 @@ export function DownloadPage() {
           <div>
             <img src="/brand/logo.png" alt="" />
             <p>
-              Ronic OS 2.2.0 · Open-source release.{" "}
+              Ronic OS {DOWNLOAD_VERSION} · Open-source release.{" "}
               <a href={CHECKSUMS_URL} target="_blank" rel="noopener noreferrer" className="site-verify-link">
                 SHA-256 Checksums
               </a>

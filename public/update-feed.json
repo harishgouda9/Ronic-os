@@ -1,24 +1,24 @@
 {
-  "version": "2.2.0",
+  "version": "2.2.2",
   "channel": "stable",
-  "published": "2026-11-01",
-  "summary": "Native cross-platform desktop installers and GitHub Releases packaging.",
-  "downloadUrl": "",
+  "published": "2026-12-07",
+  "summary": "Reliable Team delegation and progress updates for long Coding Agent tasks.",
+  "downloadUrl": "https://github.com/harishgouda9/Ronic-os/releases/tag/v2.2.2",
   "changes": [
     {
-      "kind": "feature",
-      "title": "Native desktop release",
-      "detail": "Ronic OS now ships as a native Windows installer, macOS DMG, and Linux packages from GitHub Releases."
+      "kind": "fix",
+      "title": "Team delegation",
+      "detail": "Assignments stay queued until their agent is available. Clarifying an assignment starts it, and Team links straight to its conversation."
     },
     {
-      "kind": "feature",
-      "title": "Reliable local backend",
-      "detail": "The Rust backend stays embedded in the desktop binary and uses loopback-only services instead of a Node or browser server."
+      "kind": "fix",
+      "title": "Team reporting lines",
+      "detail": "Drag an agent onto a manager or use the manager picker. Group assignments can keep their scope when you choose a specific agent."
     },
     {
-      "kind": "feature",
-      "title": "Windows installation",
-      "detail": "The Windows setup creates a Start Menu entry and desktop shortcut, and includes the WebView2 offline installer for restricted networks."
+      "kind": "fix",
+      "title": "Long Coding Agent tasks",
+      "detail": "Workspace runs show periodic progress and can continue past eight minutes."
     }
   ]
 }
