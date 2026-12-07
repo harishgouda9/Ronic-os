@@ -158,7 +158,7 @@ jobs:
             Native Ronic OS desktop release.
 
             Download the installer for your operating system from the assets below.
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
 
@@ -171,15 +171,14 @@ jobs:
           fi
 
   checksums:
-    name: Generate SHA-256 Checksums
+    name: Publish release and checksums
     needs: publish
-    if: always() && !cancelled()
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Generate and upload SHA-256 checksums
+      - name: Generate SHA-256 checksums and publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
@@ -191,13 +190,9 @@ jobs:
           fi
           echo "Processing release ${tag}..."
           mkdir -p release-assets
-          gh release download "${tag}" --dir release-assets || true
+          gh release download "${tag}" --dir release-assets
           cd release-assets
           rm -f SHA256SUMS.txt
-          if [ "$(ls -A .)" ]; then
-            sha256sum * > SHA256SUMS.txt
-            cat SHA256SUMS.txt
-            gh release upload "${tag}" SHA256SUMS.txt --clobber
-          else
-            echo "No release assets found."
-          fi
+          sha256sum -- * > SHA256SUMS.txt
+          gh release upload "${tag}" SHA256SUMS.txt --clobber
+          gh release edit "${tag}" --draft=false

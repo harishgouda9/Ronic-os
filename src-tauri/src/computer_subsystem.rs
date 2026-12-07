@@ -134,8 +134,7 @@ fn mark_mini_expanded(bot_id: &str, expanded: bool) {
     }
 }
 
-#[cfg(windows)]
-/// True only while the browser's own HWND is a real window. A browser left
+/// On Windows, true only while the browser's own HWND is a real window. A browser left
 /// parented to a mini computer window that died stays registered in Tauri but
 /// its HWND is gone: it never paints again, and reparenting into it fails with
 /// E_INVALIDARG (0x80070057).
